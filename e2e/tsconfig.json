@@ -1,0 +1,15 @@
+{
+  // Type check only (`npm run typecheck`); Playwright transpiles the tests itself.
+  // Node's types come from the admin app's install (admin/node_modules/@types/node), so e2e/ adds no dependency.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "typeRoots": ["../admin/node_modules/@types"],
+    "types": ["node"]
+  },
+  "include": ["playwright.config.ts", "support/**/*.ts", "tests/**/*.ts"]
+}

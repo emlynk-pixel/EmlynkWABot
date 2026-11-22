@@ -1,0 +1,12 @@
+# Playwright run output (screenshots, traces, generated import sheets, HTML report)
+artifacts/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# Local credentials (see README: copy .env.e2e.example to .env.e2e)
+.env.e2e
+
+# Dependencies
+node_modules/
