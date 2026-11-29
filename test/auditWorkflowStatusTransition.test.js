@@ -14,7 +14,8 @@ let prisma;
 before(async () => { database = await createTestDatabase(); ({ prisma } = database); });
 after(async () => database?.close());
 
-const REQUIRED = [["PASSPORT"], ["MEDICAL"], ["SCAN"], ["POLICE_REPORT", "SL_VERIFIED"], ["POLICE_REPORT", "ROMANIA"]];
+// The passport and Document submission's five requirements (SL Normal included since the five-document rule).
+const REQUIRED = [["PASSPORT"], ["MEDICAL"], ["SCAN"], ["POLICE_REPORT", "SL_NORMAL"], ["POLICE_REPORT", "SL_VERIFIED"], ["POLICE_REPORT", "ROMANIA"]];
 let documents = 0;
 const addAllDocuments = async (passportId) => {
     for (const [documentType, documentVariant = null] of REQUIRED) {

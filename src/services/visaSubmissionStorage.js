@@ -9,7 +9,7 @@ import { once } from "node:events";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-import { VISA_SUBMISSION_PLAN_FOLDER, VISA_SUBMISSION_ROOT, VISA_ZIP_MAX_BYTES, VISA_ZIP_MAX_FILES } from "../config/visaSubmission.js";
+import { VISA_SUBMISSION_PLAN_FOLDER, VISA_SUBMISSION_ROOT, VISA_UNSIGNED_SUFFIX, VISA_ZIP_MAX_BYTES, VISA_ZIP_MAX_FILES } from "../config/visaSubmission.js";
 import { STORAGE_TIMEOUT_MS, settleWithin } from "../utils/storageTimeout.js";
 import { safeErrorInfo } from "../utils/safeLog.js";
 import { CandidateError } from "./candidateService.js";
@@ -19,14 +19,17 @@ const LIST_PAGE_SIZE = 100;
 // A folder listing shows at most this many entries (truncated: true beyond).
 export const BROWSE_MAX_ENTRIES = 1000;
 const MAX_PATH_LENGTH = 512;
+// The deepest path written is four segments below the root ({date}/{JobCode}/Plan B/{file}); six leaves room.
 const MAX_PATH_DEPTH = 6;
-// The ZIP walks at most this many folders (the extraction writes two levels: date / Plan B).
+// The ZIP walks at most this many folders. The layout has three levels (date / Job / Plan B): a day's ZIP
+// walks 1 + 2 per Job folder, so up to 49 Jobs in one day (the file and byte limits are reached first).
 const ZIP_MAX_FOLDERS = 100;
 
-// One path segment: what the extraction itself writes (dates, "Plan B", passport numbers, sanitized
-// Client names). ASCII only: Supabase object keys accept ASCII word characters, space and a few
+// One path segment: what the extraction itself writes (dates, Job codes, "Plan B", passport numbers,
+// sanitized Client names). ASCII only: Supabase object keys accept ASCII word characters, space and a few
 // punctuation marks, nothing else.
 const SEGMENT = /^[A-Za-z0-9_.()&,'+ -]+$/;
+const DATE_SEGMENT = /^\d{4}-\d{2}-\d{2}$/;
 
 const CONTENT_TYPES = new Map([
     [".pdf", "application/pdf"],
@@ -34,12 +37,52 @@ const CONTENT_TYPES = new Map([
 ]);
 
 // ---------------------------------------------------------------- names written by the extraction
+//
+// The ONE place the layout is built (config/visaSubmission.js describes it). Every writer (the extraction,
+// the unsigned save, the migration script) resolves the Job's folder once per batch / save and stores the
+// full object path it wrote (visa_submission_extraction.storage_path), so a later Job-code change never
+// breaks a stored path: only new writes use the new name.
 
-// VISA SUBMISSION/{YYYY-MM-DD}/Plan B
-export const extractionFolder = (date) => `${VISA_SUBMISSION_ROOT}/${date}/${VISA_SUBMISSION_PLAN_FOLDER}`;
-export const extractionPdfPath = (folder, passportId) => `${folder}/${passportId}.pdf`;
+// A Job code as a folder name. Job codes are JOB-YYYY-NNNNNN or JOB-YYYY-MMDDNN (jobService.js,
+// importJobGroups.js) and are used as they are; anything that is not a safe segment (or would read as the
+// legacy "Plan B" folder) is cleaned like a Client name, falling back to the Job's id.
+export function jobFolderNameOf(jobCode, jobId = "") {
+    const raw = String(jobCode ?? "").trim();
+    if (raw && SEGMENT.test(raw) && !raw.startsWith(".") && raw !== VISA_SUBMISSION_PLAN_FOLDER) return raw;
+    const cleaned = raw.normalize("NFKD").replace(/[̀-ͯ]/g, "").replace(/[^A-Za-z0-9_.()&,'+ -]+/g, " ").replace(/\s+/g, " ").trim()
+        .replace(/^[.\s]+|[.\s]+$/g, "").slice(0, 80).trim();
+    if (/[A-Za-z0-9]/.test(cleaned) && cleaned !== VISA_SUBMISSION_PLAN_FOLDER) return cleaned;
+    return `Job ${String(jobId).replace(/[^A-Za-z0-9]/g, "").slice(0, 12) || "unknown"}`;
+}
+
+// VISA SUBMISSION/{YYYY-MM-DD}/{JobCode}: the Job's folder of that day (its two Excel files).
+export const jobFolderPath = (date, jobFolderName) => `${VISA_SUBMISSION_ROOT}/${date}/${jobFolderName}`;
+// VISA SUBMISSION/{YYYY-MM-DD}/{JobCode}/Plan B: the PDFs.
+export const planFolderPath = (date, jobFolderName) => `${jobFolderPath(date, jobFolderName)}/${VISA_SUBMISSION_PLAN_FOLDER}`;
+// The layout before job folders (read by the migration only; nothing writes it any more).
+export const legacyPlanFolderPath = (date) => `${VISA_SUBMISSION_ROOT}/${date}/${VISA_SUBMISSION_PLAN_FOLDER}`;
+// {planFolder}/{passportId}.pdf (signed) and {planFolder}/{passportId}_Unsigned.pdf.
+export const extractionPdfPath = (planFolder, passportId) => `${planFolder}/${passportId}.pdf`;
+export const unsignedPdfFileName = (passportId) => `${passportId}${VISA_UNSIGNED_SUFFIX}.pdf`;
+export const unsignedPdfPath = (planFolder, passportId) => `${planFolder}/${unsignedPdfFileName(passportId)}`;
 export const candidateDetailsFileName = (clientFileName) => `Candidate_Details_${clientFileName}.xlsx`;
 export const extraDetailsFileName = (clientFileName) => `Extra_Details_${clientFileName}.xlsx`;
+// A full object key without the root prefix (what the browser's ?path= takes).
+export const relativeToRoot = (key) => (key.startsWith(`${VISA_SUBMISSION_ROOT}/`) ? key.slice(VISA_SUBMISSION_ROOT.length + 1) : key);
+
+// Reads an object key of either layout: { layout: "JOB" | "LEGACY", date, jobFolder (JOB only), area:
+// "JOB" (an Excel file next to Plan B/) | "PLAN", fileName } or null when it is neither.
+export function parseVisaObjectKey(key) {
+    if (typeof key !== "string" || !key.startsWith(`${VISA_SUBMISSION_ROOT}/`)) return null;
+    const segments = key.slice(VISA_SUBMISSION_ROOT.length + 1).split("/");
+    if (!segments.every((s) => SEGMENT.test(s) && !s.startsWith(".")) || !DATE_SEGMENT.test(segments[0])) return null;
+    if (segments.length === 3 && segments[1] === VISA_SUBMISSION_PLAN_FOLDER) return { layout: "LEGACY", date: segments[0], area: "PLAN", fileName: segments[2] };
+    if (segments.length === 3) return { layout: "JOB", date: segments[0], jobFolder: segments[1], area: "JOB", fileName: segments[2] };
+    if (segments.length === 4 && segments[2] === VISA_SUBMISSION_PLAN_FOLDER && segments[1] !== VISA_SUBMISSION_PLAN_FOLDER) {
+        return { layout: "JOB", date: segments[0], jobFolder: segments[1], area: "PLAN", fileName: segments[3] };
+    }
+    return null;
+}
 
 // A Client's name as part of a file name, still readable ("Acme Ltd (RO)"): accents dropped, path
 // separators and every character outside SEGMENT become a space, spaces collapsed, no leading dots.

@@ -1,6 +1,8 @@
 // Visa Submission Phase 2: extraction of the signed VISA_SUBMISSION documents of a Job's candidates into
-// VISA SUBMISSION/{YYYY-MM-DD}/Plan B/ ({passportId}.pdf, copied in storage) and into the Client's two
-// Excel files (visaExtractionExcel.js). The admin page drives it in batches: the preview lists the
+// the Job's folder of the day, VISA SUBMISSION/{YYYY-MM-DD}/{JobCode}/: the PDFs into its Plan B/
+// ({passportId}.pdf, copied in storage) and the rows into the Job's two Excel files next to Plan B/
+// (Candidate_Details_{Client}.xlsx and Extra_Details_{Client}.xlsx, visaExtractionExcel.js). The folder is
+// resolved once per batch and the full PDF path is stored (visa_submission_extraction.storage_path). The admin page drives it in batches: the preview lists the
 // eligible candidates, then each extract request names up to VISA_EXTRACTION_MAX_BATCH_SIZE of them;
 // the server checks every one again, so a request can't extract anyone who is not eligible now.
 //
@@ -25,7 +27,8 @@ import { CandidateError, CURRENT_DOCUMENT_SELECT, currentOf } from "./candidateS
 import { JOB_SELECT, jobSummaryView } from "./jobAssignmentReader.js";
 import { upsertCandidateDetails, upsertExtraDetails, XLSX_CONTENT_TYPE } from "./visaExtractionExcel.js";
 import {
-    candidateDetailsFileName, clientFileNameOf, copyReplacing, downloadBuffer, extraDetailsFileName, extractionFolder, extractionPdfPath, fileExists,
+    candidateDetailsFileName, clientFileNameOf, copyReplacing, downloadBuffer, extraDetailsFileName, extractionPdfPath, fileExists,
+    jobFolderNameOf, jobFolderPath, planFolderPath,
 } from "./visaSubmissionStorage.js";
 
 export const VISA_EXTRACTION_AUDIT_ACTION = "VISA_SUBMISSION_EXTRACTION";
@@ -186,17 +189,25 @@ const candidateView = (c) => ({
     documentId: c.document.documentId, uploadedAt: c.document.uploadedAt.toISOString(),
 });
 
+// Where a Job's extraction of `date` goes: { jobFolder (the Excel files), folder (Plan B/, the PDFs) }.
+export function extractionTargetOf(job, date) {
+    const name = jobFolderNameOf(job.jobCode, job.id);
+    return { jobFolderName: name, jobFolder: jobFolderPath(date, name), folder: planFolderPath(date, name) };
+}
+
 // GET …/visa-submission/extraction/jobs/:jobId: the eligible candidates in extraction order, the
-// warnings, and where today's extraction goes.
+// warnings, and where today's extraction goes (folder: the PDFs' Plan B/, jobFolder: the Excel files').
 export async function getExtractionPreview({ db, jobId, now = new Date() }) {
     const job = await loadJob(db, jobId);
     const { eligible, skipped } = await eligibleCandidates(db, jobId);
     const date = businessDateOf(now);
     const clientFileName = clientFileNameOf(job.client.name);
+    const target = extractionTargetOf(job, date);
     return {
         job: jobView(job),
         date,
-        folder: extractionFolder(date),
+        folder: target.folder,
+        jobFolder: target.jobFolder,
         files: { candidateDetails: candidateDetailsFileName(clientFileName), extraDetails: extraDetailsFileName(clientFileName) },
         candidates: eligible.map(candidateView),
         skipped,
@@ -207,7 +218,7 @@ export async function getExtractionPreview({ db, jobId, now = new Date() }) {
 
 // ---------------------------------------------------------------- the lock
 
-// A lease row per (date, Client files), not a PostgreSQL advisory lock: DATABASE_URL goes through
+// A lease row per (date, Job folder): `${date}/${JobCode}`. Not a PostgreSQL advisory lock: DATABASE_URL goes through
 // Supavisor and Prisma's pg.Pool, so a session lock could be taken on one connection and released on
 // another, and a transaction lock would keep a pooled connection (and Prisma's interactive transaction)
 // open across the storage calls. Taken with one atomic statement; an expired lease is taken over.
@@ -250,8 +261,8 @@ export function parseExtractBody(body) {
     return { values: { passportIds } };
 }
 
-// Read-modify-write of one Excel file. A stored file that can't be read stops the batch: it is never
-// replaced by a new one (that would lose its rows).
+// Read-modify-write of one Excel file (in the Job's folder). A stored file that can't be read stops the
+// batch: it is never replaced by a new one (that would lose its rows).
 async function updateWorkbook(storage, folder, fileName, update) {
     const found = await fileExists(storage, folder, fileName, EXTRACTION_STORAGE_TIMEOUT_MS);
     if (found.error) throw storageFailure("listing failed", found.error);
@@ -282,7 +293,7 @@ function excelFailureInfo(error) {
     };
 }
 
-// One batch: { date, folder, processed, extracted, skipped, failed, deferred, remaining }.
+// One batch: { date, folder (Plan B/), jobFolder (the Excel files), processed, extracted, skipped, failed, deferred, remaining }.
 //   extracted: [{ passportId, documentId, file }]   copied, in both Excel files, recorded
 //   skipped:   [{ passportId, reason, message }]    named but not eligible now (never retried)
 //   failed:    [{ passportId, reason }]             PDF_COPY_FAILED; still eligible, may be sent again
@@ -299,11 +310,13 @@ export async function extractBatch({ db, bucket, actor, jobId, passportIds, now 
     const job = await loadJob(db, jobId);
     // Asia/Colombo, not UTC: the folder is the business day in Sri Lanka (05:30 ahead of UTC).
     const date = businessDateOf(now);
-    const folder = extractionFolder(date);
+    // Resolved once for the whole batch: every copy and both Excel files go to the same Job folder.
+    const { jobFolderName, jobFolder, folder } = extractionTargetOf(job, date);
     const clientName = job.client.name;
     const clientFileName = clientFileNameOf(clientName);
     const primaryTrade = jobSummaryView(job).jobType?.name ?? "";
-    const lockKey = `${date}/${clientFileName}`;
+    // One extraction at a time per Job folder of the day (its two Excel files); other Jobs run in parallel.
+    const lockKey = `${date}/${jobFolderName}`;
 
     const holder = await acquireExtractionLock(db, lockKey);
     if (!holder) throw lockBusy();
@@ -337,8 +350,8 @@ export async function extractBatch({ db, bucket, actor, jobId, passportIds, now 
         if (copied.length) {
             if (!(await renewExtractionLock(db, lockKey, holder))) throw lockBusy();
             try {
-                await updateWorkbook(storage, folder, candidateDetailsFileName(clientFileName), (existing) => upsertCandidateDetails(existing, copied));
-                await updateWorkbook(storage, folder, extraDetailsFileName(clientFileName), (existing) => upsertExtraDetails(existing, { clientName, primaryTrade, candidates: copied }));
+                await updateWorkbook(storage, jobFolder, candidateDetailsFileName(clientFileName), (existing) => upsertCandidateDetails(existing, copied));
+                await updateWorkbook(storage, jobFolder, extraDetailsFileName(clientFileName), (existing) => upsertExtraDetails(existing, { clientName, primaryTrade, candidates: copied }));
             } catch (error) {
                 console.warn("Visa extraction: Excel update failed", { jobId, ...excelFailureInfo(error) });
                 throw new CandidateError(502, "EXCEL_UPDATE_FAILED", "The Excel files could not be updated. These candidates were not recorded as extracted; try again.");
@@ -364,7 +377,7 @@ export async function extractBatch({ db, bucket, actor, jobId, passportIds, now 
                     previousStatus: "NONE",
                     newStatus: "EXTRACTED",
                     newValue: JSON.stringify({
-                        jobId: job.id, jobCode: job.jobCode, client: clientName, folder,
+                        jobId: job.id, jobCode: job.jobCode, client: clientName, folder, jobFolder,
                         extractedCount: extracted.length, failedCount: failed.length, skippedCount: skipped.length, deferredCount: deferred.length,
                         extracted: extracted.map(({ passportId, documentId }) => ({ passportId, documentId })),
                         failed,
@@ -377,6 +390,7 @@ export async function extractBatch({ db, bucket, actor, jobId, passportIds, now 
         return {
             date,
             folder,
+            jobFolder,
             processed: passportIds.length,
             extracted,
             skipped,

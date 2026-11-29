@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import express from "express";
 
 import { createTestDatabase } from "./helpers/pgliteDatabase.js";
-import { giveTestPassAndJob } from "./helpers/visaPrerequisites.js";
+import { giveTestPassAndJob, giveVisaUploadPrerequisites } from "./helpers/visaPrerequisites.js";
 import { noRateLimit } from "./helpers/fakeAdminDb.js";
 import { createAdminRouter } from "../src/routes/admin.js";
 import { errorHandler } from "../src/middleware/errorHandler.js";
@@ -336,9 +336,12 @@ describe("the VISA_SUBMISSION document: upload and removal", () => {
             assert.deepEqual([refused.status, refused.body.code, refused.body.message], [422, "FILE_REJECTED", "This file type is not accepted. Use PDF."], mimeType);
         }
         assert.equal(bucket.signedUploads.length, 0);
+        // The signed upload's prerequisites (Candidate Details, Additional Details, Documents verified), so the
+        // file rules are what is tested here (the gate itself: documentSubmissionVerification.test.js).
+        await giveVisaUploadPrerequisites(prisma, CAND, USERS.ADMIN.adminId);
         const disguised = await upload(USERS.ADMIN, CAND, { buffer: PNG });
         assert.deepEqual([disguised.status, disguised.body.code], [422, "FILE_REJECTED"]);
-        assert.equal(await prisma.document.count(), 0);
+        assert.equal(await prisma.document.count({ where: { documentType: "VISA_SUBMISSION" } }), 0);
         assert.equal(bucket.objects.size, 0, "the staged file is removed");
     });
 
@@ -355,6 +358,7 @@ describe("the VISA_SUBMISSION document: upload and removal", () => {
     });
 
     test("rules fail: the document is stored, the stage stays open, and the finalize answer says why", async () => {
+        await giveVisaUploadPrerequisites(prisma, CAND, USERS.ADMIN.adminId);
         const noTest = await upload(USERS.TEAM_LEAD, CAND);
         assert.equal(noTest.status, 200);
         assert.deepEqual(noTest.body.stageCompletion, { stage: "VISA_SUBMISSION", completed: false, code: "VISA_NEEDS_TEST_PASS", reason: "The candidate must pass the test before the visa stage can be completed." });
@@ -371,6 +375,7 @@ describe("the VISA_SUBMISSION document: upload and removal", () => {
 
     test("rules pass: the stage is completed in the same save (audited); removing the document reopens it (audited)", async () => {
         await giveTestPassAndJob(prisma, CAND, USERS.ADMIN.adminId);
+        await giveVisaUploadPrerequisites(prisma, CAND, USERS.ADMIN.adminId);
         const before = Date.now();
         const done = await upload(USERS.OWNER, CAND);
         assert.equal(done.status, 200, JSON.stringify(done.body));

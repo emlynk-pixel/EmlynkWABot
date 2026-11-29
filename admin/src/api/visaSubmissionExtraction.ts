@@ -2,7 +2,8 @@ import { apiGetForFile, apiRequest } from "./client";
 import type { JobStatus } from "./jobs";
 
 // Visa Submission Phase 2 (src/services/visaExtractionService.js, visaSubmissionStorage.js): a Job's
-// signed submissions copied into VISA SUBMISSION/{date}/Plan B/ with the Client's Excel files, and a
+// signed submissions copied into VISA SUBMISSION/{date}/{JobCode}/Plan B/ with the Client's Excel files in
+// VISA SUBMISSION/{date}/{JobCode}/ (the unsigned {passportId}_Unsigned.pdf files share Plan B/), and a
 // read-only browser of VISA SUBMISSION/. roles.ts VISA_SUBMISSION_ROLES; the server checks every request.
 
 const BASE = "/api/admin/visa-submission";
@@ -23,7 +24,9 @@ export type ExtractionSkip = { passportId: string; reason: ExtractionSkipReason 
 export type ExtractionPreview = {
     job: ExtractionJob;
     date: string;
+    // Where the PDFs go (…/{date}/{JobCode}/Plan B) and the Job's folder holding the Excel files (…/{date}/{JobCode}).
     folder: string;
+    jobFolder?: string;
     files: { candidateDetails: string; extraDetails: string };
     candidates: { passportId: string; firstName: string | null; otherName: string | null; documentId: string; uploadedAt: string | null }[];
     // Candidates of the Job left out, with the reason (warnings, shown before confirming).
@@ -35,6 +38,7 @@ export type ExtractionPreview = {
 export type ExtractionBatchResult = {
     date: string;
     folder: string;
+    jobFolder?: string;
     processed: number;
     extracted: { passportId: string; documentId: string; file: string }[];
     skipped: ExtractionSkip[];

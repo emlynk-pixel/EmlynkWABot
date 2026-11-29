@@ -200,7 +200,7 @@ All core application tables reside in the `public` schema.
 - **Primary Key**: Composite `(passport_id, stage)`.
 - **Important Columns**:
   - `passport_id` (`TEXT`, FK -> `candidate.passport_id` `ON DELETE CASCADE`).
-  - `stage` (`TEXT`): Stage code: `TEST_DETAILS`, `JOB_DETAILS`, `CANDIDATE_DETAILS`, `DOCUMENT_SUBMISSION`, `VISA_SUBMISSION` or `VISA_APPROVAL`. The column is plain text, but the CHECK constraint `candidate_stages_stage_check` (migration `20261109120000_candidate_status_cleanup`) allows only these six, so a new stage needs a migration. The retired stages `IVS_INTERVIEW` and `FINALIZING_JOB` are no longer accepted. A completed `VISA_SUBMISSION` stage is set automatically when the signed Visa submission PDF is uploaded and the existing visa rules pass (see `Docs/Visa Submission/`); no schema change was needed.
+  - `stage` (`TEXT`): Stage code: `TEST_DETAILS`, `JOB_DETAILS`, `CANDIDATE_DETAILS`, `DOCUMENT_SUBMISSION`, `VISA_SUBMISSION` or `VISA_APPROVAL`. The column is plain text, but the CHECK constraint `candidate_stages_stage_check` (migration `20261109120000_candidate_status_cleanup`) allows only these six, so a new stage needs a migration. The retired stages `IVS_INTERVIEW` and `FINALIZING_JOB` are no longer accepted. A completed `VISA_SUBMISSION` stage is set automatically when the signed Visa submission PDF is uploaded and the existing visa rules pass (see `Docs/Visa Submission/`); no schema change was needed. The `CANDIDATE_DETAILS` and `DOCUMENT_SUBMISSION` rows hold notes only: Candidate details completes from the record, and Document submission (since 2026-11-29) is complete iff `candidate_verification.documents_verified_at` is set (Verify documents); their `completed` column is not read for either stage.
   - `completed` (`BOOLEAN`, default `false`).
   - `completed_at` (`TIMESTAMPTZ`, nullable).
   - `notes` (`TEXT`, nullable).
@@ -377,11 +377,11 @@ All core application tables reside in the `public` schema.
 
 Added by `20261124140000_visa_submission_extractions`. See `Docs/Visa Submission/ARCHITECTURE.md`.
 
-- **`visa_submission_extraction`** (model `VisaSubmissionExtraction`): one row per signed Visa Submission document copied into `VISA SUBMISSION/{date}/Plan B/`.
+- **`visa_submission_extraction`** (model `VisaSubmissionExtraction`): one row per signed Visa Submission document copied into its Job's folder, `VISA SUBMISSION/{date}/{JobCode}/Plan B/` (before 2026-11-29: `VISA SUBMISSION/{date}/Plan B/`; `npm run visa:migrate-job-folders` moves those and updates `storage_path`). `storage_path` is the full object path as written, so a later Job-code change never breaks it.
   - `id` (uuid), `passport_id` (FK `candidate`, `ON DELETE CASCADE`), `job_id` (FK `job`, `RESTRICT`), `document_id` (**UNIQUE**, nullable FK `documents`, `ON DELETE SET NULL`), `client_name`, `storage_path`, `extracted_at`, `extracted_by` (FK `user.admin_id`, `RESTRICT`).
   - Indexes: (`job_id`, `extracted_at`), `passport_id`, `extracted_by`.
   - A candidate is **eligible again** when their current VERIFIED signed document has no row here. A re-upload creates a new `documents` row, so it has no extraction row. `document_id` is SET NULL (not RESTRICT or CASCADE) because removing a candidate document deletes its `documents` row: RESTRICT would block the removal and CASCADE would erase the extraction history.
-- **`visa_submission_extraction_lock`** (model `VisaSubmissionExtractionLock`): `lock_key` (primary key, `{Colombo date}/{client file name}`), `holder` (uuid), `expires_at`. A 120 s lease taken by one atomic `INSERT ... ON CONFLICT DO UPDATE ... WHERE expires_at <= now()`. It holds no candidate data.
+- **`visa_submission_extraction_lock`** (model `VisaSubmissionExtractionLock`): `lock_key` (primary key, `{Colombo date}/{JobCode}`; before 2026-11-29 `{Colombo date}/{client file name}`), `holder` (uuid), `expires_at`. A 120 s lease taken by one atomic `INSERT ... ON CONFLICT DO UPDATE ... WHERE expires_at <= now()`. It holds no candidate data.
 - **Security**: RLS enabled and all privileges revoked from `anon` and `authenticated` on both, no policies (backend connection only). Not mirrored to the Google Sheet.
 
 ---

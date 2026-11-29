@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useAuth } from "../../auth/AuthProvider";
 import { ApiError } from "../../api/client";
-import { getVisaSubmissionFile, getVisaSubmissionManifest, recordVisaSubmissionDownload, type VisaSubmissionManifest } from "../../api/candidates";
+import { getVisaSubmissionFile, getVisaSubmissionManifest, recordVisaSubmissionDownload, saveUnsignedVisaSubmission, type VisaSubmissionManifest } from "../../api/candidates";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { secondaryButton } from "../Dialog";
 import { Icon } from "../Icon";
@@ -20,14 +20,18 @@ const apiMessage = (caught: unknown, fallback: string) => (caught instanceof Api
 
 // Download of the unsigned Visa Submission file (roles.ts VISA_SUBMISSION_ROLES; the server checks
 // every request): the manifest, a confirmation when a document will be left out, the merge in this
-// browser, the audit entry, then the save. The merged file is never uploaded or stored.
+// browser, the audit entry, then the local download. Afterwards (saveCopy: the user holds the visaSubmission
+// permission) a copy goes to VISA SUBMISSION/{date}/{JobCode}/Plan B/ straight from the browser to storage;
+// that copy is best effort: a skip (no active Job, over 50 MB) or a failure never undoes the download.
 // `button` sits beside the document's Upload; `panel` (progress, errors, the dialog) below the row.
-export function useVisaSubmissionDownload(passportId: string): { button: ReactNode; panel: ReactNode } {
+export function useVisaSubmissionDownload(passportId: string, { saveCopy = true }: { saveCopy?: boolean } = {}): { button: ReactNode; panel: ReactNode } {
     const { token } = useAuth();
-    const [phase, setPhase] = useState<"idle" | "checking" | "merging" | "recording">("idle");
+    const [phase, setPhase] = useState<"idle" | "checking" | "merging" | "recording" | "storing">("idle");
     const [progress, setProgress] = useState<MergeProgress | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [done, setDone] = useState<string | null>(null);
+    // The storage copy after the download: saved (where), skipped (a plain notice), or failed (a warning).
+    const [copy, setCopy] = useState<{ kind: "saved" | "skipped" | "failed"; text: string } | null>(null);
     const [confirming, setConfirming] = useState<VisaSubmissionManifest | null>(null);
     const busy = phase !== "idle";
     const merging = phase === "merging" || phase === "recording";
@@ -72,6 +76,19 @@ export function useVisaSubmissionDownload(passportId: string): { button: ReactNo
             const fileName = visaSubmissionFileName(passportId);
             saveVisaSubmissionPdf(bytes, fileName);
             setDone(`Downloaded ${fileName}`);
+            if (saveCopy) {
+                setPhase("storing");
+                try {
+                    const result = await saveUnsignedVisaSubmission(token, passportId, bytes);
+                    setCopy(result.status === "SAVED"
+                        ? { kind: "saved", text: `Saved to VISA SUBMISSION/${result.saved.date}/${result.saved.job.jobCode}/Plan B/` }
+                        : { kind: "skipped", text: `The file was downloaded, but no copy was saved to VISA SUBMISSION. ${result.message}` });
+                } catch (caught) {
+                    // Never blocking: the local download already happened (a 403 included).
+                    const reason = caught instanceof ApiError && caught.status >= 400 && caught.status < 500 ? caught.message : "Please try again later.";
+                    setCopy({ kind: "failed", text: `The file was downloaded, but the copy could not be saved to VISA SUBMISSION. ${reason}` });
+                }
+            }
         } catch (caught) {
             setError(caught instanceof VisaMergeError ? `${caught.message} Nothing was downloaded.` : "The visa submission file could not be prepared. Nothing was downloaded.");
         } finally {
@@ -84,6 +101,7 @@ export function useVisaSubmissionDownload(passportId: string): { button: ReactNo
         if (!token || busy) return;
         setError(null);
         setDone(null);
+        setCopy(null);
         setPhase("checking");
         let manifest: VisaSubmissionManifest;
         try {
@@ -122,6 +140,10 @@ export function useVisaSubmissionDownload(passportId: string): { button: ReactNo
             ) : done ? (
                 <p role="status" className="mt-2 inline-flex items-center gap-1 text-label-sm text-verified"><Icon name="check" className="size-3.5" />{done}</p>
             ) : null}
+            {phase === "storing" && <p role="status" className="mt-2 text-label-sm text-ink-muted">Saving a copy to VISA SUBMISSION…</p>}
+            {copy?.kind === "saved" && <p role="status" className="mt-2 inline-flex items-center gap-1 text-label-sm text-verified"><Icon name="check" className="size-3.5" />{copy.text}</p>}
+            {copy?.kind === "skipped" && <p role="status" className="mt-2 text-label-sm text-ink-muted">{copy.text}</p>}
+            {copy?.kind === "failed" && <p role="status" className="mt-2 rounded-lg border border-review-border bg-review-bg px-3 py-2 text-label-sm text-review">{copy.text}</p>}
             {error && <p role="alert" className="mt-2 text-label-sm text-critical">{error}</p>}
             {confirming && (
                 <ConfirmDialog

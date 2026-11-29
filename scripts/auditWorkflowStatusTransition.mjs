@@ -28,7 +28,8 @@ export function previousWorkflowStatusCode(s) {
     if (s.departed) return "DEPARTED";
     if (s.visaApproved) return "VISA_APPROVED";
     if (s.visaSubmitted) return "VISA_SUBMITTED";
-    if (s.documentSubmissionCompleted) return "VISA_DOCUMENT_READY";
+    // That ladder completed Document submission from the documents on record (not from Verify documents).
+    if (s.documentSubmissionDocumentsOnRecord ?? s.documentSubmissionCompleted) return "VISA_DOCUMENT_READY";
     if (s.documentsVerified) return "DOCUMENTS_VERIFIED";
     if (s.detailsVerified) return "DETAILS_VERIFIED";
     if (s.formSubmitted) return "FORM_SUBMITTED";

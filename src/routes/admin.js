@@ -141,7 +141,7 @@ import {
     setClientStatus,
     updateClient,
 } from "../services/clientService.js";
-import { parseVerificationBody, setCandidateVerification } from "../services/candidateVerificationService.js";
+import { DOCUMENTS_VERIFIER_ROLES, mayVerify, parseVerificationBody, setCandidateVerification } from "../services/candidateVerificationService.js";
 import { parseFinalStatusBody, setCandidateFinalStatus } from "../services/candidateFinalStatusService.js";
 import { SUFFIX_EDITOR_ROLES, updateImportJobSuffix } from "../services/importJobGroups.js";
 import { createUsersRouter } from "./users.js";
@@ -180,6 +180,7 @@ import {
 import { VISA_SUBMISSION_DOCUMENT_TYPE, VISA_SUBMISSION_ROLES } from "../config/visaSubmission.js";
 import { getVisaSubmissionFile, getVisaSubmissionManifest, parseMergedDownloadBody, recordMergedDownload } from "../services/visaSubmissionService.js";
 import { extractBatch, getExtractionPreview, listExtractionJobs, parseExtractBody } from "../services/visaExtractionService.js";
+import { createUnsignedUploadTarget, finalizeUnsignedUpload, parseUnsignedFinalizeBody, parseUnsignedTargetBody } from "../services/visaUnsignedService.js";
 import {
     attachmentDisposition, browseFolder, openStoredFile, planFolderZip, recordStorageDownload, streamFolderZip,
     VISA_FILE_DOWNLOAD_AUDIT_ACTION, VISA_ZIP_DOWNLOAD_AUDIT_ACTION,
@@ -215,8 +216,9 @@ function contentDisposition(fileName) {
 // REGISTRATION_STAFF routes), Need Attention (list, flag, complete), Work
 // Allocation, Jobs (JOB_READERS / JOB_MANAGERS), Agents and Clients
 // (MASTER_DATA_STAFF) and the standard Daily Report (REPORT_READERS); plus the
-// role-scoped Overview (OVERVIEW_READERS, as an ANALYST also has). It is in no
-// ADMINS_ONLY route: verification, follow-up
+// role-scoped Overview (OVERVIEW_READERS, as an ANALYST also has), and Verify documents
+// (DOCUMENTS_VERIFIER_ROLES, which an allocated ANALYST also has). It is in no
+// ADMINS_ONLY route: verify details, follow-up
 // delete, the job-group form link, Summary by Roles, Job Types, police-date
 // corrections, Settings, users and Audit Logs stay ADMIN only; and it is not in the
 // dashboard or review tiers. Candidate Form confirm / reject is FORM_REVIEWERS (ADMIN,
@@ -246,8 +248,10 @@ const JOB_MANAGERS = [ADMIN, TEAM_LEAD, JOB_HANDLER];                   // job w
 const MASTER_DATA_STAFF = [ADMIN, TEAM_LEAD, JOB_HANDLER];              // Agents and Client Management
 // (an ANALYST works only on candidates allocated to them, and a new
 // candidate is unallocated, so registration is not an Analyst action)
-// Visa Submission (the merged file, and the VISA_SUBMISSION document's upload and removal):
-// VISA_SUBMISSION_ROLES, config/visaSubmission.js (ADMIN, TEAM_LEAD; an OWNER through hasRole).
+// Visa Submission (the merged file, the unsigned save, and the VISA_SUBMISSION document's upload and
+// removal): VISA_SUBMISSION_ROLES, config/visaSubmission.js (ADMIN, TEAM_LEAD; an OWNER through hasRole).
+// Verify documents (Document Submission's completion): DOCUMENTS_VERIFIER_ROLES (ADMIN, OWNER, TEAM_LEAD,
+// and an ANALYST for their allocated candidates; candidateVerificationService.js). Verify details: ADMIN.
 
 // Admin dashboard API, mounted at /api/admin (Phase 10). Read-only except
 // the review actions (approve, keep pending, remove from review) and the
@@ -620,7 +624,12 @@ export function createAdminRouter({
             return await run();
         } catch (error) {
             if (error instanceof CandidateError) {
-                return res.status(error.status).json({ message: error.message, code: error.code, ...(error.passportId ? { passportId: error.passportId } : {}) });
+                return res.status(error.status).json({
+                    message: error.message, code: error.code,
+                    ...(error.passportId ? { passportId: error.passportId } : {}),
+                    // What is missing (409 VISA_PREREQUISITES_MISSING, 409 DOCUMENTS_MISSING).
+                    ...(Array.isArray(error.missing) ? { missing: error.missing } : {}),
+                });
             }
             throw error;
         }
@@ -642,8 +651,18 @@ export function createAdminRouter({
     const REGISTRATION_STAGE = "CANDIDATE_DETAILS";
     const REGISTRATION_DOCUMENTS = REGISTRATION_DOCUMENT_TYPES;
     const registrationOnly = (req) => hasRole(req.user.role, [REGISTRATION_DESK]);
-    // A candidate as the user may see it: REGISTRATION_DESK gets the registration view only.
-    const candidateFor = (req, details) => (registrationOnly(req) ? registrationView(details) : details);
+    // A candidate as the user may see it: REGISTRATION_DESK gets the registration view only. Everyone else
+    // also gets `permissions`: what this user may do on it (for the page to show or hide actions; every
+    // action is checked again on its own route).
+    const permissionsFor = (req) => ({
+        verifyDocuments: mayVerify(req.user, "DOCUMENTS"),
+        verifyDetails: mayVerify(req.user, "DETAILS"),
+        visaSubmission: hasRole(req.user.role, VISA_SUBMISSION_ROLES),
+    });
+    const candidateFor = (req, details) => {
+        if (!details) return details;
+        return registrationOnly(req) ? registrationView(details) : { ...details, permissions: permissionsFor(req) };
+    };
     const forbidden = (res) => res.status(403).json({ message: "Insufficient permissions" });
     // The VISA_SUBMISSION document is uploaded and removed by VISA_SUBMISSION_ROLES only (removal:
     // removeCandidateDocument checks the stored record); every other type keeps its route's tier.
@@ -759,16 +778,19 @@ export function createAdminRouter({
         }))));
     });
 
-    // Manual verification of a candidate's details or documents (candidateVerificationService.js):
-    // ADMIN only, explicit, audited. The Candidate list Status reads it.
-    router.post("/candidates/:passportId/verification", requireRole(ADMINS_ONLY), async (req, res) => {
+    // Manual verification of a candidate's details or documents (candidateVerificationService.js), explicit
+    // and audited. DOCUMENTS (verify / remove): DOCUMENTS_VERIFIER_ROLES, an ANALYST only for an allocated
+    // candidate (storedCandidateId: 404 otherwise); it is the only way Document Submission completes.
+    // DETAILS: ADMIN only, as before. The service checks role and scope again.
+    router.post("/candidates/:passportId/verification", requireRole(DOCUMENTS_VERIFIER_ROLES), async (req, res) => {
         if (!isValidCandidateIdParam(req.params.passportId)) return invalidCandidateId(res);
         const parsed = parseVerificationBody(req.body);
         if (parsed.errors) return res.status(400).json({ message: "Invalid request body", errors: parsed.errors });
+        if (!mayVerify(req.user, parsed.values.kind)) return forbidden(res);
         const client = await resolveDb(db);
-        return candidateAction(res, async () => res.json(await setCandidateVerification({
+        return candidateAction(res, async () => res.json(candidateFor(req, await setCandidateVerification({
             db: client, actor: req.user, passportId: await storedCandidateId(client, req.params.passportId, req.user), ...parsed.values,
-        })));
+        }))));
     });
 
     // A candidate's final status (candidateFinalStatusService.js): Departed, Visa Not Going,
@@ -893,6 +915,31 @@ export function createAdminRouter({
         });
     });
 
+    // The unsigned merged file (visaUnsignedService.js): the browser uploads it straight to storage, to
+    // VISA SUBMISSION/{today}/{JobCode of the active Job}/Plan B/{passportId}_Unsigned.pdf (overwritten).
+    // upload-target resolves the Job and the path; 200 { skipped: true, reason, message } when there is no
+    // active Job or the declared size is above the limit. finalize checks the stored object and audits it.
+    // Not gated by the signed upload's prerequisites.
+    router.post("/candidates/:passportId/visa-submission/unsigned/upload-target", requireRole(VISA_SUBMISSION_ROLES), async (req, res) => {
+        if (!isValidCandidateIdParam(req.params.passportId)) return invalidCandidateId(res);
+        const parsed = parseUnsignedTargetBody(req.body);
+        if (parsed.errors) return res.status(400).json({ message: "Invalid request body", errors: parsed.errors });
+        const [client, storage] = await Promise.all([resolveDb(db), resolveBucket(bucket)]);
+        return candidateAction(res, async () => res.json(await createUnsignedUploadTarget({
+            db: client, bucket: storage, passportId: await storedCandidateId(client, req.params.passportId, req.user), fileSize: parsed.values.fileSize,
+        })));
+    });
+
+    router.post("/candidates/:passportId/visa-submission/unsigned/finalize", requireRole(VISA_SUBMISSION_ROLES), async (req, res) => {
+        if (!isValidCandidateIdParam(req.params.passportId)) return invalidCandidateId(res);
+        const parsed = parseUnsignedFinalizeBody(req.body);
+        if (parsed.errors) return res.status(400).json({ message: "Invalid request body", errors: parsed.errors });
+        const [client, storage] = await Promise.all([resolveDb(db), resolveBucket(bucket)]);
+        return candidateAction(res, async () => res.status(201).json(await finalizeUnsignedUpload({
+            db: client, bucket: storage, actor: req.user, passportId: await storedCandidateId(client, req.params.passportId, req.user), path: parsed.values.path,
+        })));
+    });
+
     // Called when the user confirms the merged download: one audit entry, the slots included and excluded.
     router.post("/candidates/:passportId/visa-submission/merged-download", requireRole(VISA_SUBMISSION_ROLES), async (req, res) => {
         if (!isValidCandidateIdParam(req.params.passportId)) return invalidCandidateId(res);
@@ -906,8 +953,9 @@ export function createAdminRouter({
 
     // ---------------------------------------------------------------- visa submission extraction (VISA_SUBMISSION_ROLES)
     // Phase 2 (visaExtractionService.js, visaSubmissionStorage.js): a Job's signed submissions copied into
-    // VISA SUBMISSION/{date}/Plan B/ with the Client's Excel files, and a read-only browser of
-    // VISA SUBMISSION/ (no other part of the bucket, no signed URLs).
+    // VISA SUBMISSION/{date}/{JobCode}/Plan B/ with the Job's Excel files in VISA SUBMISSION/{date}/{JobCode}/,
+    // and a read-only browser of VISA SUBMISSION/ (no other part of the bucket, no signed URLs). The browser
+    // lists and serves every file below the root, the unsigned {passportId}_Unsigned.pdf files included.
     const extractionJobParam = (req, res) => {
         if (isValidJobIdParam(req.params.jobId)) return true;
         res.status(404).json({ message: "Job not found", code: "JOB_NOT_FOUND" });

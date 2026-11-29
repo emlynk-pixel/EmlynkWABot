@@ -1,5 +1,5 @@
-// Visa Submission Phase 2: eligibility, the extraction into VISA SUBMISSION/{date}/Plan B/ (PDF copies and
-// the Client's two Excel files), the per-(date, Client) lock, idempotent retries, the read-only browser
+// Visa Submission Phase 2: eligibility, the extraction into VISA SUBMISSION/{date}/{JobCode}/ (PDF copies in
+// its Plan B/ and the Job's two Excel files next to it), the per-(date, Job) lock, idempotent retries, the read-only browser
 // (folder list, file stream, ZIP) and the audit entries. On a REAL PostgreSQL (PGlite, every migration
 // applied, including 20261124140000_visa_submission_extractions) through the real Prisma client and the real
 // admin router; the storage bucket is an in-memory fake that behaves like Supabase Storage (list pages of
@@ -137,11 +137,11 @@ const ok = (response, status = 200) => {
     return response.body;
 };
 
-// A Job of a new Client, with job types in this order (the first is the Primary Trade).
+// A Job of the Client of that name (created when new), with job types in this order (the first is the Primary Trade).
 async function createJob({ clientName = "Acme Builders", trades = ["Mason", "Carpenter"] } = {}) {
     sequence += 1;
     const agent = await prisma.agent.create({ data: { name: `VX Agent ${sequence}`, countryCode: "RO" } });
-    const client = await prisma.client.create({ data: { name: clientName } });
+    const client = await prisma.client.findFirst({ where: { name: clientName } }) ?? await prisma.client.create({ data: { name: clientName } });
     const job = await prisma.job.create({ data: { jobCode: `JOB-2026-${800000 + sequence}`, clientId: client.id, responsibleAgentId: agent.id, countryCode: "RO", createdById: USERS.ADMIN.adminId } });
     for (const [index, name] of trades.entries()) {
         jobTypeSeq += 1;
@@ -180,7 +180,10 @@ async function candidate(job, passportId, { firstName = "Nimal", otherName = "Pe
 }
 
 const today = () => businessDateOf(new Date());
-const folderOf = (date = today()) => `${VISA_SUBMISSION_ROOT}/${date}/${VISA_SUBMISSION_PLAN_FOLDER}`;
+// The Job's folder of the day (the Excel files) and its Plan B/ (the PDFs); `rel`: below the root.
+const jobDirOf = (job, date = today()) => `${VISA_SUBMISSION_ROOT}/${date}/${job.jobCode}`;
+const folderOf = (job, date = today()) => `${jobDirOf(job, date)}/${VISA_SUBMISSION_PLAN_FOLDER}`;
+const relPlan = (job, date = today()) => `${date}/${job.jobCode}/${VISA_SUBMISSION_PLAN_FOLDER}`;
 const extract = (who, job, passportIds) => api(who, "POST", `/visa-submission/extraction/jobs/${job.id}/extract`, { passportIds });
 
 async function readSheet(path) {
@@ -215,7 +218,8 @@ describe("eligibility", () => {
 
         const preview = ok(await api(USERS.ADMIN, "GET", `/visa-submission/extraction/jobs/${job.id}`));
         assert.deepEqual(preview.candidates.map((c) => c.passportId), ["P0000001", "P0000002", "P0000003"]);
-        assert.equal(preview.folder, folderOf());
+        assert.equal(preview.folder, folderOf(job));
+        assert.equal(preview.jobFolder, jobDirOf(job));
         assert.deepEqual(preview.files, { candidateDetails: "Candidate_Details_Acme Builders.xlsx", extraDetails: "Extra_Details_Acme Builders.xlsx" });
         assert.deepEqual(preview.skipped, []);
         assert.equal(preview.job.primaryTrade, "Mason");
@@ -275,7 +279,7 @@ describe("storage", () => {
         const job = await createJob();
         const signed = await candidate(job, "P0000041");
         const answer = ok(await extract(USERS.ADMIN, job, ["P0000041"]));
-        const target = `${folderOf()}/P0000041.pdf`;
+        const target = `${folderOf(job)}/P0000041.pdf`;
         assert.deepEqual(answer.extracted, [{ passportId: "P0000041", documentId: signed.documentId, file: target }]);
         assert.ok(bucket.bytes(target).equals(signed.bytes));
         assert.ok(bucket.bytes(signed.storagePath).equals(signed.bytes), "the original stays where it was");
@@ -286,9 +290,9 @@ describe("storage", () => {
     test("an existing {passportId}.pdf is replaced (Supabase's copy refuses an existing destination)", async () => {
         const job = await createJob();
         await candidate(job, "P0000042");
-        bucket.store(`${folderOf()}/P0000042.pdf`, Buffer.from("old"));
+        bucket.store(`${folderOf(job)}/P0000042.pdf`, Buffer.from("old"));
         ok(await extract(USERS.ADMIN, job, ["P0000042"]));
-        assert.match(bucket.bytes(`${folderOf()}/P0000042.pdf`).toString(), /^%PDF/);
+        assert.match(bucket.bytes(`${folderOf(job)}/P0000042.pdf`).toString(), /^%PDF/);
     });
 
     test("the folder date is the Asia/Colombo business day, not UTC (around midnight)", async () => {
@@ -299,9 +303,9 @@ describe("storage", () => {
         const before = await extractBatch({ db: prisma, bucket, actor: USERS.ADMIN, jobId: job.id, passportIds: ["P0000043"], now: new Date("2026-11-24T18:29:59Z") });
         const afterMidnight = await extractBatch({ db: prisma, bucket, actor: USERS.ADMIN, jobId: job.id, passportIds: ["P0000044"], now: new Date("2026-11-24T18:30:00Z") });
         assert.deepEqual([before.date, afterMidnight.date], ["2026-11-24", "2026-11-25"]);
-        assert.ok(bucket.bytes(`${folderOf("2026-11-24")}/P0000043.pdf`));
-        assert.ok(bucket.bytes(`${folderOf("2026-11-25")}/P0000044.pdf`));
-        assert.ok(bucket.bytes(`${folderOf("2026-11-25")}/Candidate_Details_Acme Builders.xlsx`));
+        assert.ok(bucket.bytes(`${folderOf(job, "2026-11-24")}/P0000043.pdf`));
+        assert.ok(bucket.bytes(`${folderOf(job, "2026-11-25")}/P0000044.pdf`));
+        assert.ok(bucket.bytes(`${jobDirOf(job, "2026-11-25")}/Candidate_Details_Acme Builders.xlsx`));
     });
 
     test("a failed PDF copy is reported for that candidate only; nothing is recorded for it and it stays eligible", async () => {
@@ -314,7 +318,7 @@ describe("storage", () => {
         assert.deepEqual(answer.failed, [{ passportId: "P0000046", reason: "PDF_COPY_FAILED" }]);
         assert.equal(answer.remaining, 1);
         assert.equal(await prisma.visaSubmissionExtraction.count(), 1);
-        assert.deepEqual(dataRows(await readSheet(`${folderOf()}/Candidate_Details_Acme Builders.xlsx`), 2).map((r) => r[2]), ["P0000045"]);
+        assert.deepEqual(dataRows(await readSheet(`${jobDirOf(job)}/Candidate_Details_Acme Builders.xlsx`), 2).map((r) => r[2]), ["P0000045"]);
     });
 
     test("client names become readable, safe file names", () => {
@@ -328,8 +332,8 @@ describe("storage", () => {
 // ---------------------------------------------------------------- Excel
 
 describe("Excel", () => {
-    const candidatePath = (client = "Acme Builders") => `${folderOf()}/Candidate_Details_${client}.xlsx`;
-    const extraPath = (client = "Acme Builders") => `${folderOf()}/Extra_Details_${client}.xlsx`;
+    const candidatePath = (job, client = "Acme Builders") => `${jobDirOf(job)}/Candidate_Details_${client}.xlsx`;
+    const extraPath = (job, client = "Acme Builders") => `${jobDirOf(job)}/Extra_Details_${client}.xlsx`;
 
     test("exact headers and title, the mapping, soft skills, empty Profession and GROUP", async () => {
         const job = await createJob();
@@ -341,7 +345,7 @@ describe("Excel", () => {
         await candidate(job, "P0000053", { firstName: "Sunil", otherName: "Fernando", document: { minutesAgo: 10 }, details: { teamLeadingSkills: false, canReadDrawings: true, englishKnowledge: "VERY GOOD" } });
         ok(await extract(USERS.ADMIN, job, ["P0000053", "P0000051", "P0000052"]));
 
-        const details = await readSheet(candidatePath());
+        const details = await readSheet(candidatePath(job));
         assert.deepEqual(rowValues(details, 1), [...CANDIDATE_DETAILS_HEADERS]);
         assert.deepEqual(CANDIDATE_DETAILS_HEADERS, ["First name", "Last name", "Passport number", "Profession"]);
         assert.deepEqual(dataRows(details, 2), [
@@ -350,7 +354,7 @@ describe("Excel", () => {
             ["Sunil", "Fernando", "P0000053", ""],
         ]);
 
-        const extra = await readSheet(extraPath());
+        const extra = await readSheet(extraPath(job));
         assert.equal(extra.getCell(1, 1).value, "EXTRA DETAIL FOR (Acme Builders)");
         assert.equal(extra.getCell(1, 1).font.bold, true);
         assert.equal(extra.getCell(1, 1).fill.fgColor.argb, "FFFFFF00");
@@ -382,30 +386,37 @@ describe("Excel", () => {
         await candidate(job, "P0000063", { document: { minutesAgo: 10 } });
         ok(await extract(USERS.ADMIN, job, ["P0000061", "P0000062"]));
         ok(await extract(USERS.ADMIN, job, ["P0000063"]));
-        assert.deepEqual(dataRows(await readSheet(extraPath()), 3).map((r) => [r[1], r[6]]), [[1, "P0000061"], [2, "P0000062"], [3, "P0000063"]]);
+        assert.deepEqual(dataRows(await readSheet(extraPath(job)), 3).map((r) => [r[1], r[6]]), [[1, "P0000061"], [2, "P0000062"], [3, "P0000063"]]);
 
         // Same-day re-upload of P0000062 with new details.
         await prisma.document.updateMany({ where: { passportId: "P0000062", documentType: "VISA_SUBMISSION" }, data: { verificationStatus: "SUPERSEDED" } });
         const reupload = await signedDocument("P0000062", { minutesAgo: 1 });
         await prisma.candidate.update({ where: { passportId: "P0000062" }, data: { firstName: "Renamed" } });
         ok(await extract(USERS.ADMIN, job, ["P0000062"]));
-        const extra = dataRows(await readSheet(extraPath()), 3);
+        const extra = dataRows(await readSheet(extraPath(job)), 3);
         assert.deepEqual(extra.map((r) => [r[1], r[2], r[6]]), [[1, "Nimal", "P0000061"], [2, "Renamed", "P0000062"], [3, "Nimal", "P0000063"]]);
-        assert.deepEqual(dataRows(await readSheet(candidatePath()), 2).map((r) => [r[0], r[2]]), [["Nimal", "P0000061"], ["Renamed", "P0000062"], ["Nimal", "P0000063"]]);
-        assert.ok(bucket.bytes(`${folderOf()}/P0000062.pdf`).equals(reupload.bytes), "the PDF is the re-uploaded one");
+        assert.deepEqual(dataRows(await readSheet(candidatePath(job)), 2).map((r) => [r[0], r[2]]), [["Nimal", "P0000061"], ["Renamed", "P0000062"], ["Nimal", "P0000063"]]);
+        assert.ok(bucket.bytes(`${folderOf(job)}/P0000062.pdf`).equals(reupload.bytes), "the PDF is the re-uploaded one");
         assert.equal(await prisma.visaSubmissionExtraction.count({ where: { passportId: "P0000062" } }), 2, "one row per extracted document");
     });
 
-    test("one pair of files per Client", async () => {
+    test("one pair of files per Job, in the Job's folder (two Jobs of the same Client each get their own)", async () => {
         const first = await createJob({ clientName: "Acme Builders" });
         const second = await createJob({ clientName: "Beta Steel", trades: ["Welder"] });
+        const third = await createJob({ clientName: "Acme Builders", trades: ["Carpenter"] });
         await candidate(first, "P0000071");
         await candidate(second, "P0000072");
+        await candidate(third, "P0000073");
         ok(await extract(USERS.ADMIN, first, ["P0000071"]));
         ok(await extract(USERS.ADMIN, second, ["P0000072"]));
-        assert.deepEqual(dataRows(await readSheet(extraPath("Acme Builders")), 3).map((r) => [r[4], r[6]]), [["Mason", "P0000071"]]);
-        assert.deepEqual(dataRows(await readSheet(extraPath("Beta Steel")), 3).map((r) => [r[1], r[4], r[6]]), [[1, "Welder", "P0000072"]]);
-        assert.equal((await readSheet(extraPath("Beta Steel"))).getCell(1, 1).value, "EXTRA DETAIL FOR (Beta Steel)");
+        ok(await extract(USERS.ADMIN, third, ["P0000073"]));
+        assert.deepEqual(dataRows(await readSheet(extraPath(first, "Acme Builders")), 3).map((r) => [r[4], r[6]]), [["Mason", "P0000071"]]);
+        assert.deepEqual(dataRows(await readSheet(extraPath(second, "Beta Steel")), 3).map((r) => [r[1], r[4], r[6]]), [[1, "Welder", "P0000072"]]);
+        assert.equal((await readSheet(extraPath(second, "Beta Steel"))).getCell(1, 1).value, "EXTRA DETAIL FOR (Beta Steel)");
+        assert.deepEqual(dataRows(await readSheet(extraPath(third, "Acme Builders")), 3).map((r) => [r[1], r[4], r[6]]), [[1, "Carpenter", "P0000073"]], "the same Client's other Job: its own file, own Running No.");
+        assert.ok(bucket.bytes(`${folderOf(third)}/P0000073.pdf`) && !bucket.bytes(`${folderOf(first)}/P0000073.pdf`));
+        const day = ok(await api(USERS.ADMIN, "GET", `/visa-submission/storage?path=${encodeURIComponent(today())}`));
+        assert.deepEqual(day.entries.map((e) => [e.name, e.type]), [[first.jobCode, "folder"], [second.jobCode, "folder"], [third.jobCode, "folder"]]);
     });
 });
 
@@ -415,7 +426,7 @@ describe("lock and retries", () => {
     test("a held lock is 409 EXTRACTION_IN_PROGRESS; an expired one is taken over", async () => {
         const job = await createJob();
         await candidate(job, "P0000081");
-        const lockKey = `${today()}/Acme Builders`;
+        const lockKey = `${today()}/${job.jobCode}`;
         await prisma.visaSubmissionExtractionLock.create({ data: { lockKey, holder: crypto.randomUUID(), expiresAt: new Date(Date.now() + 60_000) } });
         const busy = await extract(USERS.ADMIN, job, ["P0000081"]);
         assert.deepEqual([busy.status, busy.body], [409, { message: "Extraction in progress, try again", code: "EXTRACTION_IN_PROGRESS" }]);
@@ -441,11 +452,14 @@ describe("lock and retries", () => {
         assert.equal(await prisma.visaSubmissionExtraction.count(), 1);
     });
 
-    test("another Client's lock does not block", async () => {
+    test("another Job's lock does not block, even of the same Client (the lock is per date and Job)", async () => {
         const job = await createJob();
+        const sameClient = await createJob();
         await candidate(job, "P0000083");
-        assert.ok(await acquireExtractionLock(prisma, `${today()}/Someone Else`));
+        assert.ok(await acquireExtractionLock(prisma, `${today()}/${sameClient.jobCode}`));
+        assert.ok(await acquireExtractionLock(prisma, `${today()}/Acme Builders`), "the old per-Client key is no longer used");
         assert.equal(ok(await extract(USERS.ADMIN, job, ["P0000083"])).extracted.length, 1);
+        assert.equal(await prisma.visaSubmissionExtractionLock.count(), 2, "only this batch's own lock was taken and released");
     });
 
     test("a failed Excel update records nothing (502); the retry completes without duplicate rows; a repeated batch is skipped", async () => {
@@ -461,8 +475,8 @@ describe("lock and retries", () => {
         bucket.failUpload.clear();
         const retried = ok(await extract(USERS.ADMIN, job, ["P0000084", "P0000085"]));
         assert.deepEqual([retried.extracted.length, retried.remaining], [2, 0]);
-        assert.deepEqual(dataRows(await readSheet(`${folderOf()}/Candidate_Details_Acme Builders.xlsx`), 2).map((r) => r[2]), ["P0000084", "P0000085"]);
-        assert.deepEqual(dataRows(await readSheet(`${folderOf()}/Extra_Details_Acme Builders.xlsx`), 3).map((r) => [r[1], r[6]]), [[1, "P0000084"], [2, "P0000085"]]);
+        assert.deepEqual(dataRows(await readSheet(`${jobDirOf(job)}/Candidate_Details_Acme Builders.xlsx`), 2).map((r) => r[2]), ["P0000084", "P0000085"]);
+        assert.deepEqual(dataRows(await readSheet(`${jobDirOf(job)}/Extra_Details_Acme Builders.xlsx`), 3).map((r) => [r[1], r[6]]), [[1, "P0000084"], [2, "P0000085"]]);
 
         const uploadsBefore = bucket.uploads.length;
         const again = ok(await extract(USERS.ADMIN, job, ["P0000084", "P0000085"]));
@@ -505,8 +519,8 @@ describe("lock and retries", () => {
         const retried = ok(await extract(USERS.ADMIN, job, ["P0000095", "P0000096"]));
         assert.equal(retried.extracted.length, 2);
         assert.equal(await prisma.visaSubmissionExtraction.count(), 2);
-        assert.deepEqual(dataRows(await readSheet(`${folderOf()}/Candidate_Details_Acme Builders.xlsx`), 2).map((r) => r[2]), ["P0000095", "P0000096"]);
-        assert.deepEqual(dataRows(await readSheet(`${folderOf()}/Extra_Details_Acme Builders.xlsx`), 3).map((r) => [r[1], r[6]]), [[1, "P0000095"], [2, "P0000096"]]);
+        assert.deepEqual(dataRows(await readSheet(`${jobDirOf(job)}/Candidate_Details_Acme Builders.xlsx`), 2).map((r) => r[2]), ["P0000095", "P0000096"]);
+        assert.deepEqual(dataRows(await readSheet(`${jobDirOf(job)}/Extra_Details_Acme Builders.xlsx`), 3).map((r) => [r[1], r[6]]), [[1, "P0000095"], [2, "P0000096"]]);
     });
 
     test("names not eligible are skipped, never processed; the body is validated", async () => {
@@ -541,18 +555,22 @@ describe("browser", () => {
     }
     const q = (path) => `?path=${encodeURIComponent(path)}`;
 
-    test("lists folders and files below VISA SUBMISSION/ only, paginating past 100 entries", async () => {
-        await extractedFolder();
+    test("lists folders and files below VISA SUBMISSION/ only (date / Job / Plan B), paginating past 100 entries", async () => {
+        const { job } = await extractedFolder();
         bucket.store("clients/P0000091/passport/passport.pdf", pdf("secret"));
         const root = ok(await api(USERS.ADMIN, "GET", "/visa-submission/storage"));
         assert.deepEqual(root.entries.map((e) => [e.name, e.type]), [[today(), "folder"]]);
-        const plan = ok(await api(USERS.TEAM_LEAD, "GET", `/visa-submission/storage${q(`${today()}/${VISA_SUBMISSION_PLAN_FOLDER}`)}`));
-        assert.deepEqual(plan.entries.map((e) => [e.name, e.type]), [["Candidate_Details_Acme Builders.xlsx", "file"], ["Extra_Details_Acme Builders.xlsx", "file"], ["P0000091.pdf", "file"]]);
+        const day = ok(await api(USERS.ADMIN, "GET", `/visa-submission/storage${q(today())}`));
+        assert.deepEqual(day.entries.map((e) => [e.name, e.type]), [[job.jobCode, "folder"]]);
+        const jobDir = ok(await api(USERS.ADMIN, "GET", `/visa-submission/storage${q(`${today()}/${job.jobCode}`)}`));
+        assert.deepEqual(jobDir.entries.map((e) => [e.name, e.type]), [[VISA_SUBMISSION_PLAN_FOLDER, "folder"], ["Candidate_Details_Acme Builders.xlsx", "file"], ["Extra_Details_Acme Builders.xlsx", "file"]]);
+        const plan = ok(await api(USERS.TEAM_LEAD, "GET", `/visa-submission/storage${q(relPlan(job))}`));
+        assert.deepEqual(plan.entries.map((e) => [e.name, e.type]), [["P0000091.pdf", "file"]]);
         assert.ok(plan.entries.every((e) => typeof e.size === "number" && e.updatedAt));
 
-        for (let i = 0; i < 230; i += 1) bucket.store(`${folderOf()}/X${String(i).padStart(4, "0")}.pdf`, pdf(i));
-        const many = ok(await api(USERS.ADMIN, "GET", `/visa-submission/storage${q(`${today()}/${VISA_SUBMISSION_PLAN_FOLDER}`)}`));
-        assert.equal(many.entries.length, 233);
+        for (let i = 0; i < 230; i += 1) bucket.store(`${folderOf(job)}/X${String(i).padStart(4, "0")}.pdf`, pdf(i));
+        const many = ok(await api(USERS.ADMIN, "GET", `/visa-submission/storage${q(relPlan(job))}`));
+        assert.equal(many.entries.length, 231);
         assert.equal(many.truncated, false);
         assert.equal((await api(USERS.ADMIN, "GET", `/visa-submission/storage${q("2001-01-01")}`)).status, 404);
     });
@@ -580,38 +598,38 @@ describe("browser", () => {
     });
 
     test("a file is streamed as an attachment with safe headers, and audited", async () => {
-        const { signed } = await extractedFolder();
-        const response = await api(USERS.OWNER, "GET", `/visa-submission/storage/file${q(`${today()}/${VISA_SUBMISSION_PLAN_FOLDER}/P0000091.pdf`)}`);
+        const { job, signed } = await extractedFolder();
+        const response = await api(USERS.OWNER, "GET", `/visa-submission/storage/file${q(`${relPlan(job)}/P0000091.pdf`)}`);
         assert.equal(response.status, 200);
         assert.ok(response.bytes.equals(signed.bytes));
         assert.equal(response.headers.get("content-type"), "application/pdf");
         assert.match(response.headers.get("content-disposition"), /^attachment; filename="P0000091\.pdf"/);
         assert.match(response.headers.get("content-security-policy"), /sandbox/);
         assert.equal(response.headers.get("cache-control"), "no-store");
-        const xlsx = await api(USERS.ADMIN, "GET", `/visa-submission/storage/file${q(`${today()}/${VISA_SUBMISSION_PLAN_FOLDER}/Extra_Details_Acme Builders.xlsx`)}`);
+        const xlsx = await api(USERS.ADMIN, "GET", `/visa-submission/storage/file${q(`${today()}/${job.jobCode}/Extra_Details_Acme Builders.xlsx`)}`);
         assert.equal(xlsx.status, 200);
         assert.match(xlsx.headers.get("content-disposition"), /filename\*=UTF-8''Extra_Details_Acme%20Builders\.xlsx/);
-        assert.equal((await api(USERS.ADMIN, "GET", `/visa-submission/storage/file${q(`${today()}/${VISA_SUBMISSION_PLAN_FOLDER}`)}`)).status, 404, "a folder is not a file");
+        assert.equal((await api(USERS.ADMIN, "GET", `/visa-submission/storage/file${q(relPlan(job))}`)).status, 404, "a folder is not a file");
 
         const audits = await prisma.auditLog.findMany({ where: { action: "VISA_SUBMISSION_FILE_DOWNLOAD" }, orderBy: { createdDate: "asc" } });
         assert.equal(audits.length, 2);
-        assert.deepEqual(JSON.parse(audits[0].newValue), { root: VISA_SUBMISSION_ROOT, path: `${today()}/${VISA_SUBMISSION_PLAN_FOLDER}/P0000091.pdf`, size: signed.bytes.length });
+        assert.deepEqual(JSON.parse(audits[0].newValue), { root: VISA_SUBMISSION_ROOT, path: `${relPlan(job)}/P0000091.pdf`, size: signed.bytes.length });
         assert.equal(audits[0].adminId, USERS.OWNER.adminId);
         assert.equal(categoryOf("VISA_SUBMISSION_FILE_DOWNLOAD"), "DOCUMENT");
     });
 
-    test("a folder is streamed as a ZIP with its files; audited", async () => {
-        const { signed } = await extractedFolder();
+    test("a folder is streamed as a ZIP with its files (the whole day: every Job folder and its Plan B/); audited", async () => {
+        const { job, signed } = await extractedFolder();
         const response = await api(USERS.ADMIN, "GET", `/visa-submission/storage/zip${q(today())}`);
         assert.equal(response.status, 200);
         assert.equal(response.headers.get("content-type"), "application/zip");
         assert.match(response.headers.get("content-disposition"), new RegExp(`^attachment; filename="${today()}\\.zip"`));
         const zip = await JSZip.loadAsync(response.bytes);
         const names = Object.keys(zip.files).filter((n) => !zip.files[n].dir).sort();
-        assert.deepEqual(names, [`${today()}/${VISA_SUBMISSION_PLAN_FOLDER}/Candidate_Details_Acme Builders.xlsx`, `${today()}/${VISA_SUBMISSION_PLAN_FOLDER}/Extra_Details_Acme Builders.xlsx`, `${today()}/${VISA_SUBMISSION_PLAN_FOLDER}/P0000091.pdf`]);
-        assert.ok((await zip.file(`${today()}/${VISA_SUBMISSION_PLAN_FOLDER}/P0000091.pdf`).async("nodebuffer")).equals(signed.bytes));
+        assert.deepEqual(names, [`${today()}/${job.jobCode}/Candidate_Details_Acme Builders.xlsx`, `${today()}/${job.jobCode}/Extra_Details_Acme Builders.xlsx`, `${relPlan(job)}/P0000091.pdf`]);
+        assert.ok((await zip.file(`${relPlan(job)}/P0000091.pdf`).async("nodebuffer")).equals(signed.bytes));
         const workbook = new ExcelJS.Workbook();
-        await workbook.xlsx.load(await zip.file(`${today()}/${VISA_SUBMISSION_PLAN_FOLDER}/Extra_Details_Acme Builders.xlsx`).async("nodebuffer"));
+        await workbook.xlsx.load(await zip.file(`${today()}/${job.jobCode}/Extra_Details_Acme Builders.xlsx`).async("nodebuffer"));
         assert.equal(workbook.worksheets[0].getCell(1, 1).value, "EXTRA DETAIL FOR (Acme Builders)");
 
         const [audit] = await prisma.auditLog.findMany({ where: { action: "VISA_SUBMISSION_ZIP_DOWNLOAD" } });
@@ -620,8 +638,8 @@ describe("browser", () => {
     });
 
     test("a folder over the limit is 413 ZIP_TOO_LARGE before anything is streamed or audited", async () => {
-        await extractedFolder();
-        bucket.store(`${folderOf()}/huge.pdf`, pdf("x"), { size: VISA_ZIP_MAX_BYTES + 1 });
+        const { job } = await extractedFolder();
+        bucket.store(`${folderOf(job)}/huge.pdf`, pdf("x"), { size: VISA_ZIP_MAX_BYTES + 1 });
         bucket.accessed.length = 0;
         const response = await api(USERS.ADMIN, "GET", `/visa-submission/storage/zip${q(today())}`);
         assert.deepEqual([response.status, response.body.code], [413, "ZIP_TOO_LARGE"]);
@@ -637,7 +655,7 @@ describe("security and audit", () => {
         const job = await createJob();
         await candidate(job, "P0000101");
         ok(await extract(USERS.ADMIN, job, ["P0000101"]));
-        const filePath = encodeURIComponent(`${today()}/${VISA_SUBMISSION_PLAN_FOLDER}/P0000101.pdf`);
+        const filePath = encodeURIComponent(`${relPlan(job)}/P0000101.pdf`);
         const routes = [
             ["GET", "/visa-submission/extraction/jobs"],
             ["GET", `/visa-submission/extraction/jobs/${job.id}`],
@@ -665,7 +683,7 @@ describe("security and audit", () => {
         assert.equal(rows.length, 1);
         const value = JSON.parse(rows[0].newValue);
         assert.deepEqual(value, {
-            jobId: job.id, jobCode: job.jobCode, client: "Acme Builders", folder: folderOf(),
+            jobId: job.id, jobCode: job.jobCode, client: "Acme Builders", folder: folderOf(job), jobFolder: jobDirOf(job),
             extractedCount: 1, failedCount: 1, skippedCount: 1, deferredCount: 0,
             extracted: [{ passportId: "P0000111", documentId: a.documentId }],
             failed: [{ passportId: "P0000112", reason: "PDF_COPY_FAILED" }],

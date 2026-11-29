@@ -188,8 +188,9 @@ describe("Candidates: full operational access to every candidate", () => {
         notForbidden(await api(TL, "POST", `/candidates/${FREE}/form-share`, {}), "share the candidate's form link");
     });
 
-    test("verification stays ADMIN only (nothing changes); Candidate Form confirm / reject is open to the Team Lead", async () => {
-        forbidden(await api(TL, "POST", `/candidates/${FREE}/verification`, { kind: "DETAILS", verified: true }), "verification");
+    test("Verify details stays ADMIN only; Verify documents is open to the Team Lead; Candidate Form confirm / reject is open to the Team Lead", async () => {
+        forbidden(await api(TL, "POST", `/candidates/${FREE}/verification`, { kind: "DETAILS", verified: true }), "verify details");
+        notForbidden(await api(TL, "POST", `/candidates/${FREE}/verification`, { kind: "DOCUMENTS", verified: true }), "verify documents (409 here: no documents)");
         for (const action of ["confirm-field", "reject-field", "confirm-all", "reject-all"]) notForbidden(await api(TL, "POST", `/candidates/${FREE}/form-submission/${action}`, {}), action);
         assert.equal(await prisma.candidateVerification.count(), 0);
         notForbidden(await api(USERS.ADMIN, "POST", `/candidates/${FREE}/verification`, { kind: "DETAILS", verified: true }), "ADMIN still verifies");
@@ -423,7 +424,7 @@ const TEAM_LEAD_ROUTES = [
     ["POST", `/review/${REVIEW}/document-type`, false], ["POST", `/review/${REVIEW}/assign-client`, false],
     ["DELETE", `/temporary-documents/${NO_ID}`, false], ["POST", `/documents/${NO_ID}/police-date`, false],
     ["GET", "/candidates", true], ["POST", "/candidates", true], ["GET", `/candidates/${P}`, true], ["PUT", `/candidates/${P}`, true],
-    ["PUT", `/candidates/${P}/stages/VISA_APPROVAL`, true], ["POST", `/candidates/${P}/verification`, false],
+    ["PUT", `/candidates/${P}/stages/VISA_APPROVAL`, true], ["POST", `/candidates/${P}/verification`, true],
     ["POST", `/candidates/${P}/documents/upload-target`, true], ["POST", `/candidates/${P}/documents/finalize`, true],
     ["POST", `/candidates/${P}/documents/${NO_ID}/remove`, true], ["GET", `/candidates/${P}/call-logs`, true],
     ["POST", `/candidates/${P}/call-logs`, true], ["POST", `/candidates/${P}/call-logs/${NO_ID}/follow-up`, true],

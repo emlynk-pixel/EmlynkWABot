@@ -1,5 +1,6 @@
-// Visa Submission Phase 2: the two Excel files of a Client in VISA SUBMISSION/{date}/Plan B/
-// (visaExtractionService.js writes them under the per-(date, Client) lock):
+// Visa Submission Phase 2: the two Excel files of a Job in VISA SUBMISSION/{date}/{JobCode}/, named after its
+// Client (visaExtractionService.js writes them under the per-(date, Job) lock; the folder migration script
+// rebuilds them from the extraction records with these same functions):
 //   Candidate_Details_{Client}.xlsx  First name | Last name | Passport number | Profession
 //   Extra_Details_{Client}.xlsx      a title row, then the eleven columns of EXTRA_DETAILS_HEADERS
 // Each run adds its candidates in extraction order; a passport number that already has a row (the same

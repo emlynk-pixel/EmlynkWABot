@@ -21,7 +21,8 @@
 //            CANDIDATE_DETAILS_COLLECTED   the Candidate details stage is complete
 //            FORM_SUBMITTED                the candidate submitted the Candidate Form
 //            ADDITIONAL_DETAILS_COLLECTED  every Additional details field is filled (additionalDetailsCompletion.js)
-//        5 DOCUMENTS_VERIFIED          the Document submission stage is complete
+//        5 DOCUMENTS_VERIFIED          the Document submission stage is complete (Verify documents recorded:
+//                                      candidate_verification.documents_verified_at; the only way it completes)
 //        6 VISA_DOCUMENT_READY         the Visa submission stage is complete
 //      VISA_SUBMITTED (import "Submit", or completed by hand) keeps its old meaning: the Visa submission
 //      stage is complete. It is shown whenever that holds but steps 1-5 do not all hold (a sheet-imported
@@ -105,11 +106,13 @@ const subStatus = (code) => ({ ...status(code), group: status(WORKFLOW_STATUS.CA
 //   candidateDetailsCompleted     the Candidate details stage is complete (automaticStageMissing)
 //   formSubmitted       the Candidate Form was submitted (candidate_form_access.status = SUBMITTED)
 //   additionalDetailsCompleted    every Additional details field is filled (additionalDetailsCompletion.js)
-//   documentSubmissionCompleted   the Document submission stage is complete (every required document on record)
+//   documentSubmissionCompleted   the Document submission stage is complete (the documents are verified:
+//                                 candidate_verification.documents_verified_at is set)
 //   visaSubmitted       the Visa submission stage is completed
 //   visaApproved        the Visa approval stage is completed
 //   departed            candidate.departed_at is set
-// detailsVerified / documentsVerified (the manual verifications) may be passed and are ignored.
+// detailsVerified / documentsVerified may be passed and are ignored (documentsVerified is the same signal
+// as documentSubmissionCompleted, which is what is read).
 export function deriveCandidateWorkflowStatus({
     outcome = null, testResult = null, hasCurrentJob = false, candidateDetailsCompleted = false, formSubmitted = false,
     additionalDetailsCompleted = false, documentSubmissionCompleted = false, visaSubmitted = false, visaApproved = false, departed = false,

@@ -25,7 +25,8 @@ const candidate = (n: number) => ({ passportId: `N000000${n}`, firstName: `FIRST
 const preview = (count: number, batchSize = 2): ExtractionPreview => ({
     job: { jobId: JOB_ID, jobCode: "JC-001", companyJobId: "CJ-9", status: "PROCESSING", client: CLIENT, primaryTrade: "Welder" },
     date: "2026-11-24",
-    folder: "VISA SUBMISSION/2026-11-24/Plan B",
+    folder: "VISA SUBMISSION/2026-11-24/JC-001/Plan B",
+    jobFolder: "VISA SUBMISSION/2026-11-24/JC-001",
     files: { candidateDetails: "ACME BUILDERS - Candidate Details.xlsx", extraDetails: "ACME BUILDERS - Extra Details.xlsx" },
     candidates: Array.from({ length: count }, (_, i) => candidate(i + 1)),
     skipped: [{ passportId: "N0000099", reason: "INVALID_PASSPORT_NUMBER", message: "The passport number is not valid" }],
@@ -158,7 +159,9 @@ describe("Visa Submission: Extract", () => {
         const items = within(within(dialog).getByRole("list", { name: "Candidates to extract" })).getAllByRole("listitem").map((li) => li.textContent);
         expect(items).toEqual(["N0000001 · FIRST1 LAST1", "N0000002 · FIRST2 LAST2", "N0000003 · FIRST3 LAST3"]);
         expect(within(dialog).getByText("N0000099: The passport number is not valid")).toBeInTheDocument();
-        expect(within(dialog).getByText("VISA SUBMISSION/2026-11-24/Plan B")).toBeInTheDocument();
+        // The Job's folder (the Excel files) and its Plan B folder (the PDFs).
+        expect(within(dialog).getByText("VISA SUBMISSION/2026-11-24/JC-001")).toBeInTheDocument();
+        expect(within(dialog).getByText("VISA SUBMISSION/2026-11-24/JC-001/Plan B")).toBeInTheDocument();
         expect(within(dialog).getByText(/ACME BUILDERS - Candidate Details\.xlsx/)).toBeInTheDocument();
         expect(within(dialog).getByText(/ACME BUILDERS - Extra Details\.xlsx/)).toBeInTheDocument();
         await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
@@ -286,7 +289,32 @@ describe("Visa Submission: Files", () => {
         expect(await screen.findByRole("button", { name: "2026-11-24" }, RENDER_STEP)).toBeInTheDocument();
     });
 
-    test("a file and a folder ZIP download with auth and the server's file name", { timeout: 20_000 }, async () => {
+    test("browses the job-folder layout: date > JobCode > Excel files and Plan B > PDFs, the unsigned PDF included and downloadable", { timeout: 20_000 }, async () => {
+        const jobDir = "2026-11-29/JOB-2026-000123";
+        const entry = (name: string, type: "file" | "folder", size: number | null = null) => ({ name, type, size, updatedAt: null });
+        const { calls, saved } = await openPage("ADMIN", {
+            [STORAGE]: storage({
+                "": { root: "VISA SUBMISSION", path: "", entries: [entry("2026-11-29", "folder")], truncated: false },
+                "2026-11-29": { root: "VISA SUBMISSION", path: "2026-11-29", entries: [entry("JOB-2026-000123", "folder")], truncated: false },
+                [jobDir]: { root: "VISA SUBMISSION", path: jobDir, entries: [entry("ACME - Candidate Details.xlsx", "file", 4096), entry("Plan B", "folder")], truncated: false },
+                [`${jobDir}/Plan B`]: { root: "VISA SUBMISSION", path: `${jobDir}/Plan B`, entries: [entry("N0000002.pdf", "file", 2048), entry("N0000002_Unsigned.pdf", "file", 1024)], truncated: false },
+            }),
+            [`GET ${API}/storage/file`]: { status: 200, body: "pdf", headers: { "Content-Disposition": 'attachment; filename="N0000002_Unsigned.pdf"' } },
+        });
+        const user = userEvent.setup();
+        await user.click(await screen.findByRole("button", { name: "2026-11-29" }, RENDER_STEP));
+        await user.click(await screen.findByRole("button", { name: "JOB-2026-000123" }, RENDER_STEP));
+        expect(await screen.findByText("ACME - Candidate Details.xlsx", undefined, RENDER_STEP)).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Plan B" }));
+        // Both the signed and the unsigned PDF are listed (nothing is filtered out), with a download each.
+        expect(await screen.findByRole("button", { name: "Download N0000002_Unsigned.pdf" }, RENDER_STEP)).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Download N0000002.pdf" })).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Download N0000002_Unsigned.pdf" }));
+        await waitFor(() => expect(saved).toEqual(["N0000002_Unsigned.pdf"]));
+        expect(calls.find((c) => c.url.pathname === `${API}/storage/file`)!.url.search).toBe("?path=2026-11-29%2FJOB-2026-000123%2FPlan%20B%2FN0000002_Unsigned.pdf");
+    });
+
+    test("a file and a folder ZIP download with auth and the server's file name",{ timeout: 20_000 }, async () => {
         const { calls, saved } = await openPage("ADMIN", {
             [`GET ${API}/storage/file`]: { status: 200, body: "pdf", headers: { "Content-Disposition": 'attachment; filename="N0000001.pdf"' } },
             [`GET ${API}/storage/zip`]: { status: 200, body: "zip", headers: { "Content-Disposition": 'attachment; filename="2026-11-24 - Plan B.zip"' } },

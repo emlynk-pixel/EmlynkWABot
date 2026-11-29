@@ -37,6 +37,7 @@ import {
 import { createAdminRouter } from "../src/routes/admin.js";
 import { errorHandler } from "../src/middleware/errorHandler.js";
 import { noRateLimit } from "./helpers/fakeAdminDb.js";
+import { completeAdditionalDetailsData } from "./helpers/completeAdditionalDetails.js";
 
 const ADMIN = { adminId: "admin-1", name: "Test Admin", role: "ADMIN", status: "ACTIVE" };
 const PDF = Buffer.concat([Buffer.from("%PDF-1.7\n"), Buffer.alloc(64, 0x20)]);
@@ -237,6 +238,21 @@ function createFakeBucket() {
     };
     return bucket;
 }
+
+// The signed Visa Submission's upload prerequisites on the fake record (candidateService.js
+// visaUploadReadiness): Candidate Details complete (a passport on record), Additional Details complete and
+// the documents verified (candidate_verification). The gate itself is tested on PostgreSQL
+// (documentSubmissionVerification.test.js).
+const readyForSignedUpload = (db, passportId = "N1023757") => {
+    const user = db.state.users.find((u) => u.passportId === passportId);
+    user.additionalDetails = completeAdditionalDetailsData();
+    user.verification = { documentsVerifiedAt: new Date(), documentsVerifiedBy: { name: "Admin" } };
+    db.state.documents.push({
+        documentId: `prereq-passport-${passportId}`, passportId, documentType: "PASSPORT", documentVariant: null, verificationStatus: "VERIFIED",
+        originalFilename: "passport.pdf", receivedDate: new Date("2026-01-01"), createdDate: new Date("2026-01-01"),
+    });
+};
+const visaRows = (db) => db.state.documents.filter((d) => d.documentType === "VISA_SUBMISSION");
 
 const registered = async (db, overrides = {}) => {
     const parsed = parseCandidateBody({ ...VALID_BODY, ...overrides }, { creating: true });
@@ -531,7 +547,7 @@ describe("independent stages", () => {
         assert.deepEqual(stages.map((s) => s.completed), [false, false, false, false, true, true]);
     });
 
-    test("Candidate Details and Document Submission complete automatically from the record; the list agrees", async () => {
+    test("Candidate Details completes from the record; Document Submission only when its documents are verified; the list agrees", async () => {
         const db = createFakeDb();
         const bucket = createFakeBucket();
         await registered(db);
@@ -542,7 +558,8 @@ describe("independent stages", () => {
         assert.equal(stageOf(result, "CANDIDATE_DETAILS").automatic, true);
         assert.equal(stageOf(result, "CANDIDATE_DETAILS").completed, false);
         assert.deepEqual(stageOf(result, "CANDIDATE_DETAILS").missing, ["passport document"]);
-        assert.deepEqual(stageOf(result, "DOCUMENT_SUBMISSION").missing, ["medical", "sl verified police report", "romania police report", "scans"]);
+        assert.deepEqual(stageOf(result, "DOCUMENT_SUBMISSION").missing, ["medical", "sl normal police report", "sl verified police report", "romania police report", "scans"]);
+        assert.equal(stageOf(result, "DOCUMENT_SUBMISSION").completion, "VERIFICATION");
         assert.equal(stageOf(result, "TEST_DETAILS").automatic, false);
 
         // The passport completes Candidate Details: no checkbox needed.
@@ -551,20 +568,38 @@ describe("independent stages", () => {
         assert.deepEqual(stageOf(result, "CANDIDATE_DETAILS").missing, []);
         assert.deepEqual(await listed(), [false, false, true, false, false, false]);
 
-        const uploads = [["MEDICAL", null], ["POLICE_REPORT", "SL_VERIFIED"], ["POLICE_REPORT", "ROMANIA"], ["SCAN", null]];
+        const uploads = [["MEDICAL", null], ["POLICE_REPORT", "SL_NORMAL"], ["POLICE_REPORT", "SL_VERIFIED"], ["POLICE_REPORT", "ROMANIA"], ["SCAN", null]];
         for (const [index, [documentType, variant]] of uploads.entries()) {
             const buffer = Buffer.concat([PDF, Buffer.from([index])]);
             result = await uploadCandidateDocument({ db, bucket, admin: ADMIN, passportId: "N1023757", documentType, variant, mimeType: "application/pdf", buffer });
         }
-        assert.equal(stageOf(result, "DOCUMENT_SUBMISSION").completed, true);
-        assert.deepEqual(await listed(), [false, false, true, true, false, false]);
-        assert.deepEqual(result.requiredDocuments.map((r) => r.documentType), [...REQUIRED_SUBMISSION_DOCUMENTS]);
+        // Every requirement on record: ready to verify, but uploading alone never completes the stage.
+        assert.deepEqual([stageOf(result, "DOCUMENT_SUBMISSION").completed, stageOf(result, "DOCUMENT_SUBMISSION").missing], [false, []]);
+        assert.deepEqual([result.documentSubmission.ready, result.documentSubmission.completed, result.documentSubmission.missing], [true, false, []]);
+        assert.deepEqual(await listed(), [false, false, true, false, false, false]);
+        assert.deepEqual(result.requiredDocuments.map((r) => [r.key, r.documentType, r.variant, r.included]), [
+            ["MEDICAL", "MEDICAL", null, true], ["SL_NORMAL_POLICE_REPORT", "POLICE_REPORT", "SL_NORMAL", true],
+            ["SL_VERIFIED_POLICE_REPORT", "POLICE_REPORT", "SL_VERIFIED", true], ["ROMANIA_POLICE_REPORT", "POLICE_REPORT", "ROMANIA", true], ["SCAN", "SCAN", null, true],
+        ]);
+        assert.ok(!result.requiredDocuments.some((r) => r.documentType === "PASSPORT"), "the passport is not part of Document Submission");
         assert.ok(result.documents.SCAN);
+
+        // Verified (candidate_verification.documents_verified_at; candidateVerificationService.js): complete.
+        db.state.users[0].verification = { documentsVerifiedAt: new Date("2026-11-29T05:00:00Z"), documentsVerifiedBy: { name: "Admin" } };
+        result = await getCandidate({ db, passportId: "N1023757" });
+        assert.deepEqual([stageOf(result, "DOCUMENT_SUBMISSION").completed, stageOf(result, "DOCUMENT_SUBMISSION").completedAt.toISOString()], [true, "2026-11-29T05:00:00.000Z"]);
+        assert.deepEqual([result.documentSubmission.completed, result.documentSubmission.verifiedAt, result.documentSubmission.verifiedBy], [true, "2026-11-29T05:00:00.000Z", "Admin"]);
+        assert.deepEqual(await listed(), [false, false, true, true, false, false]);
 
         // Notes can still be saved; completion can't be set by hand.
         result = await updateStage({ db, passportId: "N1023757", stage: "DOCUMENT_SUBMISSION", values: { notes: "All checked" } });
         assert.equal(stageOf(result, "DOCUMENT_SUBMISSION").notes, "All checked");
         await assert.rejects(updateStage({ db, passportId: "N1023757", stage: "CANDIDATE_DETAILS", values: { completed: false } }), (error) => error.code === "AUTOMATIC_STAGE");
+        // Document Submission: refused by hand too, completed or not; it completes by Verify documents only.
+        for (const completed of [true, false]) {
+            await assert.rejects(updateStage({ db, passportId: "N1023757", stage: "DOCUMENT_SUBMISSION", values: { completed } }),
+                (error) => error.code === "AUTOMATIC_STAGE" && /verifying the documents/.test(error.message));
+        }
     });
 
     describe("registration needs WhatsApp and the passport dates; completing Candidate Details needs the passport, never the address", () => {
@@ -893,7 +928,7 @@ describe("document uploads", () => {
         assert.deepEqual(names("POLICE_REPORT"), { SL_VERIFIED: "POLICE_REPORT-SL_VERIFIED.pdf", ROMANIA: "POLICE_REPORT-ROMANIA.pdf", SL_NORMAL: "POLICE_REPORT-SL_NORMAL.pdf" });
         assert.equal(db.state.documents.filter((d) => d.verificationStatus === "VERIFIED").length, 3, "nothing superseded");
         assert.equal(result.variantDocuments.POLICE_REPORT.untyped, null);
-        assert.ok(result.requiredDocuments.find((r) => r.documentType === "POLICE_REPORT").included);
+        assert.ok(result.requiredDocuments.filter((r) => r.documentType === "POLICE_REPORT").every((r) => r.included), "the three police report requirements");
 
         // A new Romania report supersedes the old Romania one only.
         result = await upload("POLICE_REPORT", "ROMANIA");
@@ -919,7 +954,7 @@ describe("document uploads", () => {
         let result = await getCandidate({ db, passportId: "N1023757" });
         assert.equal(result.variantDocuments.POLICE_REPORT.untyped.documentId, "wa-1");
         assert.deepEqual(Object.values(result.variantDocuments.POLICE_REPORT.byVariant), [null, null, null]);
-        assert.ok(!result.requiredDocuments.find((r) => r.documentType === "POLICE_REPORT").included, "it does not count as the full police report");
+        assert.ok(result.requiredDocuments.filter((r) => r.documentType === "POLICE_REPORT").every((r) => !r.included), "it counts as none of the police report requirements");
 
         result = await uploadCandidateDocument({ db, bucket, admin: ADMIN, passportId: "N1023757", documentType: "POLICE_REPORT", variant: "SL_VERIFIED", mimeType: "application/pdf", buffer: PDF });
         assert.equal(db.state.documents.find((d) => d.documentId === "wa-1").verificationStatus, "VERIFIED");
@@ -1126,6 +1161,7 @@ describe("candidate routes: roles", () => {
             const db = createFakeDb();
             const bucket = createFakeBucket();
             assert.equal((await call("ADMIN", "POST", "/api/admin/candidates", VALID_BODY, db, { bucket })).status, 201);
+            readyForSignedUpload(db);
             return { db, bucket };
         };
         const target = (role, body, db, bucket) => call(role, "POST", "/api/admin/candidates/N1023757/documents/upload-target", { type: "VISA_SUBMISSION", mimeType: "application/pdf", fileSize: PDF.length, fileName: "visa.pdf", ...body }, db, { bucket });
@@ -1163,8 +1199,8 @@ describe("candidate routes: roles", () => {
             const details = (await call("ADMIN", "GET", "/api/admin/candidates/N1023757", undefined, db, { bucket })).body;
             assert.equal(details.stages.find((st) => st.stage === "VISA_SUBMISSION").completed, false);
             assert.equal(details.documents.SCAN, null);
-            assert.deepEqual(details.stages.find((st) => st.stage === "DOCUMENT_SUBMISSION").missing, ["medical", "sl verified police report", "romania police report", "scans"]);
-            assert.deepEqual(details.requiredDocuments.map((r) => r.documentType), [...REQUIRED_SUBMISSION_DOCUMENTS], "not a required submission document");
+            assert.deepEqual(details.stages.find((st) => st.stage === "DOCUMENT_SUBMISSION").missing, ["medical", "sl normal police report", "sl verified police report", "romania police report", "scans"]);
+            assert.deepEqual(details.requiredDocuments.map((r) => r.key), ["MEDICAL", "SL_NORMAL_POLICE_REPORT", "SL_VERIFIED_POLICE_REPORT", "ROMANIA_POLICE_REPORT", "SCAN"], "not a required submission document");
         });
 
         test("the current file can be removed with a reason, audited like any candidate document", async () => {
@@ -1175,7 +1211,7 @@ describe("candidate routes: roles", () => {
             assert.equal((await call("REGISTRATION_DESK", "POST", removePath, { reason: "x" }, db, { bucket })).status, 403, "not the Registration Desk's");
             const analyst = await call("ANALYST", "POST", removePath, { reason: "x" }, db, { bucket });
             assert.deepEqual([analyst.status, analyst.body.code], [403, "VISA_SUBMISSION_FORBIDDEN"], "not an Analyst's");
-            assert.equal(db.state.documents.length, 1, "nothing removed by the Analyst");
+            assert.equal(visaRows(db).length, 1, "nothing removed by the Analyst");
             assert.equal((await call("ADMIN", "POST", removePath, {}, db, { bucket })).status, 400, "a reason is required");
             const removed = await call("ADMIN", "POST", removePath, { reason: "Wrong embassy form" }, db, { bucket });
             assert.equal(removed.status, 200);
@@ -1203,7 +1239,7 @@ describe("candidate routes: roles", () => {
             const disguised = await directUpload("ADMIN", "N1023757", db, bucket, { type: "VISA_SUBMISSION", mimeType: "application/pdf", buffer: PNG });
             assert.equal(disguised.status, 422);
             assert.equal(bucket.objects.size, 0);
-            assert.equal(db.state.documents.length, 0);
+            assert.equal(visaRows(db).length, 0);
             assert.equal(db.state.auditLogs.filter((a) => a.action === "UPLOAD_DOCUMENT").length, 0);
         });
 
@@ -1214,7 +1250,7 @@ describe("candidate routes: roles", () => {
                 assert.equal((await call(role, "POST", "/api/admin/candidates/N1023757/documents/finalize", { type: "VISA_SUBMISSION", mimeType: "application/pdf", uploadId: "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b" }, db, { bucket })).status, 403, role);
             }
             assert.equal(bucket.signedUploads.length, 0);
-            assert.equal(db.state.documents.length, 0);
+            assert.equal(visaRows(db).length, 0);
         });
     });
 
@@ -1674,6 +1710,7 @@ describe("file size limits: 50 MB for the signed Visa Submission", () => {
         const db = createFakeDb();
         const bucket = createFakeBucket();
         await registered(db);
+        readyForSignedUpload(db);
         const visa = await createUploadTarget({ db, bucket, passportId: "N1023757", documentType: "VISA_SUBMISSION", mimeType: "application/pdf", fileSize: 20 * MB });
         assert.equal(visa.maxFileSize, 50 * MB);
         const other = await createUploadTarget({ db, bucket, passportId: "N1023757", documentType: "MEDICAL", mimeType: "application/pdf", fileSize: 10 });

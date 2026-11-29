@@ -36,8 +36,18 @@ export const VISA_SUBMISSION_SLOT_KEYS = Object.freeze(VISA_SUBMISSION_SLOTS.map
 
 // Root of everything Phase 2 writes and the only part of the bucket its browser can reach.
 export const VISA_SUBMISSION_ROOT = "VISA SUBMISSION";
-// VISA SUBMISSION/{YYYY-MM-DD, Asia/Colombo}/Plan B/
+// The layout (path builders: services/visaSubmissionStorage.js), one folder per Job, keyed by its Job code:
+//   VISA SUBMISSION/{YYYY-MM-DD, Asia/Colombo}/{JobCode}/Candidate_Details_{Client}.xlsx
+//   VISA SUBMISSION/{YYYY-MM-DD}/{JobCode}/Extra_Details_{Client}.xlsx
+//   VISA SUBMISSION/{YYYY-MM-DD}/{JobCode}/Plan B/{passportId}.pdf            (signed, the extraction)
+//   VISA SUBMISSION/{YYYY-MM-DD}/{JobCode}/Plan B/{passportId}_Unsigned.pdf   (unsigned, the merged-download save)
+// The layout before job folders was VISA SUBMISSION/{YYYY-MM-DD}/Plan B/ (everything of the day in one folder);
+// scripts/migrateVisaSubmissionToJobFolders.js moves those objects.
 export const VISA_SUBMISSION_PLAN_FOLDER = "Plan B";
+// {passportId}_Unsigned.pdf: the merged, not yet signed submission saved by the merged download.
+export const VISA_UNSIGNED_SUFFIX = "_Unsigned";
+// Same limit as the signed file: the unsigned one is the same merge before signing.
+export const VISA_UNSIGNED_MAX_FILE_SIZE = VISA_SUBMISSION_MAX_FILE_SIZE;
 
 // Candidates per extract request: the admin page sends the preview's list in chunks. Small enough that
 // one request (copies plus the Excel read-modify-write) ends well inside Vercel's 60 s function limit.
@@ -45,6 +55,7 @@ export const VISA_EXTRACTION_BATCH_SIZE = 10;
 export const VISA_EXTRACTION_MAX_BATCH_SIZE = 15;
 
 // The ZIP download of a folder is refused (413 ZIP_TOO_LARGE, before anything is streamed) above these:
-// it is streamed through one Vercel function invocation, which ends after 60 s.
+// it is streamed through one Vercel function invocation, which ends after 60 s. A day's folder now holds
+// one folder per Job (with its Plan B/), so the ZIP of a whole day reaches these sooner than a Job's folder.
 export const VISA_ZIP_MAX_FILES = 300;
 export const VISA_ZIP_MAX_BYTES = 200 * 1024 * 1024;

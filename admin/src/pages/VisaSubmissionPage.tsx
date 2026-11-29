@@ -14,8 +14,9 @@ import { Card, EmptyState, ErrorState, LoadingState, SectionHeading } from "../c
 import { tableCell, tableHead, tableRow } from "../components/ui";
 
 // Visa Submission (roles.ts VISA_SUBMISSION_ROLES; the route guard and the server check the same list):
-// Extract copies a Job's signed submissions into VISA SUBMISSION/{date}/Plan B/ with the Client's
-// Excel files; Files browses VISA SUBMISSION/ and downloads from it through the API (no signed URLs).
+// Extract copies a Job's signed submissions into VISA SUBMISSION/{date}/{JobCode}/Plan B/ with the Client's
+// Excel files in VISA SUBMISSION/{date}/{JobCode}/ (the unsigned {passportId}_Unsigned.pdf copies saved from a
+// candidate's Download land in the same Plan B/; older {date}/Plan B/ folders stay browsable). Files browses VISA SUBMISSION/ and downloads from it through the API (no signed URLs).
 
 // How long to wait before sending a batch again when the server answers 409 EXTRACTION_IN_PROGRESS,
 // how many times to send it, and how many times one candidate may be deferred before it is left for
@@ -61,7 +62,7 @@ export function VisaSubmissionPage() {
             <div>
                 <h1 id="page-title" className="text-headline-lg text-ink">Visa Submission</h1>
                 <p className="mt-1 text-body-sm text-ink-muted">
-                    Extract the signed visa submissions of a job into today's VISA SUBMISSION folder, and download the extracted files.
+                    Extract the signed visa submissions of a job into today's VISA SUBMISSION job folder, and download the extracted files.
                 </p>
             </div>
             <ExtractSection onExtracted={() => setFilesVersion((n) => n + 1)} />
@@ -348,7 +349,8 @@ function PreviewDetails({ preview }: { preview: ExtractionPreview }) {
         <div className="space-y-2">
             <p>Job <strong>{jobLabel(preview.job)}</strong>{preview.job.client ? ` · ${preview.job.client.name}` : ""}</p>
             <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
-                <dt className="text-ink-muted">Folder</dt><dd className="[overflow-wrap:anywhere]">{preview.folder}</dd>
+                {preview.jobFolder && <><dt className="text-ink-muted">Job folder</dt><dd className="[overflow-wrap:anywhere]">{preview.jobFolder}</dd></>}
+                <dt className="text-ink-muted">PDF folder</dt><dd className="[overflow-wrap:anywhere]">{preview.folder}</dd>
                 <dt className="text-ink-muted">Excel files</dt>
                 <dd className="[overflow-wrap:anywhere]">{preview.files.candidateDetails}<br />{preview.files.extraDetails}</dd>
             </dl>
@@ -495,7 +497,7 @@ function FilesSection({ version }: { version: number }) {
                     : <ErrorState message={message} onRetry={folder.reload} />;
             })()}
             {data && entries.length === 0 && (
-                <EmptyState title={path ? "This folder is empty" : "No visa submissions yet"} description={path ? undefined : "Extracted files will appear here, in a folder for each day."} />
+                <EmptyState title={path ? "This folder is empty" : "No visa submissions yet"} description={path ? undefined : "Extracted files will appear here, in a folder for each day and job."} />
             )}
             {data && entries.length > 0 && (
                 <div className="overflow-x-auto">

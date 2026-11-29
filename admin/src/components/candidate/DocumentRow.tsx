@@ -1,7 +1,7 @@
 import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useAuth } from "../../auth/AuthProvider";
 import { ApiError } from "../../api/client";
-import { removeCandidateDocument, uploadCandidateDocument, variantLabel, type CandidateDocument, type CandidateDocumentType, type UploadedCandidate } from "../../api/candidates";
+import { missingOf, removeCandidateDocument, uploadCandidateDocument, variantLabel, type CandidateDocument, type CandidateDocumentType, type UploadedCandidate } from "../../api/candidates";
 import { formatDate } from "../format";
 import { Icon } from "../Icon";
 import { ActionDialog, DialogError, dangerButton, dangerSolidButton, secondaryButton } from "../Dialog";
@@ -17,8 +17,15 @@ function statusLine(document: CandidateDocument | null, description?: string, sh
 }
 
 // The Visa submission document's 403 (the code is answered for that document type only), said plainly.
-const errorMessage = (caught: ApiError) =>
-    caught.code === "VISA_SUBMISSION_FORBIDDEN" ? "Only an Admin or Team Lead can upload or remove the visa submission document." : caught.message;
+// 409 VISA_PREREQUISITES_MISSING (the signed upload's gate): each missing prerequisite, from the server's list.
+function errorMessage(caught: ApiError): string {
+    if (caught.code === "VISA_SUBMISSION_FORBIDDEN") return "Only an Admin or Team Lead can upload or remove the visa submission document.";
+    if (caught.code === "VISA_PREREQUISITES_MISSING") {
+        const missing = missingOf(caught);
+        if (missing.length) return `The signed Visa Submission can't be uploaded yet: ${missing.map((m) => m.message ?? m.label).join("; ")}.`;
+    }
+    return caught.message;
+}
 
 // One document: its name, what is stored now, Upload / Replace and Remove. A
 // file is uploaded as soon as it is chosen. `variant`: this row is one variant

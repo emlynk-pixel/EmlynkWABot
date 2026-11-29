@@ -56,7 +56,10 @@ const isFieldError = (value: unknown): value is FieldError =>
 async function readErrorData(response: Response): Promise<ErrorData> {
     try {
         const data = (await response.json()) as { message?: unknown; resetTime?: unknown; errors?: unknown; code?: unknown; details?: unknown };
-        const details = data?.details && typeof data.details === "object" && !Array.isArray(data.details) ? (data.details as Record<string, unknown>) : undefined;
+        const baseDetails = data?.details && typeof data.details === "object" && !Array.isArray(data.details) ? (data.details as Record<string, unknown>) : undefined;
+        // 409 VISA_PREREQUISITES_MISSING / DOCUMENTS_MISSING: what is missing travels as `missing` (kept in details.missing).
+        const rawMissing = (data as { missing?: unknown } | null)?.missing;
+        const details = Array.isArray(rawMissing) ? { ...baseDetails, missing: rawMissing.slice(0, 20) } : baseDetails;
         return {
             message: typeof data?.message === "string" && data.message.length <= 200 ? data.message : null,
             resetTime: typeof data?.resetTime === "string" ? data.resetTime : undefined,
@@ -106,7 +109,7 @@ export async function apiRequest<T>(path: string, { method = "GET", body, signal
 // one object. The URL carries its own token, so no admin token or cookie is
 // sent (the request leaves this origin), and the file never passes through
 // the API.
-export async function uploadToSignedUrl(url: string, file: File): Promise<void> {
+export async function uploadToSignedUrl(url: string, file: Blob): Promise<void> {
     let response: Response;
     try {
         response = await fetch(url, { method: "PUT", headers: { "Content-Type": file.type }, body: file, credentials: "omit", cache: "no-store" });

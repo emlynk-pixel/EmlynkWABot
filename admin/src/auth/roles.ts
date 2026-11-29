@@ -100,7 +100,12 @@ export const canReview = (user: WithRole) => hasRole(user, REVIEW_ROLES);
 export const canCorrectPoliceDates = (user: WithRole) => hasRole(user, ADMIN_ONLY);
 // Deleting a Priority Follow-Up (flagging and completing: every Candidates role): ADMIN only.
 export const canDeleteFollowUps = (user: WithRole) => hasRole(user, ADMIN_ONLY);
-// Verifying a candidate's details or documents (Candidate details / Document submission): ADMIN only.
+// Verifying a candidate's documents (Document submission): ADMIN (an OWNER too), TEAM_LEAD and ANALYST
+// (src/services/candidateVerificationService.js DOCUMENTS_VERIFIER_ROLES; an Analyst only on allocated candidates).
+// The candidate's `permissions.verifyDocuments` from the server is what the page follows; this is the fallback.
+export const DOCUMENTS_VERIFIER_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD, ROLES.ANALYST];
+export const canVerifyDocuments = (user: WithRole) => hasRole(user, DOCUMENTS_VERIFIER_ROLES);
+// Verifying a candidate's details (Candidate details): ADMIN only.
 export const canVerifyCandidate = (user: WithRole) => hasRole(user, ADMIN_ONLY);
 // Recording a candidate's final status (Departed, Visa Not Going, Cancelled, Rejected) on the candidate page: ADMIN only.
 export const canSetFinalStatus = (user: WithRole) => hasRole(user, ADMIN_ONLY);
