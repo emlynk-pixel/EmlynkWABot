@@ -357,7 +357,7 @@ describe("Excel", () => {
         const extra = await readSheet(extraPath(job));
         assert.equal(extra.getCell(1, 1).value, "EXTRA DETAIL FOR (Acme Builders)");
         assert.equal(extra.getCell(1, 1).font.bold, true);
-        assert.equal(extra.getCell(1, 1).fill.fgColor.argb, "FFFFFF00");
+        assert.equal(extra.getCell(1, 1).fill.fgColor.argb, "FFFFC000");
         assert.ok(extra.getCell(1, 11).isMerged && extra.getCell(1, 11).master.address === "A1", "the title spans the table");
         assert.deepEqual(rowValues(extra, 2), [
             "GROUP", "Running No.", "Candidate's First Name", "Candidate's Last Name", "Primary Trade מקצוע ראשי", "Secondary Trade מקצוע משני / Soft skill",
@@ -365,7 +365,7 @@ describe("Excel", () => {
         ]);
         assert.deepEqual(rowValues(extra, 2), [...EXTRA_DETAILS_HEADERS]);
         const header = extra.getCell(2, 5);
-        assert.deepEqual([header.font.bold, header.font.color.argb, header.fill.fgColor.argb, header.alignment.wrapText], [true, "FFFFFFFF", "FF1F3864", true]);
+        assert.deepEqual([header.font.bold, header.font.color.argb, header.fill.fgColor.argb, header.alignment.wrapText], [true, "FFFFFFFF", "FF1F4E78", true]);
         assert.deepEqual(dataRows(extra, 3), [
             ["", 1, "Kamal", "Silva", "Mason", "Can Read Drawings: Yes, Team Leading: Yes, Languages: Tamil, Hindi", "P0000051", "ENGLISH 8", "L", "32", "42"],
             ["", 2, "'=cmd", "", "Mason", "", "P0000052", "", "", "", ""],

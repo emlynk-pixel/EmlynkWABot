@@ -36,9 +36,34 @@ const EXTRA_PASSPORT_COLUMN = 7;
 const CANDIDATE_FIRST_ROW = 2;
 const EXTRA_FIRST_ROW = 3;
 
-const YELLOW = "FFFFFF00";
-const DARK_BLUE = "FF1F3864";
-const WHITE = "FFFFFFFF";
+// Every style of the two files lives here (formatting only; headers, columns and data are defined above).
+const THIN_BLACK = { style: "thin", color: { argb: "FF000000" } };
+const solid = (argb) => ({ type: "pattern", pattern: "solid", fgColor: { argb } });
+export const EXCEL_STYLE = Object.freeze({
+    border: { top: THIN_BLACK, left: THIN_BLACK, bottom: THIN_BLACK, right: THIN_BLACK },
+    alignment: { horizontal: "center", vertical: "middle", wrapText: true },
+    dataFont: { name: "Calibri", size: 11 },
+    dataRowHeight: 45,
+    candidate: {
+        widths: [22, 40, 20, 16],
+        headerFont: { name: "Calibri", size: 11, bold: true, color: { argb: "FF000000" } },
+        headerFill: solid("FFD9D9D9"),
+        headerRowHeight: 30,
+        frozenRows: 1,
+    },
+    extra: {
+        // 9.01 = "9": exceljs drops a width equal to its default (9), which would leave the column un-sized.
+        widths: [10, 9.01, 22, 38, 18, 18, 16, 20, 9.01, 9.01, 9.01],
+        titleFont: { name: "Calibri", size: 16, bold: true, color: { argb: "FF000000" } },
+        titleFill: solid("FFFFC000"),
+        titleRowHeight: 30,
+        headerFont: { name: "Calibri", size: 11, bold: true, color: { argb: "FFFFFFFF" } },
+        headerFill: solid("FF1F4E78"),
+        headerRowHeight: 45,
+        frozenRows: 2,
+    },
+    page: { orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
+});
 
 const text = (value) => (value === null || value === undefined ? "" : String(value).trim());
 const cell = (value) => spreadsheetSafe(text(value));
@@ -101,35 +126,65 @@ function writeRow(row, values, keep = []) {
     });
 }
 
+function styleCells(row, columns, { font, fill }) {
+    for (let c = 1; c <= columns; c += 1) {
+        const target = row.getCell(c);
+        target.font = font;
+        if (fill) target.fill = fill;
+        target.border = EXCEL_STYLE.border;
+        target.alignment = EXCEL_STYLE.alignment;
+    }
+}
+
+// New rows (and rewritten ones) get the data style; the height is only set, never shrunk below it.
+function styleDataRow(row, columns) {
+    styleCells(row, columns, { font: EXCEL_STYLE.dataFont });
+    row.height = EXCEL_STYLE.dataRowHeight;
+}
+
+function styleCandidateHeader(sheet) {
+    const { candidate } = EXCEL_STYLE;
+    const header = sheet.getRow(1);
+    styleCells(header, CANDIDATE_DETAILS_HEADERS.length, { font: candidate.headerFont, fill: candidate.headerFill });
+    header.height = candidate.headerRowHeight;
+}
+
+function styleExtraTitleAndHeader(sheet) {
+    const { extra } = EXCEL_STYLE;
+    const lastColumn = EXTRA_DETAILS_HEADERS.length;
+    const titleRow = sheet.getRow(1);
+    // Cells of a merged range follow the master cell; style every one so the border closes around the merge.
+    styleCells(titleRow, lastColumn, { font: extra.titleFont, fill: extra.titleFill });
+    titleRow.height = extra.titleRowHeight;
+    const header = sheet.getRow(2);
+    styleCells(header, lastColumn, { font: extra.headerFont, fill: extra.headerFill });
+    header.height = extra.headerRowHeight;
+}
+
+function applyPageSetup(sheet, frozenRows) {
+    sheet.views = [{ state: "frozen", ySplit: frozenRows }];
+    sheet.pageSetup = { ...sheet.pageSetup, ...EXCEL_STYLE.page };
+}
+
 function newCandidateDetailsBook(ExcelJS) {
     const workbook = new ExcelJS.Workbook();
     const sheet = workbook.addWorksheet("Candidate Details");
-    sheet.columns = [{ width: 24 }, { width: 24 }, { width: 18 }, { width: 24 }];
-    const header = sheet.getRow(1);
-    header.values = [...CANDIDATE_DETAILS_HEADERS];
-    header.font = { bold: true };
+    sheet.columns = EXCEL_STYLE.candidate.widths.map((width) => ({ width }));
+    sheet.getRow(1).values = [...CANDIDATE_DETAILS_HEADERS];
+    styleCandidateHeader(sheet);
+    applyPageSetup(sheet, EXCEL_STYLE.candidate.frozenRows);
     return workbook;
 }
 
 function newExtraDetailsBook(ExcelJS, clientName) {
     const workbook = new ExcelJS.Workbook();
     const sheet = workbook.addWorksheet("Extra Details");
-    sheet.columns = [10, 12, 22, 22, 26, 40, 14, 26, 12, 12, 12].map((width) => ({ width }));
-    const lastColumn = EXTRA_DETAILS_HEADERS.length;
-    sheet.mergeCells(1, 1, 1, lastColumn);
-    const title = sheet.getCell(1, 1);
-    title.value = spreadsheetSafe(extraDetailsTitle(clientName));
-    title.font = { bold: true };
-    title.alignment = { horizontal: "center", vertical: "middle" };
-    title.fill = { type: "pattern", pattern: "solid", fgColor: { argb: YELLOW } };
-    const header = sheet.getRow(2);
-    header.values = [...EXTRA_DETAILS_HEADERS];
-    for (let c = 1; c <= lastColumn; c += 1) {
-        const headerCell = header.getCell(c);
-        headerCell.font = { bold: true, color: { argb: WHITE } };
-        headerCell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: DARK_BLUE } };
-        headerCell.alignment = { wrapText: true, vertical: "middle", horizontal: "center" };
-    }
+    sheet.columns = EXCEL_STYLE.extra.widths.map((width) => ({ width }));
+    sheet.mergeCells(1, 1, 1, EXTRA_DETAILS_HEADERS.length);
+    sheet.getCell(1, 1).value = spreadsheetSafe(extraDetailsTitle(clientName));
+    sheet.getRow(2).values = [...EXTRA_DETAILS_HEADERS];
+    styleExtraTitleAndHeader(sheet);
+    applyPageSetup(sheet, EXCEL_STYLE.extra.frozenRows);
     return workbook;
 }
 
@@ -146,6 +201,7 @@ export async function upsertCandidateDetails(existing, candidates) {
     const ExcelJS = await loadExcel();
     const workbook = await workbookFrom(ExcelJS, existing, () => newCandidateDetailsBook(ExcelJS));
     const sheet = workbook.worksheets[0];
+    if (existing) styleCandidateHeader(sheet); // header refreshed on append; values untouched
     const { byPassport, lastRow } = indexRows(sheet, CANDIDATE_FIRST_ROW, CANDIDATE_PASSPORT_COLUMN);
     let next = lastRow + 1;
     for (const candidate of candidates) {
@@ -155,8 +211,10 @@ export async function upsertCandidateDetails(existing, candidates) {
         if (at) {
             // Profession is left as it is on an existing row.
             writeRow(sheet.getRow(at), values, [4]);
+            styleDataRow(sheet.getRow(at), CANDIDATE_DETAILS_HEADERS.length);
         } else {
             writeRow(sheet.getRow(next), values);
+            styleDataRow(sheet.getRow(next), CANDIDATE_DETAILS_HEADERS.length);
             byPassport.set(key, next);
             next += 1;
         }
@@ -170,6 +228,11 @@ export async function upsertExtraDetails(existing, { clientName, primaryTrade, c
     const ExcelJS = await loadExcel();
     const workbook = await workbookFrom(ExcelJS, existing, () => newExtraDetailsBook(ExcelJS, clientName));
     const sheet = workbook.worksheets[0];
+    // Title/header refreshed on append; the existing title merge is kept as it is, never merged twice.
+    if (existing) {
+        if (!sheet.getCell(1, 1).isMerged) sheet.mergeCells(1, 1, 1, EXTRA_DETAILS_HEADERS.length);
+        styleExtraTitleAndHeader(sheet);
+    }
     const { byPassport, lastRow } = indexRows(sheet, EXTRA_FIRST_ROW, EXTRA_PASSPORT_COLUMN);
     let running = 0;
     for (let r = EXTRA_FIRST_ROW; r <= lastRow; r += 1) {
@@ -183,11 +246,13 @@ export async function upsertExtraDetails(existing, { clientName, primaryTrade, c
         const values = extraDetailsValues(candidate, primaryTrade);
         if (at) {
             writeRow(sheet.getRow(at), values, [1, EXTRA_RUNNING_COLUMN]);
+            styleDataRow(sheet.getRow(at), EXTRA_DETAILS_HEADERS.length);
         } else {
             running += 1;
             values[EXTRA_RUNNING_COLUMN - 1] = running;
             const row = sheet.getRow(next);
             writeRow(row, values);
+            styleDataRow(row, EXTRA_DETAILS_HEADERS.length);
             byPassport.set(key, next);
             next += 1;
         }
