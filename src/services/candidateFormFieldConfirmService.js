@@ -388,6 +388,11 @@ export const rejectFormField = (args) => reviewFormField({ ...args, expectedCurr
 const CONFIRM_ORDER = ["basic.civilStatus"];
 const ordered = (fields) => [...CONFIRM_ORDER.filter((field) => fields.includes(field)), ...fields.filter((field) => !CONFIRM_ORDER.includes(field))];
 
+// Confirm All / Reject All run up to three sequential statements per field (column write, review row,
+// audit entry) for as many as every reviewable field in one transaction; against the remote database
+// that passes Prisma's default 5 s interactive-transaction timeout (P2028). Same values as JOB_TX_OPTIONS.
+export const BULK_REVIEW_TX_OPTIONS = Object.freeze({ maxWait: 10000, timeout: 30000 });
+
 async function reviewAllFormFields({ db, actor, passportId, changes, decision }) {
     return db.$transaction(async (tx) => {
         let { candidate, details, response } = await lockAndRead(tx, passportId);
@@ -417,7 +422,7 @@ async function reviewAllFormFields({ db, actor, passportId, changes, decision })
             decided.push({ field, decision, current: change.current, submitted: change.submitted });
         }
         return { decision, decided };
-    });
+    }, BULK_REVIEW_TX_OPTIONS);
 }
 
 export const confirmAllFormFields = (args) => reviewAllFormFields({ ...args, decision: "CONFIRMED" });
