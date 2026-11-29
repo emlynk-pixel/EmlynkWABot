@@ -46,3 +46,6 @@ Docs/
 
 # Record of the previous values written by scripts/backfillAutoStageCompletion.mjs (passport IDs: keep private)
 stage-completion-backfill-*.json
+
+# Local visa template fixtures (xlsx), kept on this machine only
+test/fixtures/visa-templates/
