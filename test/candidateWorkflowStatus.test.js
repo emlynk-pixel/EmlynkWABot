@@ -110,7 +110,7 @@ describe("the central derivation (STATUS-013 and the ladder)", () => {
         assert.deepEqual(Object.values(WORKFLOW_STATUS_LABELS), [
             "Registered", "Stopped with Test", "Test Passed", "Job Assigned", "Form Submitted", "Details Verified", "Documents Verified", "Visa Document Ready",
             "Visa Submitted", "Visa Approved", "Departed", "Visa Not Going", "Cancelled", "Rejected",
-            "Candidate Details Collected", "Additional Details Collected", "Candidate Details Verified",
+            "Candidate Details Collected", "Additional Details Collected", "Candidate Details Verified", "Additional Details Verified",
         ]);
         assert.deepEqual(Object.keys(WORKFLOW_STATUS), Object.keys(WORKFLOW_STATUS_LABELS));
     });
@@ -151,69 +151,294 @@ describe("the central derivation (STATUS-013 and the ladder)", () => {
         assert.equal(d({ visaSubmitted: true, departed: true, testResult: "FAIL" }), "STOPPED_WITH_TEST");
         // Visa submission without steps 1-5 (a sheet-imported "Submit") is Visa Submitted, as before.
         assert.equal(d({ visaSubmitted: true }), "VISA_SUBMITTED");
-        assert.equal(d({ ...everything, documentSubmissionCompleted: false, visaSubmitted: true }), "VISA_SUBMITTED");
+        // With Additional details complete, that status shows instead (Visa submission never skips a step).
+        assert.equal(d({ ...everything, documentSubmissionCompleted: false, visaSubmitted: true }), "ADDITIONAL_DETAILS_VERIFIED");
         // The old signal names mean nothing any more.
         assert.equal(d({ visaDocumentReady: true }), "REGISTERED");
     });
 });
 
-describe("the Candidates tab order: strictly gated, a contiguous prefix of steps (FLOW-001 to 012)", () => {
+describe("after Job Assigned: Candidate details, Documents and Additional details are independent, the last completed shows (FLOW-001 to 014)", () => {
     const d = (signals) => deriveCandidateWorkflowStatus(signals);
     const group = { code: "CANDIDATE_DETAILS_VERIFIED", label: "Candidate Details Verified" };
-    // Steps 1-6 and the three sub-steps of step 4, each added to the previous ones.
-    const STEPS = [
-        [{}, { code: "REGISTERED", label: "Registered" }],
-        [{ testResult: "PASS" }, { code: "TEST_PASSED", label: "Test Passed" }],
-        [{ hasCurrentJob: true }, { code: "JOB_ASSIGNED", label: "Job Assigned" }],
-        [{ candidateDetailsCompleted: true }, { code: "CANDIDATE_DETAILS_COLLECTED", label: "Candidate Details Collected", group, subStatus: { code: "CANDIDATE_DETAILS_COLLECTED", label: "Candidate Details Collected" } }],
-        [{ formSubmitted: true }, { code: "FORM_SUBMITTED", label: "Form Submitted", group, subStatus: { code: "FORM_SUBMITTED", label: "Form Submitted" } }],
-        [{ additionalDetailsCompleted: true }, { code: "CANDIDATE_DETAILS_VERIFIED", label: "Candidate Details Verified" }],
-        [{ documentSubmissionCompleted: true }, { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" }],
-        [{ visaSubmitted: true }, { code: "VISA_DOCUMENT_READY", label: "Visa Document Ready" }],
-    ];
-    const prefix = (n) => Object.assign({}, ...STEPS.slice(0, n + 1).map(([signals]) => signals));
-
-    test("FLOW-001 to 009: each step in order, with its server label (step 4's sub-steps carry group and subStatus)", () => {
-        STEPS.forEach(([, expected], n) => assert.deepEqual(d(prefix(n)), expected, expected.code));
-        // Additional Details Collected is the last sub-step: reaching it completes step 4.
-        assert.equal(d(prefix(5)).subStatus, undefined);
-    });
-
-    test("FLOW-010: without a passed test every later signal is ignored: Registered (no result) or Stopped with Test (FAIL)", () => {
-        const all = { ...prefix(STEPS.length - 1), testResult: null };
-        assert.deepEqual(d({ ...all, visaSubmitted: false }), { code: "REGISTERED", label: "Registered" });
-        assert.equal(d({ ...all, visaSubmitted: false, testResult: "FAIL" }).code, "STOPPED_WITH_TEST");
-        // Only the sheet-driven states stand on their own signal.
-        assert.equal(d(all).code, "VISA_SUBMITTED");
-    });
-
-    test("FLOW-011: a gap stops the ladder at the last contiguous step (Form Submitted without Candidate details does not count)", () => {
-        const pass = { testResult: "PASS", hasCurrentJob: true };
-        assert.equal(d({ ...pass, formSubmitted: true }).code, "JOB_ASSIGNED");
-        assert.equal(d({ ...pass, formSubmitted: true, additionalDetailsCompleted: true, documentSubmissionCompleted: true }).code, "JOB_ASSIGNED");
-        assert.equal(d({ ...pass, candidateDetailsCompleted: true, additionalDetailsCompleted: true }).code, "CANDIDATE_DETAILS_COLLECTED");
-        assert.equal(d({ ...pass, candidateDetailsCompleted: true, formSubmitted: true, documentSubmissionCompleted: true }).code, "FORM_SUBMITTED");
-        assert.equal(d({ testResult: "PASS", candidateDetailsCompleted: true, formSubmitted: true, additionalDetailsCompleted: true, documentSubmissionCompleted: true }).code, "TEST_PASSED", "no Job");
-        // Every step removed in turn from the full set falls back to the step before it.
-        for (let n = 1; n < STEPS.length; n += 1) {
-            const [missing] = STEPS[n];
-            const signals = { ...prefix(STEPS.length - 2), ...Object.fromEntries(Object.keys(missing).map((key) => [key, key === "testResult" ? null : false])) };
-            assert.equal(d(signals).code, STEPS[n - 1][1].code, `without ${Object.keys(missing)}`);
+    const sub = (code, label) => ({ code, label, group, subStatus: { code, label } });
+    const documentsGroup = { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" };
+    const docSub = (code, label) => ({ code, label, group: documentsGroup, subStatus: { code, label } });
+    const plain = (code) => ({ code, label: WORKFLOW_STATUS_LABELS[code] });
+    const T1 = new Date("2026-11-01T10:00:00Z");
+    const T2 = new Date("2026-11-02T10:00:00Z");
+    const gate = { testResult: "PASS", hasCurrentJob: true, candidateDetailsCompleted: true };
+    const docs = (at) => ({ documentSubmissionCompleted: true, documentSubmissionAt: at });
+    const additional = (at) => ({ additionalDetailsStarted: true, additionalDetailsCompleted: true, additionalDetailsAt: at });
+    // Each step adds its signals to the previous ones.
+    const walk = (steps) => {
+        let signals = {};
+        for (const [add, expected] of steps) {
+            signals = { ...signals, ...add };
+            assert.deepEqual(d(signals), expected, expected.code);
         }
+    };
+
+    test("FLOW-001: up to Job Assigned is unchanged; the gate (Candidate details complete) alone is Candidate Details Verified", () => {
+        walk([
+            [{}, plain("REGISTERED")],
+            [{ testResult: "PASS" }, plain("TEST_PASSED")],
+            [{ hasCurrentJob: true }, plain("JOB_ASSIGNED")],
+            [{ candidateDetailsCompleted: true }, plain("CANDIDATE_DETAILS_VERIFIED")],
+        ]);
     });
 
-    test("FLOW-012: idempotent and pure: the same signals give the same Status, and the signals are not changed", () => {
-        for (let n = 0; n < STEPS.length; n += 1) {
-            const signals = Object.freeze(prefix(n));
-            assert.deepEqual(d(signals), d({ ...signals }));
+    test("FLOW-002: Documents first: Form Submitted, Additional Details Collected, Documents Verified (with the form progress), then Additional Details Verified, then Visa Document Ready", () => {
+        walk([
+            [gate, plain("CANDIDATE_DETAILS_VERIFIED")],
+            [{ formSubmitted: true }, sub("FORM_SUBMITTED", "Form Submitted")],
+            [{ additionalDetailsStarted: true, additionalDetailsAt: T1 }, sub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected")],
+            [docs(T1), docSub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected")],
+            [additional(T2), plain("ADDITIONAL_DETAILS_VERIFIED")],
+            [{ visaSubmitted: true }, plain("VISA_DOCUMENT_READY")],
+        ]);
+    });
+
+    test("FLOW-003: Additional details first: Additional Details Verified, then Documents Verified, then Visa Document Ready", () => {
+        walk([
+            [gate, plain("CANDIDATE_DETAILS_VERIFIED")],
+            [{ formSubmitted: true }, sub("FORM_SUBMITTED", "Form Submitted")],
+            [{ additionalDetailsStarted: true }, sub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected")],
+            [additional(T1), plain("ADDITIONAL_DETAILS_VERIFIED")],
+            [docs(T2), plain("DOCUMENTS_VERIFIED")],
+            [{ visaSubmitted: true }, plain("VISA_DOCUMENT_READY")],
+        ]);
+    });
+
+    test("FLOW-004: both complete: the one completed last wins; a tie or a missing time is Additional Details Verified", () => {
+        const both = (documentsAt, additionalAt) => d({ ...gate, ...docs(documentsAt), ...additional(additionalAt) }).code;
+        assert.equal(both(T2, T1), "DOCUMENTS_VERIFIED");
+        assert.equal(both(T1, T2), "ADDITIONAL_DETAILS_VERIFIED");
+        assert.equal(both(T1, T1), "ADDITIONAL_DETAILS_VERIFIED", "a tie");
+        assert.equal(both(null, T1), "ADDITIONAL_DETAILS_VERIFIED");
+        assert.equal(both(T2, null), "ADDITIONAL_DETAILS_VERIFIED");
+        assert.equal(both(null, null), "ADDITIONAL_DETAILS_VERIFIED");
+        assert.equal(both("not a date", T1), "ADDITIONAL_DETAILS_VERIFIED");
+        assert.equal(both(T2.toISOString(), T1.getTime()), "DOCUMENTS_VERIFIED", "ISO strings and ms are read too");
+        // Only one complete: its own status, whatever the other's time.
+        assert.equal(d({ ...gate, ...docs(T1), additionalDetailsAt: T2 }).code, "DOCUMENTS_VERIFIED");
+        assert.equal(d({ ...gate, ...additional(T1), documentSubmissionAt: T2 }).code, "ADDITIONAL_DETAILS_VERIFIED");
+    });
+
+    test("FLOW-005: Visa Submitted only when none of the three stages is complete; with one, that one shows; with Documents and Additional details, Visa Document Ready", () => {
+        const pass = { testResult: "PASS", hasCurrentJob: true };
+        assert.equal(d({ ...pass, visaSubmitted: true }).code, "VISA_SUBMITTED", "Visa Submission alone");
+        assert.equal(d({ ...pass, formSubmitted: true, visaSubmitted: true }).code, "VISA_SUBMITTED");
+        assert.equal(d({ ...pass, formSubmitted: true, additionalDetailsStarted: true, visaSubmitted: true }).code, "VISA_SUBMITTED", "Additional details started, not complete");
+        // Visa Submission + only Candidate details -> Candidate Details Verified (with the form progress).
+        assert.deepEqual(d({ ...gate, visaSubmitted: true }), plain("CANDIDATE_DETAILS_VERIFIED"));
+        assert.deepEqual(d({ ...gate, formSubmitted: true, visaSubmitted: true }), sub("FORM_SUBMITTED", "Form Submitted"));
+        assert.deepEqual(d({ ...gate, formSubmitted: true, additionalDetailsStarted: true, visaSubmitted: true }), sub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
+        // Candidate details not needed for Documents / Additional details to show.
+        assert.equal(d({ ...pass, ...docs(T1), visaSubmitted: true }).code, "DOCUMENTS_VERIFIED");
+        assert.equal(d({ ...pass, ...additional(T1), visaSubmitted: true }).code, "ADDITIONAL_DETAILS_VERIFIED");
+        // Visa Submission + only Documents -> Documents Verified.
+        assert.equal(d({ ...gate, ...docs(T1), visaSubmitted: true }).code, "DOCUMENTS_VERIFIED");
+        assert.equal(d({ ...gate, ...docs(T2), additionalDetailsAt: T1, visaSubmitted: true }).code, "DOCUMENTS_VERIFIED");
+        // Visa Submission + only Additional details -> Additional Details Verified.
+        assert.equal(d({ ...gate, ...additional(T1), visaSubmitted: true }).code, "ADDITIONAL_DETAILS_VERIFIED");
+        assert.equal(d({ ...gate, ...additional(T1), documentSubmissionAt: T2, formSubmitted: true, visaSubmitted: true }).code, "ADDITIONAL_DETAILS_VERIFIED");
+        // All three stages complete: Visa Document Ready, with or without the Candidate Form.
+        assert.deepEqual(d({ ...gate, ...docs(T1), ...additional(T2), visaSubmitted: true }), plain("VISA_DOCUMENT_READY"), "all three stages complete, no form submission");
+        assert.equal(d({ ...gate, ...docs(T2), ...additional(T1), visaSubmitted: true }).code, "VISA_DOCUMENT_READY");
+        assert.equal(d({ ...gate, ...docs(T2), ...additional(T1), formSubmitted: true, visaSubmitted: true }).code, "VISA_DOCUMENT_READY");
+        // Candidate details are not needed for Visa Document Ready.
+        assert.deepEqual(d({ ...pass, ...docs(T1), ...additional(T2), visaSubmitted: true }), plain("VISA_DOCUMENT_READY"), "Candidate details incomplete");
+        // Without a PASS and a Job (a sheet-imported "Submit"): Visa Submitted, as before, whatever the stages.
+        assert.equal(d({ visaSubmitted: true }).code, "VISA_SUBMITTED");
+        assert.equal(d({ testResult: "PASS", visaSubmitted: true, candidateDetailsCompleted: true, ...docs(T1), ...additional(T2) }).code, "VISA_SUBMITTED", "no Job");
+        assert.equal(d({ hasCurrentJob: true, visaSubmitted: true, candidateDetailsCompleted: true, ...docs(T1), ...additional(T2) }).code, "VISA_SUBMITTED", "no PASS");
+    });
+
+    test("FLOW-006: Additional Details Collected needs the submitted form AND a started, incomplete Additional details row", () => {
+        assert.equal(d({ ...gate, additionalDetailsStarted: true }).code, "CANDIDATE_DETAILS_VERIFIED", "no form");
+        assert.equal(d({ ...gate, formSubmitted: true, additionalDetailsStarted: false }).code, "FORM_SUBMITTED", "an empty row");
+        assert.equal(d({ ...gate, formSubmitted: true, additionalDetailsStarted: true }).code, "ADDITIONAL_DETAILS_COLLECTED");
+        assert.equal(d({ ...gate, formSubmitted: true, ...additional(T1) }).code, "ADDITIONAL_DETAILS_VERIFIED", "complete is Verified");
+    });
+
+    test("FLOW-007: un-completing a stage moves the Status back", () => {
+        let signals = { ...gate, formSubmitted: true, ...docs(T1), ...additional(T2), visaSubmitted: true };
+        const back = (change, expected) => { signals = { ...signals, ...change }; assert.equal(d(signals).code, expected, JSON.stringify(change)); };
+        assert.equal(d(signals).code, "VISA_DOCUMENT_READY");
+        back({ visaSubmitted: false }, "ADDITIONAL_DETAILS_VERIFIED");
+        back({ additionalDetailsCompleted: false }, "ADDITIONAL_DETAILS_COLLECTED");
+        assert.deepEqual(d(signals).group, documentsGroup);
+        back({ additionalDetailsStarted: false }, "FORM_SUBMITTED");
+        assert.deepEqual(d(signals).group, documentsGroup);
+        back({ formSubmitted: false }, "DOCUMENTS_VERIFIED");
+        assert.deepEqual(d(signals), plain("DOCUMENTS_VERIFIED"));
+        back({ formSubmitted: true, additionalDetailsStarted: true }, "ADDITIONAL_DETAILS_COLLECTED");
+        back({ documentSubmissionCompleted: false }, "ADDITIONAL_DETAILS_COLLECTED");
+        assert.deepEqual(d(signals).group, group);
+        back({ additionalDetailsStarted: false }, "FORM_SUBMITTED");
+        assert.deepEqual(d(signals).group, group);
+        back({ formSubmitted: false }, "CANDIDATE_DETAILS_VERIFIED");
+        back({ candidateDetailsCompleted: false }, "JOB_ASSIGNED");
+        back({ hasCurrentJob: false }, "TEST_PASSED");
+        back({ testResult: null }, "REGISTERED");
+    });
+
+    test("FLOW-008: no gate on Candidate details: the three stages count independently once Job Assigned holds; without a PASS and a Job nothing counts", () => {
+        const pass = { testResult: "PASS", hasCurrentJob: true };
+        const rest = { formSubmitted: true, ...docs(T1), ...additional(T2) };
+        assert.equal(d({ ...pass, ...rest }).code, "ADDITIONAL_DETAILS_VERIFIED", "Candidate details incomplete");
+        assert.equal(d({ testResult: "PASS", candidateDetailsCompleted: true, ...rest }).code, "TEST_PASSED", "no Job");
+        assert.equal(d({ hasCurrentJob: true, candidateDetailsCompleted: true, ...rest }).code, "REGISTERED", "no PASS");
+        assert.equal(d({ ...gate, ...rest, testResult: "FAIL" }).code, "STOPPED_WITH_TEST");
+        // Job Assigned with the form only (no stage complete): plain Job Assigned, no sub-status, as before.
+        assert.deepEqual(d({ ...pass, formSubmitted: true }), plain("JOB_ASSIGNED"));
+        assert.deepEqual(d({ ...pass, formSubmitted: true, additionalDetailsStarted: true }), plain("JOB_ASSIGNED"));
+    });
+
+    test("FLOW-012: the user's case: Job Assigned + Documents complete, Candidate details incomplete -> Documents Verified (with the form progress)", () => {
+        const pass = { testResult: "PASS", hasCurrentJob: true };
+        assert.deepEqual(d({ ...pass, ...docs(T1) }), plain("DOCUMENTS_VERIFIED"));
+        assert.deepEqual(d({ ...pass, ...docs(T1), formSubmitted: true }), docSub("FORM_SUBMITTED", "Form Submitted"));
+        assert.deepEqual(d({ ...pass, ...docs(T1), formSubmitted: true, additionalDetailsStarted: true }), docSub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
+        // Additional details alone (Candidate details and Documents incomplete) -> Additional Details Verified.
+        assert.deepEqual(d({ ...pass, ...additional(T1) }), plain("ADDITIONAL_DETAILS_VERIFIED"));
+        // Candidate details completed afterwards: Documents Verified stays (Candidate details has no time, the oldest).
+        assert.deepEqual(d({ ...gate, ...docs(T1) }), plain("DOCUMENTS_VERIFIED"));
+        assert.deepEqual(d({ ...gate, ...docs(null) }), plain("DOCUMENTS_VERIFIED"), "a missing time: the fallback order still prefers Documents");
+        assert.deepEqual(d({ ...gate, ...additional(null) }), plain("ADDITIONAL_DETAILS_VERIFIED"));
+    });
+
+    test("FLOW-013: every completion order of the three stages: the one completed last shows, by the times; ties and missing times fall back AD > Documents > Candidate details", () => {
+        const pass = { testResult: "PASS", hasCurrentJob: true };
+        const T0 = new Date("2026-10-31T10:00:00Z");
+        const stage = {
+            CD: () => ({ candidateDetailsCompleted: true }),
+            DOCS: (at) => docs(at),
+            AD: (at) => additional(at),
+        };
+        const expectedOf = { CD: "CANDIDATE_DETAILS_VERIFIED", DOCS: "DOCUMENTS_VERIFIED", AD: "ADDITIONAL_DETAILS_VERIFIED" };
+        const orders = [["CD", "DOCS", "AD"], ["CD", "AD", "DOCS"], ["DOCS", "CD", "AD"], ["DOCS", "AD", "CD"], ["AD", "CD", "DOCS"], ["AD", "DOCS", "CD"]];
+        for (const order of orders) {
+            let signals = { ...pass };
+            const times = [T0, T1, T2];
+            // Each stage is completed at its own (increasing) time; Candidate details has none.
+            const timed = order.filter((name) => name !== "CD");
+            order.forEach((name, i) => {
+                signals = { ...signals, ...stage[name](times[i]) };
+                // Only the timed stages compete; Candidate details only while alone.
+                const done = order.slice(0, i + 1);
+                const doneTimed = timed.filter((t) => done.includes(t));
+                const expected = doneTimed.length ? expectedOf[doneTimed.at(-1)] : "CANDIDATE_DETAILS_VERIFIED";
+                assert.equal(d(signals).code, expected, `${order.join(" > ")} after ${name}`);
+            });
+            // All three complete + Visa submission: Visa Document Ready.
+            assert.equal(d({ ...signals, visaSubmitted: true }).code, "VISA_DOCUMENT_READY", order.join(" > "));
+        }
+        // Ties and missing times with all three complete.
+        const all = (documentsAt, additionalAt) => d({ ...gate, ...docs(documentsAt), ...additional(additionalAt) }).code;
+        assert.equal(all(T1, T1), "ADDITIONAL_DETAILS_VERIFIED", "a tie");
+        assert.equal(all(null, T1), "ADDITIONAL_DETAILS_VERIFIED");
+        assert.equal(all(T1, null), "ADDITIONAL_DETAILS_VERIFIED");
+        assert.equal(all(null, null), "ADDITIONAL_DETAILS_VERIFIED");
+        assert.equal(all(T2, T1), "DOCUMENTS_VERIFIED");
+        // Candidate details with one other stage: never Candidate Details Verified.
+        assert.equal(d({ ...gate, ...docs(null) }).code, "DOCUMENTS_VERIFIED");
+        assert.equal(d({ ...gate, ...additional(null) }).code, "ADDITIONAL_DETAILS_VERIFIED");
+    });
+
+    test("FLOW-014: un-completing any stage moves the Status back to what the others give", () => {
+        const pass = { testResult: "PASS", hasCurrentJob: true };
+        const full = { ...gate, formSubmitted: true, ...docs(T2), ...additional(T1) };
+        assert.equal(d(full).code, "DOCUMENTS_VERIFIED", "Documents completed last");
+        assert.equal(d({ ...full, documentSubmissionCompleted: false }).code, "ADDITIONAL_DETAILS_VERIFIED");
+        assert.deepEqual(d({ ...full, additionalDetailsCompleted: false }), docSub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
+        assert.equal(d({ ...full, candidateDetailsCompleted: false }).code, "DOCUMENTS_VERIFIED", "Candidate details un-completed: no effect here");
+        assert.deepEqual(d({ ...full, documentSubmissionCompleted: false, additionalDetailsCompleted: false }), sub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
+        assert.deepEqual(d({ ...full, candidateDetailsCompleted: false, additionalDetailsCompleted: false }), docSub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
+        assert.deepEqual(d({ ...pass, formSubmitted: true, additionalDetailsStarted: true }), plain("JOB_ASSIGNED"), "none complete");
+        // With Visa submission: Visa Document Ready -> the last-completed stage -> Visa Submitted when none is left.
+        let signals = { ...full, visaSubmitted: true };
+        assert.equal(d(signals).code, "VISA_DOCUMENT_READY");
+        signals = { ...signals, documentSubmissionCompleted: false };
+        assert.equal(d(signals).code, "ADDITIONAL_DETAILS_VERIFIED");
+        signals = { ...signals, additionalDetailsCompleted: false };
+        assert.deepEqual(d(signals), sub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
+        signals = { ...signals, candidateDetailsCompleted: false };
+        assert.equal(d(signals).code, "VISA_SUBMITTED");
+    });
+
+    test("FLOW-009: over every signal combination: deterministic and pure, never a legacy code, Visa Document Ready only with all three stages", () => {
+        const flags = ["hasCurrentJob", "candidateDetailsCompleted", "formSubmitted", "additionalDetailsStarted", "additionalDetailsCompleted", "documentSubmissionCompleted", "visaSubmitted", "visaApproved", "departed"];
+        const known = new Set(Object.values(WORKFLOW_STATUS));
+        for (const testResult of [null, "PASS", "FAIL"]) {
+            for (let mask = 0; mask < 2 ** flags.length; mask += 1) {
+                for (const [documentSubmissionAt, additionalDetailsAt] of [[T1, T2], [T2, T1]]) {
+                    const signals = Object.freeze({ testResult, documentSubmissionAt, additionalDetailsAt, ...Object.fromEntries(flags.map((flag, i) => [flag, Boolean(mask & (1 << i))])) });
+                    const result = d(signals);
+                    assert.deepEqual(d({ ...signals }), result);
+                    assert.ok(known.has(result.code) && result.label === WORKFLOW_STATUS_LABELS[result.code]);
+                    assert.ok(!["CANDIDATE_DETAILS_COLLECTED", "DETAILS_VERIFIED"].includes(result.code), result.code);
+                    // Visa Document Ready: Documents, Additional details and Visa submission (Candidate details not needed).
+                    const jobAssigned = testResult === "PASS" && signals.hasCurrentJob;
+                    const all = jobAssigned && signals.additionalDetailsCompleted && signals.documentSubmissionCompleted && signals.visaSubmitted;
+                    if (result.code === "VISA_DOCUMENT_READY") assert.ok(all);
+                    if (all && !signals.visaApproved && !signals.departed) assert.equal(result.code, "VISA_DOCUMENT_READY");
+                    // Visa Submitted only while none of the three stages counts (after Job Assigned).
+                    const anyStage = jobAssigned && (signals.candidateDetailsCompleted || signals.documentSubmissionCompleted || signals.additionalDetailsCompleted);
+                    if (result.code === "VISA_SUBMITTED") assert.ok(signals.visaSubmitted && !anyStage);
+                    if (result.code === "CANDIDATE_DETAILS_VERIFIED" || result.group?.code === "CANDIDATE_DETAILS_VERIFIED") {
+                        assert.ok(jobAssigned && signals.candidateDetailsCompleted && !signals.documentSubmissionCompleted && !signals.additionalDetailsCompleted, JSON.stringify(signals));
+                    }
+                    // A group only on the two sub-statuses: Documents Verified while Documents (not Additional details)
+                    // is complete, Candidate Details Verified otherwise; `code` stays the flat sub-status.
+                    const gated = jobAssigned;
+                    const subCodes = ["FORM_SUBMITTED", "ADDITIONAL_DETAILS_COLLECTED"];
+                    assert.equal(Boolean(result.group), subCodes.includes(result.code), JSON.stringify(signals));
+                    if (result.group) {
+                        assert.deepEqual(result.subStatus, { code: result.code, label: result.label });
+                        assert.equal(result.group.code, signals.documentSubmissionCompleted ? "DOCUMENTS_VERIFIED" : "CANDIDATE_DETAILS_VERIFIED", JSON.stringify(signals));
+                    }
+                    const live = testResult === "PASS" && !signals.visaApproved && !signals.departed;
+                    if (live && gated && signals.documentSubmissionCompleted && !signals.additionalDetailsCompleted) {
+                        const expected = !signals.formSubmitted ? "DOCUMENTS_VERIFIED" : signals.additionalDetailsStarted ? "ADDITIONAL_DETAILS_COLLECTED" : "FORM_SUBMITTED";
+                        assert.equal(result.code, expected, JSON.stringify(signals));
+                    }
+                }
+            }
         }
         // The manual verifications are accepted and ignored.
-        assert.deepEqual(d({ ...prefix(2), detailsVerified: true, documentsVerified: true }), d(prefix(2)));
+        assert.deepEqual(d({ ...gate, detailsVerified: true, documentsVerified: true }), d(gate));
         assert.equal(d({ detailsVerified: true }).code, "REGISTERED");
     });
 
-    test("the special states are unchanged on top of the full ladder", () => {
-        const all = prefix(STEPS.length - 1);
+    test("FLOW-011: Documents complete, Additional details not: the form progress is a sub-status of Documents Verified", () => {
+        walk([
+            [{ ...gate, ...docs(T1) }, plain("DOCUMENTS_VERIFIED")],
+            [{ formSubmitted: true }, docSub("FORM_SUBMITTED", "Form Submitted")],
+            [{ additionalDetailsStarted: true, additionalDetailsAt: T1 }, docSub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected")],
+            // Additional details completed afterwards (later time): Additional Details Verified.
+            [{ additionalDetailsCompleted: true, additionalDetailsAt: T2 }, plain("ADDITIONAL_DETAILS_VERIFIED")],
+            // Additional details incomplete again: back to the Documents Verified sub-status.
+            [{ additionalDetailsCompleted: false }, docSub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected")],
+            // Documents un-completed: back to the Candidate Details Verified sub-status.
+            [{ documentSubmissionCompleted: false }, sub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected")],
+            [{ additionalDetailsStarted: false }, sub("FORM_SUBMITTED", "Form Submitted")],
+            [{ documentSubmissionCompleted: true }, docSub("FORM_SUBMITTED", "Form Submitted")],
+        ]);
+        // Unchanged around it: Visa Submission + only Documents keeps the Documents Verified group; all three is Visa Document Ready;
+        // both complete is the tie-break; without the gate the sub-statuses never show.
+        assert.deepEqual(d({ ...gate, ...docs(T1), formSubmitted: true, visaSubmitted: true }), docSub("FORM_SUBMITTED", "Form Submitted"));
+        assert.deepEqual(d({ ...gate, ...docs(T1), ...additional(T2), formSubmitted: true, visaSubmitted: true }), plain("VISA_DOCUMENT_READY"));
+        assert.deepEqual(d({ ...gate, ...docs(T2), ...additional(T1), formSubmitted: true }), plain("DOCUMENTS_VERIFIED"));
+        assert.deepEqual(d({ ...gate, ...docs(T1), ...additional(T2), formSubmitted: true }), plain("ADDITIONAL_DETAILS_VERIFIED"));
+        // Candidate details incomplete: no gate any more, the Documents Verified sub-status shows.
+        assert.deepEqual(d({ testResult: "PASS", hasCurrentJob: true, ...docs(T1), formSubmitted: true, additionalDetailsStarted: true }), docSub("ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
+        assert.deepEqual(d({ testResult: "PASS", ...docs(T1), formSubmitted: true, additionalDetailsStarted: true }), plain("TEST_PASSED"), "no Job: nothing counts");
+    });
+
+    test("FLOW-010: the special states are unchanged on top of everything", () => {
+        const all = { ...gate, formSubmitted: true, ...docs(T1), ...additional(T2), visaSubmitted: true };
         for (const outcome of ["VISA_NOT_GOING", "CANCELLED", "REJECTED"]) assert.equal(d({ ...all, outcome }).code, outcome);
         assert.equal(d({ ...all, testResult: "FAIL" }).code, "STOPPED_WITH_TEST");
         assert.equal(d({ ...all, departed: true }).code, "DEPARTED");
@@ -288,13 +513,13 @@ describe("form submitted (STATUS-006, 007)", () => {
             await completeCandidateDetails(id);
             await addDocument(id, "PASSPORT");
         }
-        assert.deepEqual([await code(), await code(Q)], ["CANDIDATE_DETAILS_COLLECTED", "CANDIDATE_DETAILS_COLLECTED"]);
+        assert.deepEqual([await code(), await code(Q)], ["CANDIDATE_DETAILS_VERIFIED", "CANDIDATE_DETAILS_VERIFIED"]);
         await submitForm(P);
         assert.deepEqual(await statusOf(), {
             code: "FORM_SUBMITTED", label: "Form Submitted",
             group: { code: "CANDIDATE_DETAILS_VERIFIED", label: "Candidate Details Verified" }, subStatus: { code: "FORM_SUBMITTED", label: "Form Submitted" },
         });
-        assert.equal(await code(Q), "CANDIDATE_DETAILS_COLLECTED");
+        assert.equal(await code(Q), "CANDIDATE_DETAILS_VERIFIED");
     });
 
     test("STATUS-007: Form Submitted overrides Job Assigned, and FAIL still overrides it", async () => {
@@ -332,12 +557,17 @@ describe("the manual verifications no longer move the Status; Documents Verified
         assert.equal((await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.stages.find((s) => s.stage === "CANDIDATE_DETAILS").completed, true, "the details stage is complete");
         assert.equal(await code(), "REGISTERED", "no test result yet");
         await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
-        assert.equal(await code(), "CANDIDATE_DETAILS_COLLECTED");
+        assert.deepEqual(await statusOf(), { code: "CANDIDATE_DETAILS_VERIFIED", label: "Candidate Details Verified" });
         await addAdditionalDetails();
         await submitForm();
-        assert.equal(await code(), "FORM_SUBMITTED", "an Additional details row alone is not complete");
+        assert.equal(await code(), "FORM_SUBMITTED", "an empty Additional details row is not started");
+        await prisma.candidateAdditionalDetails.update({ where: { passportId: P }, data: { nameAsInPassport: "NIMAL PERERA" } });
+        assert.deepEqual(await statusOf(), {
+            code: "ADDITIONAL_DETAILS_COLLECTED", label: "Additional Details Collected",
+            group: { code: "CANDIDATE_DETAILS_VERIFIED", label: "Candidate Details Verified" }, subStatus: { code: "ADDITIONAL_DETAILS_COLLECTED", label: "Additional Details Collected" },
+        });
         await prisma.candidateAdditionalDetails.update({ where: { passportId: P }, data: completeAdditionalDetailsData() });
-        assert.deepEqual(await statusOf(), { code: "CANDIDATE_DETAILS_VERIFIED", label: "Candidate Details Verified" });
+        assert.deepEqual(await statusOf(), { code: "ADDITIONAL_DETAILS_VERIFIED", label: "Additional Details Verified" });
         assert.equal(await prisma.candidateVerification.count(), 0, "nobody verified anything by hand");
     });
 
@@ -419,7 +649,7 @@ describe("the manual verifications no longer move the Status; Documents Verified
         assert.equal(other.status, 409);
     });
 
-    test("STATUS-FIX-008 / 009: after step 4, Document submission complete = Documents Verified; the Visa submission stage is not needed", async () => {
+    test("STATUS-FIX-008 / 009: Document submission completed after Additional details = Documents Verified; the Visa submission stage is not needed", async () => {
         await throughStep4();
         await completeDocumentSubmission(P, "REVIEW_REQUIRED");
         const stages = (await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.stages;
@@ -429,10 +659,10 @@ describe("the manual verifications no longer move the Status; Documents Verified
         assert.equal(await prisma.candidateVerification.count({ where: { documentsVerifiedAt: { not: null } } }), 0, "no manual sign-off involved");
         // A document missing again steps back down.
         await prisma.document.updateMany({ where: { passportId: P, documentType: "SCAN" }, data: { verificationStatus: "SUPERSEDED" } });
-        assert.equal(await code(), "CANDIDATE_DETAILS_VERIFIED");
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED");
     });
 
-    test("completing Visa submission = Visa Document Ready after steps 1-5, Visa Submitted otherwise; Visa approval = Visa Approved; Departed is a recorded fact", async () => {
+    test("completing Visa submission = Visa Document Ready with Documents and Additional details, Visa Submitted with neither; Visa approval = Visa Approved; Departed is a recorded fact", async () => {
         await throughStep4(P);
         await completeDocumentSubmission(P, "REVIEW_REQUIRED");
         await giveTestPassAndJob(prisma, Q, USERS.ADMIN.adminId); // the visa stages need a PASS and a Job
@@ -458,10 +688,58 @@ describe("the manual verifications no longer move the Status; Documents Verified
         assert.equal(await code(), "VISA_DOCUMENT_READY");
         await api(USERS.ADMIN, "PUT", `/candidates/${P}/stages/VISA_SUBMISSION`, { completed: false });
         assert.equal(await code(), "DOCUMENTS_VERIFIED");
-        // A gap below step 6 (the form no longer submitted) makes the same completed stage Visa Submitted again.
+        // With the stage completed and only one of Documents / Additional details complete, that one's status shows.
         await completeStage(P, "VISA_SUBMISSION");
-        await pg.exec(`UPDATE "candidate_form_access" SET "status" = 'UNLOCKED' WHERE "passport_id" = '${P}'`);
+        await prisma.candidateAdditionalDetails.update({ where: { passportId: P }, data: { nameAsInPassport: null } });
+        assert.deepEqual(await statusOf(), {
+            code: "ADDITIONAL_DETAILS_COLLECTED", label: "Additional Details Collected",
+            group: { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" }, subStatus: { code: "ADDITIONAL_DETAILS_COLLECTED", label: "Additional Details Collected" },
+        }, "Visa Submission + only Documents (the form submitted, Additional details started)");
+        await prisma.candidateAdditionalDetails.update({ where: { passportId: P }, data: { nameAsInPassport: "NIMAL PERERA" } });
+        await prisma.document.updateMany({ where: { passportId: P, documentType: "SCAN" }, data: { verificationStatus: "SUPERSEDED" } });
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "Visa Submission + only Additional details");
+        // Neither complete, Candidate details still complete: Candidate Details Verified (with the form progress).
+        await prisma.candidateAdditionalDetails.update({ where: { passportId: P }, data: { nameAsInPassport: null } });
+        assert.deepEqual(await statusOf(), {
+            code: "ADDITIONAL_DETAILS_COLLECTED", label: "Additional Details Collected",
+            group: { code: "CANDIDATE_DETAILS_VERIFIED", label: "Candidate Details Verified" }, subStatus: { code: "ADDITIONAL_DETAILS_COLLECTED", label: "Additional Details Collected" },
+        });
+        // None of the three complete: Visa Submitted.
+        await prisma.candidate.update({ where: { passportId: P }, data: { jobExperience: null } });
         assert.equal(await code(), "VISA_SUBMITTED");
+    });
+
+    test("REAL-CASE: Job Assigned + Document submission complete, Candidate details incomplete = Documents Verified on the real data; Visa Document Ready without Candidate details", async () => {
+        await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
+        await addAllDocuments();
+        const stages = (await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.stages;
+        assert.equal(stages.find((s) => s.stage === "CANDIDATE_DETAILS").completed, false, "Candidate details are incomplete");
+        assert.equal(stages.find((s) => s.stage === "DOCUMENT_SUBMISSION").completed, true);
+        assert.deepEqual(await statusOf(), { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" });
+        await submitForm();
+        assert.deepEqual(await statusOf(), {
+            code: "FORM_SUBMITTED", label: "Form Submitted",
+            group: { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" }, subStatus: { code: "FORM_SUBMITTED", label: "Form Submitted" },
+        });
+        await prisma.document.updateMany({ where: { passportId: P }, data: { createdDate: new Date(Date.now() - 60_000) } });
+        await prisma.candidateAdditionalDetails.create({ data: { passportId: P, ...completeAdditionalDetailsData() } });
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "Additional details completed last");
+        assert.equal((await completeStage(P, "VISA_SUBMISSION")).status, 200);
+        assert.deepEqual(await statusOf(), { code: "VISA_DOCUMENT_READY", label: "Visa Document Ready" }, "Candidate details not needed");
+        // Q: a PASS, a Job and Visa submission only (a sheet-imported "Submit"): Visa Submitted.
+        await giveTestPassAndJob(prisma, Q, USERS.ADMIN.adminId);
+        await completeStage(Q, "VISA_SUBMISSION");
+        assert.deepEqual(await statusOf(Q), { code: "VISA_SUBMITTED", label: "Visa Submitted" });
+    });
+
+    test("all three stages complete, no form submission: Visa Document Ready on the real data", async () => {
+        await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
+        await completeCandidateDetails();
+        await addAllDocuments();
+        await prisma.candidateAdditionalDetails.create({ data: { passportId: P, ...completeAdditionalDetailsData() } });
+        assert.equal((await completeStage(P, "VISA_SUBMISSION")).status, 200);
+        assert.deepEqual(await statusOf(), { code: "VISA_DOCUMENT_READY", label: "Visa Document Ready" });
+        assert.equal((await pg.query(`SELECT to_regclass('public.candidate_form_access') AS t`)).rows[0].t, null, "no Candidate Form at all");
     });
 
     test("the retired stages are gone: IVS interview and Finalizing the job are 404, and the database refuses them", async () => {
@@ -469,7 +747,7 @@ describe("the manual verifications no longer move the Status; Documents Verified
         await assert.rejects(pg.exec(`INSERT INTO "candidate_stages" ("passport_id","stage","updated_at") VALUES ('${P}','FINALIZING_JOB', now())`), /candidate_stages_stage_check/);
     });
 
-    test("FLOW-API: a manually created candidate walks the six steps in order through the real API, and each flat code is filterable", async () => {
+    test("FLOW-API: a manually created candidate walks the steps in order through the real API, and each flat code is filterable", async () => {
         const filtered = async (status) => (await api(USERS.ADMIN, "GET", `/candidates?workflowStatus=${status}`)).body.items.map((item) => item.passportId);
         const seen = [];
         // Q stays Registered throughout.
@@ -484,17 +762,83 @@ describe("the manual verifications no longer move the Status; Documents Verified
         await step();
         await submitForm();
         await step();
-        await prisma.candidateAdditionalDetails.create({ data: { passportId: P, ...completeAdditionalDetailsData() } });
+        await prisma.candidateAdditionalDetails.create({ data: { passportId: P, nameAsInPassport: "NIMAL PERERA" } });
+        await step();
+        await prisma.candidateAdditionalDetails.update({ where: { passportId: P }, data: { ...completeAdditionalDetailsData(), updatedDate: new Date(Date.now() - 60_000) } });
         await step();
         await completeDocumentSubmission();
         await step();
         await completeStage(P, "VISA_SUBMISSION");
         await step();
-        assert.deepEqual(seen, ["REGISTERED", "TEST_PASSED", "JOB_ASSIGNED", "CANDIDATE_DETAILS_COLLECTED", "FORM_SUBMITTED", "CANDIDATE_DETAILS_VERIFIED", "DOCUMENTS_VERIFIED", "VISA_DOCUMENT_READY"]);
+        assert.deepEqual(seen, ["REGISTERED", "TEST_PASSED", "JOB_ASSIGNED", "CANDIDATE_DETAILS_VERIFIED", "FORM_SUBMITTED", "ADDITIONAL_DETAILS_COLLECTED", "ADDITIONAL_DETAILS_VERIFIED", "DOCUMENTS_VERIFIED", "VISA_DOCUMENT_READY"]);
+        // The legacy code is still an accepted filter (it matches nobody now).
+        const legacy = await api(USERS.ADMIN, "GET", "/candidates?workflowStatus=CANDIDATE_DETAILS_COLLECTED");
+        assert.deepEqual([legacy.status, legacy.body.items], [200, []]);
         // Reading again changes nothing (derived, never stored), and the candidate page agrees.
         assert.equal(await code(), "VISA_DOCUMENT_READY");
         assert.deepEqual(await filtered("VISA_SUBMITTED"), []);
         assert.equal((await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.workflowStatus.code, "VISA_DOCUMENT_READY");
+    });
+
+    test("FLOW-API-DOCS-FIRST: Documents before Additional details, on the real data: Documents Verified, then Additional Details Verified; Visa submission needs both", async () => {
+        await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
+        await completeCandidateDetails();
+        await addDocument(P, "PASSPORT");
+        await submitForm();
+        await prisma.candidateAdditionalDetails.create({ data: { passportId: P, nameAsInPassport: "NIMAL PERERA" } });
+        assert.equal(await code(), "ADDITIONAL_DETAILS_COLLECTED");
+        await completeDocumentSubmission();
+        await prisma.document.updateMany({ where: { passportId: P }, data: { createdDate: new Date(Date.now() - 60_000) } });
+        const collected = {
+            code: "ADDITIONAL_DETAILS_COLLECTED", label: "Additional Details Collected",
+            group: { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" }, subStatus: { code: "ADDITIONAL_DETAILS_COLLECTED", label: "Additional Details Collected" },
+        };
+        assert.deepEqual(await statusOf(), collected, "Documents Verified, with the form progress");
+        assert.equal((await completeStage(P, "VISA_SUBMISSION")).status, 200);
+        assert.deepEqual(await statusOf(), collected, "Additional details are not complete yet: Documents Verified stays");
+        await api(USERS.ADMIN, "PUT", `/candidates/${P}/stages/VISA_SUBMISSION`, { completed: false });
+        await prisma.candidateAdditionalDetails.update({ where: { passportId: P }, data: completeAdditionalDetailsData() });
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "completed last");
+        // Same time for both: Additional Details Verified.
+        const { updatedDate } = await prisma.candidateAdditionalDetails.findUnique({ where: { passportId: P }, select: { updatedDate: true } });
+        await prisma.document.updateMany({ where: { passportId: P }, data: { createdDate: updatedDate } });
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "a tie");
+        await completeStage(P, "VISA_SUBMISSION");
+        assert.equal(await code(), "VISA_DOCUMENT_READY");
+        // Un-completing moves it back.
+        await prisma.document.updateMany({ where: { passportId: P, documentType: "MEDICAL" }, data: { verificationStatus: "SUPERSEDED" } });
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED");
+        await api(USERS.ADMIN, "PUT", `/candidates/${P}/stages/VISA_SUBMISSION`, { completed: false });
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED");
+    });
+
+    test("FLOW-API-DOCS-SUB: Documents complete, Additional details not: Documents Verified · Form Submitted / Additional Details Collected on the real data, both ways", async () => {
+        const docGroup = { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" };
+        const cdvGroup = { code: "CANDIDATE_DETAILS_VERIFIED", label: "Candidate Details Verified" };
+        const sub = (group, code, label) => ({ code, label, group, subStatus: { code, label } });
+        const filtered = async (status) => (await api(USERS.ADMIN, "GET", `/candidates?workflowStatus=${status}`)).body.items.map((item) => item.passportId);
+        await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
+        await completeCandidateDetails();
+        await addAllDocuments();
+        await prisma.document.updateMany({ where: { passportId: P }, data: { createdDate: new Date(Date.now() - 60_000) } });
+        assert.deepEqual(await statusOf(), { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" }, "Documents alone: plain");
+        await submitForm();
+        assert.deepEqual(await statusOf(), sub(docGroup, "FORM_SUBMITTED", "Form Submitted"));
+        assert.deepEqual(await filtered("FORM_SUBMITTED"), [P], "the flat code is what the filter matches");
+        assert.deepEqual(await filtered("DOCUMENTS_VERIFIED"), [], "the group is not a filter match");
+        await prisma.candidateAdditionalDetails.create({ data: { passportId: P, nameAsInPassport: "NIMAL PERERA" } });
+        assert.deepEqual(await statusOf(), sub(docGroup, "ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
+        assert.deepEqual((await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.workflowStatus, sub(docGroup, "ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"), "the candidate page agrees");
+        // Additional details completed afterwards (later than the documents): Additional Details Verified.
+        await prisma.candidateAdditionalDetails.update({ where: { passportId: P }, data: completeAdditionalDetailsData() });
+        assert.deepEqual(await statusOf(), { code: "ADDITIONAL_DETAILS_VERIFIED", label: "Additional Details Verified" });
+        // Additional details incomplete again: back to the Documents Verified sub-status.
+        await prisma.candidateAdditionalDetails.update({ where: { passportId: P }, data: { nameAsInPassport: null } });
+        assert.deepEqual(await statusOf(), sub(docGroup, "ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
+        // Documents un-completed (a required document superseded): back to the Candidate Details Verified sub-status.
+        await prisma.document.updateMany({ where: { passportId: P, documentType: "SCAN" }, data: { verificationStatus: "SUPERSEDED" } });
+        assert.deepEqual(await statusOf(), sub(cdvGroup, "ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
+        assert.deepEqual(await filtered("ADDITIONAL_DETAILS_COLLECTED"), [P]);
     });
 
     test("STATUS-FIX-010 / 011: FAIL overrides every later milestone, and PASS restores the latest applicable status", async () => {
@@ -515,7 +859,7 @@ describe("the manual verifications no longer move the Status; Documents Verified
         await setResult(P, "FAIL");
         assert.equal(await code(), "STOPPED_WITH_TEST");
         await setResult(P, "PASS");
-        assert.equal(await code(), "CANDIDATE_DETAILS_VERIFIED");
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED");
     });
 
     test("STATUS-FIX-012: the candidate details API keeps its stages; it carries the verification state, the derived Status and the final status", async () => {
@@ -886,5 +1230,75 @@ describe("final status: Departed, Visa Not Going, Cancelled, Rejected (candidate
         assert.equal(await code(), "REGISTERED");
         await assert.rejects(pg.exec(`UPDATE "candidate" SET "departed_at" = now(), "outcome" = 'CANCELLED', "outcome_at" = now() WHERE "passport_id" = '${P}'`), /candidate_departed_or_outcome_check/);
         await assert.rejects(pg.exec(`UPDATE "candidate" SET "outcome" = 'FINISHED', "outcome_at" = now() WHERE "passport_id" = '${P}'`), /candidate_outcome_check/);
+    });
+});
+
+describe("Document submission needs the passport document (the compulsory document, REQUIRED_SUBMISSION_DOCUMENTS)", () => {
+    // Every other document Document submission needs: medical, scan, SL Verified and Romania police reports.
+    const addOtherDocuments = async (passportId = P) => { for (const [type, variant] of REQUIRED.slice(1)) await addDocument(passportId, type, "VERIFIED", variant ?? null); };
+    const documentStage = async (passportId = P) => (await api(USERS.ADMIN, "GET", `/candidates/${passportId}`)).body.stages.find((s) => s.stage === "DOCUMENT_SUBMISSION");
+    const listedStage = async (passportId = P) => (await api(USERS.ADMIN, "GET", `/candidates?search=${passportId}`)).body.items[0].stages.find((s) => s.stage === "DOCUMENT_SUBMISSION").completed;
+    const filtered = async (status) => (await api(USERS.ADMIN, "GET", `/candidates?workflowStatus=${status}`)).body.items.map((item) => item.passportId);
+
+    test("every other document on record but no passport: the stage is incomplete and says so, the list agrees, and the Status is not Documents Verified", async () => {
+        await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
+        await addOtherDocuments();
+        const stage = await documentStage();
+        assert.deepEqual([stage.automatic, stage.completed, stage.missing], [true, false, ["passport document"]]);
+        assert.equal(await listedStage(), false, "the list's stage agrees with the candidate page");
+        assert.deepEqual(await statusOf(), { code: "JOB_ASSIGNED", label: "Job Assigned" });
+        assert.deepEqual(await filtered("DOCUMENTS_VERIFIED"), []);
+        const required = (await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.requiredDocuments;
+        assert.deepEqual(required.find((r) => r.documentType === "PASSPORT"), { documentType: "PASSPORT", included: false }, "the checklist shows the passport missing");
+    });
+
+    test("completing it by hand is refused, and nothing is stored", async () => {
+        await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
+        await addOtherDocuments();
+        const response = await completeStage(P, "DOCUMENT_SUBMISSION");
+        assert.deepEqual([response.status, response.body.code], [409, "AUTOMATIC_STAGE"]);
+        assert.equal(await prisma.candidateStage.count({ where: { passportId: P, stage: "DOCUMENT_SUBMISSION" } }), 0);
+        assert.equal((await documentStage()).completed, false);
+        assert.equal(await code(), "JOB_ASSIGNED");
+    });
+
+    test("without the passport, Additional details and Visa submission complete do not make Visa Document Ready", async () => {
+        await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
+        await addOtherDocuments();
+        await prisma.candidateAdditionalDetails.create({ data: { passportId: P, ...completeAdditionalDetailsData() } });
+        assert.equal((await completeStage(P, "VISA_SUBMISSION")).status, 200);
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "Document submission does not count");
+        await addDocument(P, "PASSPORT");
+        assert.equal(await code(), "VISA_DOCUMENT_READY");
+    });
+
+    test("a superseded passport does not count; a current one (verified or waiting for review) completes the stage: Documents Verified", async () => {
+        await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
+        await addOtherDocuments();
+        await addDocument(P, "PASSPORT", "SUPERSEDED");
+        assert.deepEqual((await documentStage()).missing, ["passport document"]);
+        assert.equal(await code(), "JOB_ASSIGNED");
+
+        await addDocument(P, "PASSPORT", "REVIEW_REQUIRED");
+        const stage = await documentStage();
+        assert.deepEqual([stage.completed, stage.missing], [true, []]);
+        assert.equal(await listedStage(), true);
+        assert.deepEqual(await statusOf(), { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" });
+        assert.deepEqual(await filtered("DOCUMENTS_VERIFIED"), [P]);
+        // The passport being removed again (superseded) steps back down.
+        await prisma.document.updateMany({ where: { passportId: P, documentType: "PASSPORT" }, data: { verificationStatus: "SUPERSEDED" } });
+        assert.equal(await code(), "JOB_ASSIGNED");
+    });
+
+    test("a passport received last is when Document submission completed (the Documents vs Additional details tie-break)", async () => {
+        await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
+        await addOtherDocuments();
+        const T0 = new Date(Date.now() - 120_000);
+        await prisma.document.updateMany({ where: { passportId: P }, data: { createdDate: T0 } });
+        await prisma.candidateAdditionalDetails.create({ data: { passportId: P, ...completeAdditionalDetailsData() } });
+        await pg.exec(`UPDATE "candidate_additional_details" SET "updated_date" = now() - interval '1 minute' WHERE "passport_id" = '${P}'`);
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED");
+        await addDocument(P, "PASSPORT");
+        assert.equal(await code(), "DOCUMENTS_VERIFIED", "the passport, after Additional details, completed Document submission last");
     });
 });

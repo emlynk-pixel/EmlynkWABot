@@ -12,6 +12,7 @@ const TONES: Record<WorkflowStatus["code"], Tone> = {
     FORM_SUBMITTED: "review",
     CANDIDATE_DETAILS_VERIFIED: "verified",
     ADDITIONAL_DETAILS_COLLECTED: "verified",
+    ADDITIONAL_DETAILS_VERIFIED: "verified",
     DETAILS_VERIFIED: "verified",
     DOCUMENTS_VERIFIED: "verified",
     VISA_DOCUMENT_READY: "verified",

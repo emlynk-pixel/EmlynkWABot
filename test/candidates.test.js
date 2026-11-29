@@ -544,7 +544,7 @@ describe("independent stages", () => {
         assert.equal(stageOf(result, "CANDIDATE_DETAILS").automatic, true);
         assert.equal(stageOf(result, "CANDIDATE_DETAILS").completed, false);
         assert.deepEqual(stageOf(result, "CANDIDATE_DETAILS").missing, ["passport document"]);
-        assert.deepEqual(stageOf(result, "DOCUMENT_SUBMISSION").missing, ["medical", "sl verified police report", "romania police report", "scans"]);
+        assert.deepEqual(stageOf(result, "DOCUMENT_SUBMISSION").missing, ["passport document", "medical", "sl verified police report", "romania police report", "scans"]);
         assert.equal(stageOf(result, "TEST_DETAILS").automatic, false);
 
         // The passport completes Candidate Details: no checkbox needed.
@@ -1166,7 +1166,7 @@ describe("candidate routes: roles", () => {
             const details = (await call("ADMIN", "GET", "/api/admin/candidates/N1023757", undefined, db, { bucket })).body;
             assert.equal(details.stages.find((st) => st.stage === "VISA_SUBMISSION").completed, false);
             assert.equal(details.documents.SCAN, null);
-            assert.deepEqual(details.stages.find((st) => st.stage === "DOCUMENT_SUBMISSION").missing, ["medical", "sl verified police report", "romania police report", "scans"]);
+            assert.deepEqual(details.stages.find((st) => st.stage === "DOCUMENT_SUBMISSION").missing, ["passport document", "medical", "sl verified police report", "romania police report", "scans"]);
             assert.deepEqual(details.requiredDocuments.map((r) => r.documentType), [...REQUIRED_SUBMISSION_DOCUMENTS], "not a required submission document");
         });
 
