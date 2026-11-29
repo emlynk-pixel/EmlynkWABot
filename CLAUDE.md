@@ -11,8 +11,8 @@ The main session acts as the **orchestrator**: it plans work, automatically sele
 The user has explicitly asked for automatic delegation under this policy. For every new request that matches the decision steps below, spawn the listed agent(s) with the Agent tool without waiting for the user to name an agent. This standing request applies to every task in this project, not only when an agent is named.
 
 ## Delegation Decision (make before any analysis or edit)
-1. **High-risk or multi-domain** (RBAC, auth, security, DB schema/migrations, transactions, critical production workflows, or work spanning backend and frontend/OCR): spawn `emlynk-project-analyst` first, then the relevant implementation specialist(s).
-2. **Routine backend implementation** (Express APIs, services, non-critical endpoints): spawn `emlynk-backend-specialist` directly. No analyst step.
+1. **High-risk or multi-domain** (RBAC, auth, security, DB schema/migrations, transactions, critical production workflows, or work spanning backend and frontend/OCR): spawn `emlynk-project-analyst` first (Opus by default), then the relevant implementation specialist(s). Trivial fixes and small tasks do not need analyst planning.
+2. **Routine backend implementation** (Express APIs, services, non-critical endpoints): spawn `emlynk-backend-specialist` directly (default `sonnet`). No analyst step.
 3. **Frontend implementation** (`admin/`, `candidate-form/`): spawn `emlynk-frontend-specialist` directly.
 4. **OCR implementation or investigation** (`ocr-worker/`, MRZ, classification): spawn `emlynk-ocr-specialist` directly.
 5. **Complex debugging**: spawn the relevant specialist. Pass `model: "opus"` only for deep root-cause analysis (race conditions, concurrency, subtle integration failures).
@@ -24,13 +24,13 @@ The user has explicitly asked for automatic delegation under this policy. For ev
 
 | Task Domain / Scope | Target Specialist Agent | Agent Default Model | Per-Call Model Override |
 | :--- | :--- | :--- | :--- |
-| **Requirements Analysis & Architecture**<br>Pre-implementation impact analysis, architectural evaluation, dependency tracing, business rule verification | `emlynk-project-analyst` | `sonnet` | • Use **`opus`** for complex architecture & security reviews<br>• Use **`sonnet`** (default) for standard analysis |
-| **Documentation & Lightweight Tasks**<br>Simple documentation, README updates, guide updates, lightweight analysis | Main session for simple documentation (no delegation); `emlynk-project-analyst` for lightweight analysis | `sonnet` (analyst) | • Use **`haiku`** for simple documentation & lightweight notes handled in the main session |
-| **Routine Backend Development**<br>Express APIs, services, candidate workflows, integrations, non-critical endpoints | `emlynk-backend-specialist` | `opus` | • Use **`sonnet`** for routine implementation & investigation to optimize latency/cost<br>• Use **`opus`** (default) for complex logic |
-| **High-Risk Backend & Database**<br>RBAC, authorization, Supabase Auth, security-sensitive logic, database schema/Prisma migrations, transactions | `emlynk-backend-specialist` | `opus` | • Use **`opus`** (mandatory for high-risk changes) |
+| **Requirements Analysis & Architecture**<br>Pre-implementation impact analysis, architectural evaluation, dependency tracing, business rule verification | `emlynk-project-analyst` | `opus` | • Use **`opus`** (default) for feature/implementation planning, architecture & technical design, requirements analysis, cross-system impact assessment, and complex task breakdown<br>• Planning must be sufficiently detailed before implementation begins |
+| **Documentation & Lightweight Tasks**<br>Simple documentation, README updates, guide updates, lightweight analysis | Main session for simple documentation (no delegation); `emlynk-project-analyst` for lightweight analysis | `opus` (analyst) | • Use **`haiku`** for simple documentation & lightweight notes handled in the main session |
+| **Routine Backend Development**<br>Express APIs, services, candidate workflows, integrations, non-critical endpoints | `emlynk-backend-specialist` | `sonnet` | • Use **`sonnet`** (default) for routine APIs, CRUD, standard backend features, small bug fixes, routine service/validation changes<br>• Use **`opus`** per-call override for complex backend architecture changes |
+| **High-Risk Backend & Database**<br>RBAC, authorization, Supabase Auth, security-sensitive logic, database schema/Prisma migrations, transactions | `emlynk-backend-specialist` | `sonnet` | • Pass **`model: "opus"`** (mandatory) for complex RBAC/permission logic, security-sensitive implementation, complex schema/migration work, transactions and concurrency, and difficult root-cause debugging |
 | **Frontend Development**<br>React 19 Admin Dashboard (`admin/`), Candidate Form (`candidate-form/`), components, forms, UI styling | `emlynk-frontend-specialist` | `sonnet` | • Use **`opus`** for high-risk frontend auth / complex state<br>• Use **`sonnet`** (default) for standard UI implementation |
 | **OCR & Document Processing**<br>OCR worker (`ocr-worker/`), Tesseract, MRZ/passport extraction, document classification | `emlynk-ocr-specialist` | `sonnet` | • Use **`opus`** for high-risk extraction algorithms / complex worker debugging<br>• Use **`sonnet`** (default) for normal OCR changes |
-| **Complex Debugging**<br>Root-cause analysis of subtle bugs, race conditions, memory leaks, system integration failures | Relevant Specialist (`backend`, `frontend`, or `ocr`) | Agent Default | • Override with **`opus`** for complex debugging across all domains |
+| **Complex Debugging**<br>Root-cause analysis of subtle bugs, race conditions, memory leaks, system integration failures | Relevant Specialist (`backend`, `frontend`, or `ocr`) | Agent Default (backend: `sonnet`) | • Override with **`opus`** for complex debugging across all domains |
 
 ## Model Selection Strategy & Overrides
 
@@ -64,3 +64,20 @@ When invoking an agent using the `Agent` tool, specify the `model` parameter to 
 5. **Review & Synthesis**:
    - Verify test evidence provided by specialists.
    - Synthesize results, clearly reporting which agents were used and changes made.
+
+## Significant Feature Workflow
+
+1. Understand the requirements.
+2. Delegate planning and impact analysis to `emlynk-project-analyst` (Opus).
+3. Review the proposed plan in the main session.
+4. Delegate implementation to the appropriate specialist.
+5. Select the implementation model by complexity (do not automatically use Opus for every backend task).
+6. Review implementation and test results.
+
+Do not require analyst planning for trivial fixes or small tasks.
+
+## Routing Validation
+
+- Agent defaults live in `model:` frontmatter of `.claude/agents/*.md`: analyst `opus`; backend, frontend, OCR `sonnet`. Keep these consistent with the routing table above.
+- Configuration files alone do not prove a model switch. Verify runtime models by spawning fresh agent sessions (new session so definitions reload) and checking the model reported in the run's metadata/transcript, both for default calls and for `model: "opus"` per-call overrides.
+- Runtime check 2026-11-29 (fresh session, agent self-reported model): `emlynk-project-analyst` default -> Opus 5.5 (PASS); `emlynk-backend-specialist` default -> Sonnet 5.5 (PASS); `emlynk-backend-specialist` with `model: "opus"` -> Opus 5.5 (PASS). An earlier run in the editing session showed the old defaults because agent definitions had not been reloaded.
