@@ -237,6 +237,28 @@ describe("Assign to Job (Candidate Details)", () => {
         }
     });
 
+    test("ASSIGN-UI-013 a processing job without a Job type (the server sends jobType null) is listed and can be picked; the page does not go blank", async () => {
+        const untyped = { ...jobItem(5), jobType: null, jobTypes: [] } as unknown as JobListItem;
+        signedInBackend({
+            "GET /auth/me": { status: 200, body: { user: { ...ADMIN, role: "ADMIN" } } },
+            "GET /api/admin/candidates/N0000002": { status: 200, body: detailsWith(null) },
+            "GET /api/admin/candidates/N0000002/additional-details": { status: 200, body: VIEW },
+            "GET /api/admin/candidates/N0000002/form-share": { status: 200, body: { passportId: "N0000002", state: "LOCKED", submittedAt: null, link: null } },
+            "GET /api/admin/jobs": { status: 200, body: page([untyped, PROCESSING[0]]) },
+        });
+        renderApp(PATH);
+        const user = userEvent.setup();
+        await user.click(within(await card()).getByRole("button", { name: "Assign to Job" }));
+        const dialog = await screen.findByRole("dialog", { name: "Assign SAMAN SILVA to a job" });
+        const rows = within(await within(dialog).findByRole("list", { name: "Processing jobs" })).getAllByRole("listitem");
+        expect(rows).toHaveLength(2);
+        expect(rows[0]).toHaveTextContent("Beta Works · —");
+        expect(rows[1]).toHaveTextContent("Acme Construction · Welder");
+        await user.click(within(dialog).getByRole("button", { name: "Select JOB-2026-000005" }));
+        expect(dialog).toHaveTextContent("Assign SAMAN SILVA to JOB-2026-000005 (Beta Works, —)?");
+        expect(screen.getByRole("heading", { name: "SAMAN SILVA", level: 1 })).toBeInTheDocument();
+    });
+
     test("the Job Details page keeps its own Add to job action (one assignment mechanism)", async () => {
         const job = PROCESSING[0];
         signedInBackend({
