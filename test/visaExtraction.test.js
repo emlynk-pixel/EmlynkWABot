@@ -275,11 +275,11 @@ describe("eligibility", () => {
 // ---------------------------------------------------------------- storage
 
 describe("storage", () => {
-    test("{passportId}.pdf is a server-side copy of the signed document; the original is untouched", async () => {
+    test("{passportId}_Signed.pdf is a server-side copy of the signed document; the original is untouched", async () => {
         const job = await createJob();
         const signed = await candidate(job, "P0000041");
         const answer = ok(await extract(USERS.ADMIN, job, ["P0000041"]));
-        const target = `${folderOf(job)}/P0000041.pdf`;
+        const target = `${folderOf(job)}/P0000041_Signed.pdf`;
         assert.deepEqual(answer.extracted, [{ passportId: "P0000041", documentId: signed.documentId, file: target }]);
         assert.ok(bucket.bytes(target).equals(signed.bytes));
         assert.ok(bucket.bytes(signed.storagePath).equals(signed.bytes), "the original stays where it was");
@@ -287,12 +287,25 @@ describe("storage", () => {
         assert.deepEqual([row.passportId, row.jobId, row.clientName, row.storagePath, row.extractedById], ["P0000041", job.id, "Acme Builders", target, USERS.ADMIN.adminId]);
     });
 
-    test("an existing {passportId}.pdf is replaced (Supabase's copy refuses an existing destination)", async () => {
+    test("re-extraction: the second request writes nothing; Plan B holds only {passportId}_Signed.pdf (no bare {passportId}.pdf)", async () => {
+        const job = await createJob();
+        await candidate(job, "P0000046");
+        const first = ok(await extract(USERS.ADMIN, job, ["P0000046"]));
+        assert.equal(first.extracted[0].file, `${folderOf(job)}/P0000046_Signed.pdf`);
+        const uploads = bucket.uploads.length;
+        const again = ok(await extract(USERS.ADMIN, job, ["P0000046"]));
+        assert.deepEqual([again.extracted, again.skipped.map((s) => s.reason)], [[], ["ALREADY_EXTRACTED"]]);
+        assert.equal(bucket.uploads.length, uploads, "no Excel write the second time");
+        assert.deepEqual([...bucket.objects.keys()].filter((k) => k.startsWith(`${folderOf(job)}/`)), [`${folderOf(job)}/P0000046_Signed.pdf`]);
+        assert.equal(bucket.bytes(`${folderOf(job)}/P0000046.pdf`), null);
+    });
+
+    test("an existing {passportId}_Signed.pdf is replaced (Supabase's copy refuses an existing destination)", async () => {
         const job = await createJob();
         await candidate(job, "P0000042");
-        bucket.store(`${folderOf(job)}/P0000042.pdf`, Buffer.from("old"));
+        bucket.store(`${folderOf(job)}/P0000042_Signed.pdf`, Buffer.from("old"));
         ok(await extract(USERS.ADMIN, job, ["P0000042"]));
-        assert.match(bucket.bytes(`${folderOf(job)}/P0000042.pdf`).toString(), /^%PDF/);
+        assert.match(bucket.bytes(`${folderOf(job)}/P0000042_Signed.pdf`).toString(), /^%PDF/);
     });
 
     test("the folder date is the Asia/Colombo business day, not UTC (around midnight)", async () => {
@@ -303,8 +316,8 @@ describe("storage", () => {
         const before = await extractBatch({ db: prisma, bucket, actor: USERS.ADMIN, jobId: job.id, passportIds: ["P0000043"], now: new Date("2026-11-24T18:29:59Z") });
         const afterMidnight = await extractBatch({ db: prisma, bucket, actor: USERS.ADMIN, jobId: job.id, passportIds: ["P0000044"], now: new Date("2026-11-24T18:30:00Z") });
         assert.deepEqual([before.date, afterMidnight.date], ["2026-11-24", "2026-11-25"]);
-        assert.ok(bucket.bytes(`${folderOf(job, "2026-11-24")}/P0000043.pdf`));
-        assert.ok(bucket.bytes(`${folderOf(job, "2026-11-25")}/P0000044.pdf`));
+        assert.ok(bucket.bytes(`${folderOf(job, "2026-11-24")}/P0000043_Signed.pdf`));
+        assert.ok(bucket.bytes(`${folderOf(job, "2026-11-25")}/P0000044_Signed.pdf`));
         assert.ok(bucket.bytes(`${jobDirOf(job, "2026-11-25")}/Candidate_Details_Acme Builders.xlsx`));
     });
 
@@ -396,7 +409,7 @@ describe("Excel", () => {
         const extra = dataRows(await readSheet(extraPath(job)), 3);
         assert.deepEqual(extra.map((r) => [r[1], r[2], r[6]]), [[1, "Nimal", "P0000061"], [2, "Renamed", "P0000062"], [3, "Nimal", "P0000063"]]);
         assert.deepEqual(dataRows(await readSheet(candidatePath(job)), 2).map((r) => [r[0], r[2]]), [["Nimal", "P0000061"], ["Renamed", "P0000062"], ["Nimal", "P0000063"]]);
-        assert.ok(bucket.bytes(`${folderOf(job)}/P0000062.pdf`).equals(reupload.bytes), "the PDF is the re-uploaded one");
+        assert.ok(bucket.bytes(`${folderOf(job)}/P0000062_Signed.pdf`).equals(reupload.bytes), "the PDF is the re-uploaded one");
         assert.equal(await prisma.visaSubmissionExtraction.count({ where: { passportId: "P0000062" } }), 2, "one row per extracted document");
     });
 
@@ -414,7 +427,7 @@ describe("Excel", () => {
         assert.deepEqual(dataRows(await readSheet(extraPath(second, "Beta Steel")), 3).map((r) => [r[1], r[4], r[6]]), [[1, "Welder", "P0000072"]]);
         assert.equal((await readSheet(extraPath(second, "Beta Steel"))).getCell(1, 1).value, "EXTRA DETAIL FOR (Beta Steel)");
         assert.deepEqual(dataRows(await readSheet(extraPath(third, "Acme Builders")), 3).map((r) => [r[1], r[4], r[6]]), [[1, "Carpenter", "P0000073"]], "the same Client's other Job: its own file, own Running No.");
-        assert.ok(bucket.bytes(`${folderOf(third)}/P0000073.pdf`) && !bucket.bytes(`${folderOf(first)}/P0000073.pdf`));
+        assert.ok(bucket.bytes(`${folderOf(third)}/P0000073_Signed.pdf`) && !bucket.bytes(`${folderOf(first)}/P0000073_Signed.pdf`));
         const day = ok(await api(USERS.ADMIN, "GET", `/visa-submission/storage?path=${encodeURIComponent(today())}`));
         assert.deepEqual(day.entries.map((e) => [e.name, e.type]), [[first.jobCode, "folder"], [second.jobCode, "folder"], [third.jobCode, "folder"]]);
     });
@@ -565,7 +578,7 @@ describe("browser", () => {
         const jobDir = ok(await api(USERS.ADMIN, "GET", `/visa-submission/storage${q(`${today()}/${job.jobCode}`)}`));
         assert.deepEqual(jobDir.entries.map((e) => [e.name, e.type]), [[VISA_SUBMISSION_PLAN_FOLDER, "folder"], ["Candidate_Details_Acme Builders.xlsx", "file"], ["Extra_Details_Acme Builders.xlsx", "file"]]);
         const plan = ok(await api(USERS.TEAM_LEAD, "GET", `/visa-submission/storage${q(relPlan(job))}`));
-        assert.deepEqual(plan.entries.map((e) => [e.name, e.type]), [["P0000091.pdf", "file"]]);
+        assert.deepEqual(plan.entries.map((e) => [e.name, e.type]), [["P0000091_Signed.pdf", "file"]]);
         assert.ok(plan.entries.every((e) => typeof e.size === "number" && e.updatedAt));
 
         for (let i = 0; i < 230; i += 1) bucket.store(`${folderOf(job)}/X${String(i).padStart(4, "0")}.pdf`, pdf(i));
@@ -599,11 +612,11 @@ describe("browser", () => {
 
     test("a file is streamed as an attachment with safe headers, and audited", async () => {
         const { job, signed } = await extractedFolder();
-        const response = await api(USERS.OWNER, "GET", `/visa-submission/storage/file${q(`${relPlan(job)}/P0000091.pdf`)}`);
+        const response = await api(USERS.OWNER, "GET", `/visa-submission/storage/file${q(`${relPlan(job)}/P0000091_Signed.pdf`)}`);
         assert.equal(response.status, 200);
         assert.ok(response.bytes.equals(signed.bytes));
         assert.equal(response.headers.get("content-type"), "application/pdf");
-        assert.match(response.headers.get("content-disposition"), /^attachment; filename="P0000091\.pdf"/);
+        assert.match(response.headers.get("content-disposition"), /^attachment; filename="P0000091_Signed.pdf"/);
         assert.match(response.headers.get("content-security-policy"), /sandbox/);
         assert.equal(response.headers.get("cache-control"), "no-store");
         const xlsx = await api(USERS.ADMIN, "GET", `/visa-submission/storage/file${q(`${today()}/${job.jobCode}/Extra_Details_Acme Builders.xlsx`)}`);
@@ -613,7 +626,7 @@ describe("browser", () => {
 
         const audits = await prisma.auditLog.findMany({ where: { action: "VISA_SUBMISSION_FILE_DOWNLOAD" }, orderBy: { createdDate: "asc" } });
         assert.equal(audits.length, 2);
-        assert.deepEqual(JSON.parse(audits[0].newValue), { root: VISA_SUBMISSION_ROOT, path: `${relPlan(job)}/P0000091.pdf`, size: signed.bytes.length });
+        assert.deepEqual(JSON.parse(audits[0].newValue), { root: VISA_SUBMISSION_ROOT, path: `${relPlan(job)}/P0000091_Signed.pdf`, size: signed.bytes.length });
         assert.equal(audits[0].adminId, USERS.OWNER.adminId);
         assert.equal(categoryOf("VISA_SUBMISSION_FILE_DOWNLOAD"), "DOCUMENT");
     });
@@ -626,8 +639,8 @@ describe("browser", () => {
         assert.match(response.headers.get("content-disposition"), new RegExp(`^attachment; filename="${today()}\\.zip"`));
         const zip = await JSZip.loadAsync(response.bytes);
         const names = Object.keys(zip.files).filter((n) => !zip.files[n].dir).sort();
-        assert.deepEqual(names, [`${today()}/${job.jobCode}/Candidate_Details_Acme Builders.xlsx`, `${today()}/${job.jobCode}/Extra_Details_Acme Builders.xlsx`, `${relPlan(job)}/P0000091.pdf`]);
-        assert.ok((await zip.file(`${relPlan(job)}/P0000091.pdf`).async("nodebuffer")).equals(signed.bytes));
+        assert.deepEqual(names, [`${today()}/${job.jobCode}/Candidate_Details_Acme Builders.xlsx`, `${today()}/${job.jobCode}/Extra_Details_Acme Builders.xlsx`, `${relPlan(job)}/P0000091_Signed.pdf`]);
+        assert.ok((await zip.file(`${relPlan(job)}/P0000091_Signed.pdf`).async("nodebuffer")).equals(signed.bytes));
         const workbook = new ExcelJS.Workbook();
         await workbook.xlsx.load(await zip.file(`${today()}/${job.jobCode}/Extra_Details_Acme Builders.xlsx`).async("nodebuffer"));
         assert.equal(workbook.worksheets[0].getCell(1, 1).value, "EXTRA DETAIL FOR (Acme Builders)");
@@ -655,7 +668,7 @@ describe("security and audit", () => {
         const job = await createJob();
         await candidate(job, "P0000101");
         ok(await extract(USERS.ADMIN, job, ["P0000101"]));
-        const filePath = encodeURIComponent(`${relPlan(job)}/P0000101.pdf`);
+        const filePath = encodeURIComponent(`${relPlan(job)}/P0000101_Signed.pdf`);
         const routes = [
             ["GET", "/visa-submission/extraction/jobs"],
             ["GET", `/visa-submission/extraction/jobs/${job.id}`],

@@ -39,13 +39,16 @@ export const VISA_SUBMISSION_ROOT = "VISA SUBMISSION";
 // The layout (path builders: services/visaSubmissionStorage.js), one folder per Job, keyed by its Job code:
 //   VISA SUBMISSION/{YYYY-MM-DD, Asia/Colombo}/{JobCode}/Candidate_Details_{Client}.xlsx
 //   VISA SUBMISSION/{YYYY-MM-DD}/{JobCode}/Extra_Details_{Client}.xlsx
-//   VISA SUBMISSION/{YYYY-MM-DD}/{JobCode}/Plan B/{passportId}.pdf            (signed, the extraction)
+//   VISA SUBMISSION/{YYYY-MM-DD}/{JobCode}/Plan B/{passportId}_Signed.pdf    (signed, the extraction)
 //   VISA SUBMISSION/{YYYY-MM-DD}/{JobCode}/Plan B/{passportId}_Unsigned.pdf   (unsigned, the merged-download save)
 // The layout before job folders was VISA SUBMISSION/{YYYY-MM-DD}/Plan B/ (everything of the day in one folder);
 // scripts/migrateVisaSubmissionToJobFolders.js moves those objects.
 export const VISA_SUBMISSION_PLAN_FOLDER = "Plan B";
 // {passportId}_Unsigned.pdf: the merged, not yet signed submission saved by the merged download.
 export const VISA_UNSIGNED_SUFFIX = "_Unsigned";
+// {passportId}_Signed.pdf: the signed submission copied by the extraction (before this suffix it was {passportId}.pdf;
+// the migration script renames those).
+export const VISA_SIGNED_SUFFIX = "_Signed";
 // Same limit as the signed file: the unsigned one is the same merge before signing.
 export const VISA_UNSIGNED_MAX_FILE_SIZE = VISA_SUBMISSION_MAX_FILE_SIZE;
 

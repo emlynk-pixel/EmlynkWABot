@@ -37,7 +37,7 @@ const batch = (over: Partial<{ extracted: string[]; skipped: { passportId: strin
     status: 200,
     body: {
         date: "2026-11-24", folder: "VISA SUBMISSION/2026-11-24/Plan B", processed: 0, remaining: 0,
-        extracted: (over.extracted ?? []).map((passportId) => ({ passportId, documentId: `doc-${passportId}`, file: `${passportId}.pdf` })),
+        extracted: (over.extracted ?? []).map((passportId) => ({ passportId, documentId: `doc-${passportId}`, file: `${passportId}_Signed.pdf` })),
         skipped: over.skipped ?? [],
         failed: (over.failed ?? []).map((passportId) => ({ passportId, reason: "PDF_COPY_FAILED" })),
         deferred: over.deferred ?? [],

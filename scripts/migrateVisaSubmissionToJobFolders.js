@@ -1,6 +1,8 @@
 // Move the Visa Submission extraction from the day layout to the Job-folder layout
 // (src/services/visaSubmissionFolderMigration.js):
-//   VISA SUBMISSION/{date}/Plan B/{passportId}.pdf  ->  VISA SUBMISSION/{date}/{JobCode}/Plan B/{passportId}.pdf
+//   VISA SUBMISSION/{date}/Plan B/{passportId}.pdf  ->  VISA SUBMISSION/{date}/{JobCode}/Plan B/{passportId}_Signed.pdf
+//   VISA SUBMISSION/{date}/{JobCode}/Plan B/{passportId}.pdf  ->  .../Plan B/{passportId}_Signed.pdf   (renamed in the same pass;
+//   *_Unsigned.pdf and *_Signed.pdf are never touched)
 //   the day's Candidate_Details_/Extra_Details_{Client}.xlsx  ->  rebuilt per Job in VISA SUBMISSION/{date}/{JobCode}/
 //
 //   npm run visa:migrate-job-folders                 dry run (the default): prints the full plan, changes nothing
@@ -31,7 +33,7 @@ function databaseHost() {
 function printPlan(plan) {
     console.log(`Root: ${plan.root}`);
     console.log(`Dates with a folder: ${plan.dates.length}`);
-    console.log(`Extraction records: ${plan.records} (already on the Job layout: ${plan.alreadyMigrated})`);
+    console.log(`Extraction records: ${plan.records} (already on the Job layout: ${plan.alreadyMigrated}; signed PDFs to rename to _Signed: ${plan.signedRenames})`);
     console.log(`\n1. Copies (${plan.copies.length})`);
     for (const c of plan.copies) console.log(`   ${c.from}\n     -> ${c.to}`);
     console.log(`\n2. Record updates, storage_path (${plan.rowUpdates.length})`);

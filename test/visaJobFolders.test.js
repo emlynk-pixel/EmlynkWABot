@@ -19,7 +19,7 @@ import { businessDateOf } from "../src/utils/businessDay.js";
 import { categoryOf } from "../src/services/auditLogService.js";
 import { VISA_UNSIGNED_MAX_FILE_SIZE } from "../src/config/visaSubmission.js";
 import {
-    extractionPdfPath, jobFolderNameOf, jobFolderPath, legacyPlanFolderPath, parseBrowsePath, parseVisaObjectKey, planFolderPath, unsignedPdfPath,
+    extractionPdfPath, jobFolderNameOf, jobFolderPath, legacyPlanFolderPath, legacySignedPassportOf, parseBrowsePath, parseVisaObjectKey, planFolderPath, signedPdfFileName, unsignedPdfPath,
 } from "../src/services/visaSubmissionStorage.js";
 import { createUnsignedUploadTarget } from "../src/services/visaUnsignedService.js";
 import { applyVisaFolderMigration, planVisaFolderMigration } from "../src/services/visaSubmissionFolderMigration.js";
@@ -167,7 +167,7 @@ describe("path builders", () => {
         const folder = planFolderPath("2026-11-29", "JOB-2026-000123");
         assert.equal(jobFolderPath("2026-11-29", "JOB-2026-000123"), "VISA SUBMISSION/2026-11-29/JOB-2026-000123");
         assert.equal(folder, "VISA SUBMISSION/2026-11-29/JOB-2026-000123/Plan B");
-        assert.equal(extractionPdfPath(folder, "N1234567"), "VISA SUBMISSION/2026-11-29/JOB-2026-000123/Plan B/N1234567.pdf");
+        assert.equal(extractionPdfPath(folder, "N1234567"), "VISA SUBMISSION/2026-11-29/JOB-2026-000123/Plan B/N1234567_Signed.pdf");
         assert.equal(unsignedPdfPath(folder, "N1234567"), "VISA SUBMISSION/2026-11-29/JOB-2026-000123/Plan B/N1234567_Unsigned.pdf");
         assert.equal(legacyPlanFolderPath("2026-11-29"), "VISA SUBMISSION/2026-11-29/Plan B");
     });
@@ -447,5 +447,89 @@ describe("migration of the old day layout to Job folders", () => {
         plan = await planVisaFolderMigration({ db: prisma, bucket });
         assert.deepEqual(plan.unmapped.missingSources, []);
         assert.ok(plan.rowUpdates.some((u) => u.from === legacy("M0000001.pdf")) && !plan.copies.some((c) => c.from === legacy("M0000001.pdf")));
+    });
+
+    test("legacySignedPassportOf: only a bare {passportId}.pdf needs the rename", () => {
+        assert.equal(legacySignedPassportOf("N1.pdf"), "N1");
+        assert.equal(legacySignedPassportOf("N1_Signed.pdf"), null);
+        assert.equal(legacySignedPassportOf("N1_Unsigned.pdf"), null);
+        assert.equal(legacySignedPassportOf("Candidate_Details_X.xlsx"), null);
+        assert.equal(signedPdfFileName("N1"), "N1_Signed.pdf");
+    });
+
+    // Signed PDFs already on the Job layout under the old name: renamed in place; new-name and unsigned files untouched.
+    async function seedJobLayoutOldNames() {
+        const job = await createJob({ clientName: "Acme Builders", trade: "Mason" });
+        const folder = planFolderPath(DAY, job.jobCode);
+        const rows = {};
+        for (const [passportId, name] of [["R0000001", "R0000001.pdf"], ["R0000002", "R0000002_Signed.pdf"]]) {
+            await candidate(passportId, { job });
+            bucket.store(`${folder}/${name}`, pdf(`signed-${passportId}`));
+            rows[passportId] = await prisma.visaSubmissionExtraction.create({
+                data: { passportId, jobId: job.id, clientName: "Acme Builders", storagePath: `${folder}/${name}`, extractedAt: new Date(Date.UTC(2026, 10, 20, 4, 1)), extractedById: USERS.ADMIN.adminId },
+            });
+        }
+        bucket.store(`${folder}/R0000001_Unsigned.pdf`, pdf("unsigned"));
+        bucket.store(`${folder}/STRAY0002.pdf`, pdf("stray"));
+        return { job, folder, rows };
+    }
+
+    test("job-layout rename: {passportId}.pdf -> _Signed.pdf; _Signed and _Unsigned untouched; strays reported; dry run writes nothing", async () => {
+        const { folder, rows } = await seedJobLayoutOldNames();
+        const before = new Map([...bucket.objects].map(([k, v]) => [k, v.bytes]));
+        const plan = await planVisaFolderMigration({ db: prisma, bucket });
+        assert.deepEqual(plan.copies, [{ from: `${folder}/R0000001.pdf`, to: `${folder}/R0000001_Signed.pdf` }]);
+        assert.deepEqual(plan.rowUpdates.map((u) => [u.id, u.from, u.to]), [[rows.R0000001.id, `${folder}/R0000001.pdf`, `${folder}/R0000001_Signed.pdf`]]);
+        assert.deepEqual(plan.deletes, [`${folder}/R0000001.pdf`]);
+        assert.deepEqual(plan.excel, [], "no Excel rebuild for a pure rename");
+        assert.equal(plan.signedRenames, 1);
+        assert.deepEqual(plan.unmapped.objects, [{ key: `${folder}/STRAY0002.pdf`, reason: "NO_RECORD" }]);
+        assert.deepEqual(new Map([...bucket.objects].map(([k, v]) => [k, v.bytes])), before);
+        assert.deepEqual(bucket.writes, []);
+    });
+
+    test("job-layout rename apply: copy, record updated only while it still matches, old deleted last; the second run does nothing", async () => {
+        const { folder, rows } = await seedJobLayoutOldNames();
+        const plan = await planVisaFolderMigration({ db: prisma, bucket });
+        const result = await applyVisaFolderMigration({ db: prisma, bucket, plan });
+        assert.deepEqual([result.copied.length, result.updated, result.deleted, result.copyFailed, result.deleteFailed], [1, 1, [`${folder}/R0000001.pdf`], [], []]);
+        assert.ok(bucket.writes.findIndex((w) => w.startsWith("copy:")) < bucket.writes.findIndex((w) => w.startsWith(`remove:${folder}/R0000001.pdf`)));
+        assert.ok(bucket.bytes(`${folder}/R0000001_Signed.pdf`).equals(pdf("signed-R0000001")));
+        assert.equal(bucket.bytes(`${folder}/R0000001.pdf`), null);
+        assert.ok(bucket.bytes(`${folder}/R0000001_Unsigned.pdf`) && bucket.bytes(`${folder}/R0000002_Signed.pdf`) && bucket.bytes(`${folder}/STRAY0002.pdf`));
+        assert.equal((await prisma.visaSubmissionExtraction.findUnique({ where: { id: rows.R0000001.id } })).storagePath, `${folder}/R0000001_Signed.pdf`);
+        assert.equal((await prisma.visaSubmissionExtraction.findUnique({ where: { id: rows.R0000002.id } })).storagePath, `${folder}/R0000002_Signed.pdf`);
+        const writes = bucket.writes.length;
+        const again = await planVisaFolderMigration({ db: prisma, bucket });
+        assert.deepEqual([again.copies, again.rowUpdates, again.deletes, again.signedRenames], [[], [], [], 0]);
+        await applyVisaFolderMigration({ db: prisma, bucket, plan: again });
+        assert.equal(bucket.writes.length, writes);
+    });
+
+    test("job-layout rename after an interrupted run: new file exists, record still old -> record updated; both missing -> reported", async () => {
+        const { folder, rows } = await seedJobLayoutOldNames();
+        bucket.store(`${folder}/R0000001_Signed.pdf`, pdf("signed-R0000001"));
+        let plan = await planVisaFolderMigration({ db: prisma, bucket });
+        assert.deepEqual([plan.copies.length, plan.rowUpdates.length], [1, 1], "the old file is still there: copied over the new one");
+        bucket.objects.delete(`${folder}/R0000001.pdf`);
+        plan = await planVisaFolderMigration({ db: prisma, bucket });
+        assert.deepEqual([plan.copies, plan.deletes, plan.rowUpdates.map((u) => u.id)], [[], [], [rows.R0000001.id]]);
+        bucket.objects.delete(`${folder}/R0000001_Signed.pdf`);
+        plan = await planVisaFolderMigration({ db: prisma, bucket });
+        assert.deepEqual([plan.rowUpdates, plan.unmapped.missingSources.map((m) => m.id)], [[], [rows.R0000001.id]]);
+    });
+
+    test("one pass: the old day layout and the job-layout old names are renamed together", async () => {
+        const { first } = await seedLegacy();
+        const { folder } = await seedJobLayoutOldNames();
+        const plan = await planVisaFolderMigration({ db: prisma, bucket });
+        assert.equal(plan.copies.length, 5);
+        assert.ok(plan.copies.every((c) => c.to.endsWith("_Signed.pdf")));
+        assert.ok(plan.copies.some((c) => c.from === `${folder}/R0000001.pdf`) && plan.copies.some((c) => c.from === legacy("M0000001.pdf") && c.to === `${planFolderPath(DAY, first.jobCode)}/M0000001_Signed.pdf`));
+        await applyVisaFolderMigration({ db: prisma, bucket, plan });
+        const rows = await prisma.visaSubmissionExtraction.findMany();
+        assert.ok(rows.every((r) => r.storagePath.endsWith("_Signed.pdf")));
+        const again = await planVisaFolderMigration({ db: prisma, bucket });
+        assert.deepEqual([again.copies, again.rowUpdates, again.deletes], [[], [], []]);
     });
 });

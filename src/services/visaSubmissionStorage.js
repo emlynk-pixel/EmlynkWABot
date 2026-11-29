@@ -9,7 +9,7 @@ import { once } from "node:events";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-import { VISA_SUBMISSION_PLAN_FOLDER, VISA_SUBMISSION_ROOT, VISA_UNSIGNED_SUFFIX, VISA_ZIP_MAX_BYTES, VISA_ZIP_MAX_FILES } from "../config/visaSubmission.js";
+import { VISA_SUBMISSION_PLAN_FOLDER, VISA_SIGNED_SUFFIX, VISA_SUBMISSION_ROOT, VISA_UNSIGNED_SUFFIX, VISA_ZIP_MAX_BYTES, VISA_ZIP_MAX_FILES } from "../config/visaSubmission.js";
 import { STORAGE_TIMEOUT_MS, settleWithin } from "../utils/storageTimeout.js";
 import { safeErrorInfo } from "../utils/safeLog.js";
 import { CandidateError } from "./candidateService.js";
@@ -61,8 +61,15 @@ export const jobFolderPath = (date, jobFolderName) => `${VISA_SUBMISSION_ROOT}/$
 export const planFolderPath = (date, jobFolderName) => `${jobFolderPath(date, jobFolderName)}/${VISA_SUBMISSION_PLAN_FOLDER}`;
 // The layout before job folders (read by the migration only; nothing writes it any more).
 export const legacyPlanFolderPath = (date) => `${VISA_SUBMISSION_ROOT}/${date}/${VISA_SUBMISSION_PLAN_FOLDER}`;
-// {planFolder}/{passportId}.pdf (signed) and {planFolder}/{passportId}_Unsigned.pdf.
-export const extractionPdfPath = (planFolder, passportId) => `${planFolder}/${passportId}.pdf`;
+// {planFolder}/{passportId}_Signed.pdf (signed) and {planFolder}/{passportId}_Unsigned.pdf.
+export const signedPdfFileName = (passportId) => `${passportId}${VISA_SIGNED_SUFFIX}.pdf`;
+export const extractionPdfPath = (planFolder, passportId) => `${planFolder}/${signedPdfFileName(passportId)}`;
+// A Plan B file name of the old signed form ({passportId}.pdf): the passport number, or null for anything else
+// (_Signed.pdf, _Unsigned.pdf, other extensions). Used by the migration only.
+export const legacySignedPassportOf = (fileName) => {
+    const match = /^(.+)\.pdf$/i.exec(String(fileName));
+    return match && !match[1].endsWith(VISA_SIGNED_SUFFIX) && !match[1].endsWith(VISA_UNSIGNED_SUFFIX) ? match[1] : null;
+};
 export const unsignedPdfFileName = (passportId) => `${passportId}${VISA_UNSIGNED_SUFFIX}.pdf`;
 export const unsignedPdfPath = (planFolder, passportId) => `${planFolder}/${unsignedPdfFileName(passportId)}`;
 export const candidateDetailsFileName = (clientFileName) => `Candidate_Details_${clientFileName}.xlsx`;

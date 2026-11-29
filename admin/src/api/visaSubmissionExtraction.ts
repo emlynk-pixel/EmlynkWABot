@@ -2,7 +2,7 @@ import { apiGetForFile, apiRequest } from "./client";
 import type { JobStatus } from "./jobs";
 
 // Visa Submission Phase 2 (src/services/visaExtractionService.js, visaSubmissionStorage.js): a Job's
-// signed submissions copied into VISA SUBMISSION/{date}/{JobCode}/Plan B/ with the Client's Excel files in
+// signed submissions ({passportId}_Signed.pdf) copied into VISA SUBMISSION/{date}/{JobCode}/Plan B/ with the Client's Excel files in
 // VISA SUBMISSION/{date}/{JobCode}/ (the unsigned {passportId}_Unsigned.pdf files share Plan B/), and a
 // read-only browser of VISA SUBMISSION/. roles.ts VISA_SUBMISSION_ROLES; the server checks every request.
 

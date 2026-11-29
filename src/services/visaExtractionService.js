@@ -1,6 +1,6 @@
 // Visa Submission Phase 2: extraction of the signed VISA_SUBMISSION documents of a Job's candidates into
 // the Job's folder of the day, VISA SUBMISSION/{YYYY-MM-DD}/{JobCode}/: the PDFs into its Plan B/
-// ({passportId}.pdf, copied in storage) and the rows into the Job's two Excel files next to Plan B/
+// ({passportId}_Signed.pdf, copied in storage) and the rows into the Job's two Excel files next to Plan B/
 // (Candidate_Details_{Client}.xlsx and Extra_Details_{Client}.xlsx, visaExtractionExcel.js). The folder is
 // resolved once per batch and the full PDF path is stored (visa_submission_extraction.storage_path). The admin page drives it in batches: the preview lists the
 // eligible candidates, then each extract request names up to VISA_EXTRACTION_MAX_BATCH_SIZE of them;

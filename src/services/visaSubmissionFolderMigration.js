@@ -1,7 +1,9 @@
 // One-off move of the Visa Submission extraction from the day layout to the Job-folder layout
 // (scripts/migrateVisaSubmissionToJobFolders.js runs it):
-//   before  VISA SUBMISSION/{date}/Plan B/{passportId}.pdf            and the day's Candidate_Details_/Extra_Details_{Client}.xlsx
-//   after   VISA SUBMISSION/{date}/{JobCode}/Plan B/{passportId}.pdf  and VISA SUBMISSION/{date}/{JobCode}/{the two Excel files}
+//   before  VISA SUBMISSION/{date}/Plan B/{passportId}.pdf                   and the day's Candidate_Details_/Extra_Details_{Client}.xlsx
+//   after   VISA SUBMISSION/{date}/{JobCode}/Plan B/{passportId}_Signed.pdf  and VISA SUBMISSION/{date}/{JobCode}/{the two Excel files}
+// The same pass also renames the signed PDFs already on the Job layout ({JobCode}/Plan B/{passportId}.pdf ->
+// {passportId}_Signed.pdf; *_Unsigned.pdf and *_Signed.pdf are never renamed), in place: copy, record, delete last.
 // The extraction records (visa_submission_extraction) say which Job each PDF was extracted for, so they are
 // the mapping: a legacy object no record points to is reported as unmapped and never touched.
 //
@@ -24,7 +26,7 @@ import { JOB_SELECT, jobSummaryView } from "./jobAssignmentReader.js";
 import { upsertCandidateDetails, upsertExtraDetails, XLSX_CONTENT_TYPE } from "./visaExtractionExcel.js";
 import {
     candidateDetailsFileName, clientFileNameOf, copyReplacing, extraDetailsFileName, extractionPdfPath, jobFolderNameOf, jobFolderPath,
-    legacyPlanFolderPath, listFolder, parseVisaObjectKey, planFolderPath,
+    legacyPlanFolderPath, legacySignedPassportOf, listFolder, parseVisaObjectKey, planFolderPath, signedPdfFileName,
 } from "./visaSubmissionStorage.js";
 
 const LIST_MAX = 100_000;
@@ -80,6 +82,13 @@ export async function planVisaFolderMigration({ db, bucket }) {
     const groups = new Map();          // `${date}\n${jobId}` -> { date, job, rows: [] } (the Excel files to rebuild)
     const legacyClientGroups = new Map(); // `${date}\n${clientFileName}` -> { total, mapped }
     let alreadyMigrated = 0;
+    let signedRenames = 0;
+    const renameSources = new Set();   // Job-layout {passportId}.pdf keys found in storage and planned to be renamed
+    const folderFiles = new Map();     // folder key -> Set of file names (listed once)
+    const filesOf = async (folder) => {
+        if (!folderFiles.has(folder)) folderFiles.set(folder, new Set((await listOrThrow(bucket, folder)).filter((e) => e.type === "file").map((e) => e.name)));
+        return folderFiles.get(folder);
+    };
 
     const groupOf = (date, job) => {
         const key = `${date}\n${job.id}`;
@@ -97,6 +106,24 @@ export async function planVisaFolderMigration({ db, bucket }) {
             alreadyMigrated += 1;
             // Rebuilt with the moved ones when its (date, Job) has a legacy record too (below).
             groupOf(parsed.date, row.job).rows.push(row);
+            // A signed PDF still named {passportId}.pdf: renamed in place to {passportId}_Signed.pdf.
+            const passportId = parsed.area === "PLAN" ? legacySignedPassportOf(parsed.fileName) : null;
+            if (passportId) {
+                const folder = row.storagePath.slice(0, row.storagePath.lastIndexOf("/"));
+                const to = `${folder}/${signedPdfFileName(passportId)}`;
+                const files = await filesOf(folder);
+                if (files.has(parsed.fileName)) {
+                    copies.set(`${row.storagePath}
+${to}`, { from: row.storagePath, to });
+                    referencesOf.set(row.storagePath, (referencesOf.get(row.storagePath) ?? 0) + 1);
+                    renameSources.add(row.storagePath);
+                } else if (!files.has(signedPdfFileName(passportId))) {
+                    missingSources.push({ id: row.id, storagePath: row.storagePath });
+                    continue;
+                }
+                rowUpdates.push({ id: row.id, from: row.storagePath, to });
+                signedRenames += 1;
+            }
             continue;
         }
         const clientKey = `${parsed.date}\n${clientFileNameOf(row.clientName)}`;
@@ -104,7 +131,8 @@ export async function planVisaFolderMigration({ db, bucket }) {
         client.total += 1;
         legacyClientGroups.set(clientKey, client);
 
-        const to = extractionPdfPath(planFolderPath(parsed.date, jobFolderNameOf(row.job.jobCode, row.job.id)), parsed.fileName.replace(/\.pdf$/i, ""));
+        const legacyFolder = planFolderPath(parsed.date, jobFolderNameOf(row.job.jobCode, row.job.id));
+        const to = legacySignedPassportOf(parsed.fileName) ? extractionPdfPath(legacyFolder, legacySignedPassportOf(parsed.fileName)) : `${legacyFolder}/${parsed.fileName}`;
         if (!objects.has(row.storagePath)) {
             // Not in storage (removed by hand, or copied by an interrupted run that did not update the record):
             // the record is still moved when its new path exists; otherwise it is reported and left alone.
@@ -168,11 +196,28 @@ export async function planVisaFolderMigration({ db, bucket }) {
         else unmappedObjects.push({ key, reason: "NO_RECORD" });
     }
 
+    // Job-layout renames: delete the old name once every record that pointed at it is planned to move.
+    for (const key of renameSources) {
+        if (referencesOf.get(key) === recordsAt.get(key)) deletes.push(key);
+    }
+    // Job-layout signed PDFs (old name) that no record points to: reported, never touched.
+    const recordPaths = new Set(rows.map((r) => r.storagePath));
+    for (const date of dates) {
+        const dayEntries = await listOrThrow(bucket, `${VISA_SUBMISSION_ROOT}/${date}`);
+        for (const job of dayEntries.filter((e) => e.type === "folder" && e.name !== VISA_SUBMISSION_PLAN_FOLDER)) {
+            const folder = `${VISA_SUBMISSION_ROOT}/${date}/${job.name}/${VISA_SUBMISSION_PLAN_FOLDER}`;
+            for (const name of await filesOf(folder)) {
+                if (legacySignedPassportOf(name) && !recordPaths.has(`${folder}/${name}`)) unmappedObjects.push({ key: `${folder}/${name}`, reason: "NO_RECORD" });
+            }
+        }
+    }
+
     return {
         root: VISA_SUBMISSION_ROOT,
         dates,
         records: rows.length,
         alreadyMigrated,
+        signedRenames,
         copies: [...copies.values()],
         rowUpdates,
         excel: excel.map(({ candidates, ...rest }) => ({ ...rest, candidateCount: new Set(candidates.map((c) => c.passportId.toUpperCase())).size, candidates })),
