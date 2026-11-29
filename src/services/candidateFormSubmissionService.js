@@ -1,4 +1,4 @@
-import { ANSWER_FIELDS, answerValue } from "./candidateFormDataService.js";
+import { ANSWER_FIELDS, answerValue, isNotApplicable } from "./candidateFormDataService.js";
 import { FORM_ACCESS_STATUS } from "./candidateFormShareService.js";
 import { CONFIRMABLE_FIELDS, CONFIRM_SELECT, pendingChanges, submittedValueOf } from "./candidateFormFieldConfirmService.js";
 
@@ -40,6 +40,19 @@ const recordValues = (candidate, details) => Object.fromEntries(Object.entries(C
     field, mapping.fromDb((mapping.table === "candidate" ? candidate : details)?.[mapping.column] ?? null),
 ]));
 
+// The reviewable fields the candidate answered "N/A" while the record holds nothing for them.
+// pendingChange deliberately never offers "N/A" for the record (it stays empty), so without
+// this list Admin could not tell "answered N/A" from "not answered / not recorded". Display only:
+// it is not a pending change, is never written to the record and changes no stage or status.
+export function notApplicableFields({ candidate, details, submitted }) {
+    return Object.entries(CONFIRMABLE_FIELDS)
+        .filter(([field, mapping]) => {
+            if (!isNotApplicable(String(submitted?.[field] ?? ""))) return false;
+            return mapping.fromDb((mapping.table === "candidate" ? candidate : details)?.[mapping.column] ?? null) === null;
+        })
+        .map(([field]) => field);
+}
+
 export async function getFormSubmission({ db, passportId }) {
     const [access, response, snapshot, candidate, details, reviews] = await Promise.all([
         db.candidateFormAccess.findUnique({ where: { passportId }, select: { status: true, submittedAt: true } }),
@@ -68,6 +81,8 @@ export async function getFormSubmission({ db, passportId }) {
         // confirmed on its own (candidateFormFieldConfirmService.js). Others are read only.
         // (a field with a decision, CONFIRMED or REJECTED, is no longer pending).
         pending: confirmable ? pendingChanges({ candidate, details, submitted: confirmable }, new Set(reviews.map((review) => review.fieldKey))) : [],
+        // Fields the candidate answered "N/A" whose record value is empty: Admin shows "N/A" for them.
+        notApplicable: confirmable ? notApplicableFields({ candidate, details, submitted: confirmable }) : [],
         // The record's value of every reviewable field, as the form represents it (null: not recorded),
         // so Admin shows current -> submitted even for fields with no form of their own in Admin.
         current: response ? recordValues(candidate, details) : null,

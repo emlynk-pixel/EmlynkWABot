@@ -110,6 +110,10 @@ export function CandidateDeploymentPage() {
     const rejectedFields = submission.data && submission.data.passportId.toUpperCase() === passportId.toUpperCase()
         ? (submission.data.reviews ?? []).filter((review) => review.status === "REJECTED").map((review) => review.field)
         : [];
+    // Fields the candidate answered "N/A" (the record stays empty): shown as "N/A", not as missing.
+    const notApplicableFields = submission.data && submission.data.passportId.toUpperCase() === passportId.toUpperCase()
+        ? (submission.data as { notApplicable?: string[] }).notApplicable ?? []
+        : [];
     const afterConfirm = () => {
         resource.reload();
         additional.reload();
@@ -117,7 +121,7 @@ export function CandidateDeploymentPage() {
     };
 
     return (
-        <SubmittedChangesProvider pending={pendingChanges} rejected={rejectedFields} canConfirm={canConfirmSubmittedChanges(user)} passportId={c.passportId} token={token} onConfirmed={afterConfirm} focusField={focusField}>
+        <SubmittedChangesProvider pending={pendingChanges} rejected={rejectedFields} notApplicable={notApplicableFields} canConfirm={canConfirmSubmittedChanges(user)} passportId={c.passportId} token={token} onConfirmed={afterConfirm} focusField={focusField}>
         <section aria-labelledby="page-title" className="space-y-4">
             <div className="flex flex-wrap items-end justify-between gap-3">
                 <div className="min-w-0">

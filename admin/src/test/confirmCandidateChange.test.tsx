@@ -287,3 +287,38 @@ describe("the full submission panel is gone; only inline hints remain (CLEAN-001
         expect(screen.queryByTestId("form-status")).toBeNull();
     });
 });
+
+describe("Candidate answered N/A", () => {
+    // The record stays empty for an N/A answer (the server never offers it), so the server lists it apart.
+    test("an N/A answer shows 'Candidate submitted: N/A' (no buttons, never 'Not recorded') in Candidate Details and Additional Details", async () => {
+        backend("OWNER", [], {
+            [`GET ${PATH}/form-submission`]: () => ({ status: 200, body: { ...submission([]), notApplicable: ["qualifications.experience", "contact.alternativePhone", "family.child1", "contact.city"] } }),
+        });
+        open();
+        for (const field of ["qualifications.experience", "contact.alternativePhone"]) {
+            const note = await screen.findByTestId(`submitted-na-${field}`, undefined, RENDER_STEP);
+            expect(note).toHaveTextContent("Candidate submitted: N/A");
+            expect(within(note).queryByRole("button")).toBeNull();
+            expect(note).not.toHaveTextContent("Not recorded");
+        }
+        expect(screen.queryByTestId("submitted-na-basic.surname")).toBeNull();
+        // The record's own value is untouched.
+        expect(screen.getByLabelText(/Job experience/)).toHaveValue("5 years");
+    });
+
+    test("Additional Details shows N/A too", async () => {
+        backend("OWNER", [], {
+            [`GET ${PATH}/form-submission`]: () => ({ status: 200, body: { ...submission([]), notApplicable: ["contact.city", "family.child1"] } }),
+        });
+        open("?tab=additional");
+        expect(await screen.findByTestId("submitted-na-contact.city", undefined, RENDER_STEP)).toHaveTextContent("Candidate submitted: N/A");
+    });
+
+    test("the review hint and table display an N/A value as the English 'N/A' (the admin has no Sinhala mode; the form sends 'N/A' in either language)", async () => {
+        const ctl = backend("OWNER", [{ field: "contact.address", current: null, submitted: "N/A" }]);
+        void ctl;
+        open();
+        expect(await hint("contact.address")).toHaveTextContent("Candidate submitted: N/A");
+    });
+});
+
