@@ -287,3 +287,14 @@ npm run visa:migrate-job-folders -- --json    # the plan as JSON
 - Idempotent: a second run after a complete one finds nothing to do.
 - The output names object paths, which contain passport numbers: keep it to the operators. Run the dry run first in each environment and read it before `--apply`; take a database backup first.
 - Limitation: the rebuilt Excel rows use the candidates' current names and Additional Details, not the values at the time of extraction; Running No. is renumbered from 1 per Job.
+
+## Excel formatting
+
+The two generated Excel files in `VISA SUBMISSION/{date}/{JobCode}/` are formatted, but their content is unchanged: the header text, column order, data, Running No. and append behaviour are the same as before.
+
+All styles are defined in one place, the `EXCEL_STYLE` object in `src/services/visaExtractionExcel.js`.
+
+- **Both files:** thin black borders on every header and data cell. Cells are centered horizontally and vertically with wrap text on. Data is Calibri 11 in rows 45 pt high, so two-line names fit. The header rows are frozen. Pages print landscape, fit to 1 page wide.
+- **Candidate_Details_{Client}.xlsx:** row 1 headers on a #D9D9D9 fill with bold black text. Column widths A 22, B 40, C 20, D 16. Profession stays empty.
+- **Extra_Details_{Client}.xlsx:** row 1 is the merged title `EXTRA DETAIL FOR ({Client})`, bold 16 pt black on #FFC000. Row 2 headers are bold white on #1F4E78, wrapped, 45 pt high. Column widths are A 10, B 9, C 22, D 38, E 18, F 18, G 16, H 20, I 9, J 9, K 9. Rows 1-2 are frozen.
+- **Appending the same day:** new and updated rows get the same data style. The header and title styles are refreshed, and the title merge is kept as it is, never duplicated. Rows already in an older file are not restyled.
