@@ -137,7 +137,7 @@ Each candidate has exactly **eight stages**, always in this order (six of them, 
 flowchart LR
     S1[1. Test Details\n(Admin)] --> SJ[2. Job Details\n(Admin)]
     SJ --> S2[3. Candidate Details\n(Automatic)]
-    S2 --> S3[4. Document Submission\n(Automatic)]
+    S2 --> S3[4. Document Submission\n(Verify documents)]
     S3 --> S4[5. IVS Interview\n(Admin)]
     S4 --> S5[6. Visa Submission\n(Admin)]
     S5 --> S6[7. Visa Approval\n(Admin)]
@@ -155,7 +155,7 @@ flowchart LR
 | 1 | `TEST_DETAILS` | Test details | Admin (checkbox) |
 | 2 | `JOB_DETAILS` | Job details | Admin (checkbox); never automatic, even when a Job is assigned |
 | 3 | `CANDIDATE_DETAILS` | Candidate details | Automatically — when required fields and passport are present |
-| 4 | `DOCUMENT_SUBMISSION` | Document submission | Automatically — when all 5 required documents are present |
+| 4 | `DOCUMENT_SUBMISSION` | Document submission | **Verify documents** only (since 2026-11-29): allowed once the 5 required documents are on record; uploading them never completes it |
 | 5 | `IVS_INTERVIEW` | IVS interview | Admin (checkbox) |
 | 6 | `VISA_SUBMISSION` | Visa submission | Admin (checkbox) |
 | 7 | `VISA_APPROVAL` | Visa approval | Admin (checkbox) |
@@ -186,7 +186,7 @@ The Candidates list has a **Status** column (it replaced the old *Progress* colu
 | 4b | `FORM_SUBMITTED` | Form Submitted | `candidate_form_access.status = 'SUBMITTED'` (Candidate Form, read-only, one query per page; see below) |
 | 4c | `ADDITIONAL_DETAILS_COLLECTED` | Additional Details Collected | every Additional details field the form shows is filled (`src/services/additionalDetailsCompletion.js`, the backend port of the admin rule `additionalDetailsCompletion.ts`) |
 | 4 | `CANDIDATE_DETAILS_VERIFIED` | Candidate Details Verified | 4a, 4b and 4c all hold (a contiguous prefix: 4b without 4a does not count). Reaching 4c completes step 4, so 4c is a sub-step label, never the Status itself |
-| 5 | `DOCUMENTS_VERIFIED` | Documents Verified | the **Document submission** stage is complete (every required document on record) |
+| 5 | `DOCUMENTS_VERIFIED` | Documents Verified | the **Document submission** stage is complete, i.e. Verify documents is recorded (`candidate_verification.documents_verified_at`) |
 | 6 | `VISA_DOCUMENT_READY` | Visa Document Ready | the **Visa submission** stage is complete |
 
 **Special states** (unchanged, each on its own signal, no earlier step needed):
@@ -200,7 +200,7 @@ The Candidates list has a **Status** column (it replaced the old *Progress* colu
 | `VISA_NOT_GOING` | Visa Not Going | `candidate.outcome = 'VISA_NOT_GOING'`: import `Got Visa Not Going`, or an Admin's final status |
 | `CANCELLED` | Cancelled | `candidate.outcome = 'CANCELLED'`: import `Cancelled`, or an Admin's final status |
 | `REJECTED` | Rejected | `candidate.outcome = 'REJECTED'`: import `Reject`, or an Admin's final status |
-| `DETAILS_VERIFIED` | Details Verified | **no longer derived** (kept so saved filters and links stay valid). The manual *Verify details* / *Verify documents* actions still work and are audited, but do not move the Status |
+| `DETAILS_VERIFIED` | Details Verified | **no longer derived** (kept so saved filters and links stay valid). *Verify details* still works and is audited, but does not move the Status. *Verify documents* completes Document submission, so it does move it (step 5) |
 
 **API shape.** `workflowStatus` is `{ code, label }` (the flat code is what the `workflowStatus` filter matches). While step 4 is partial it also carries the step and the sub-step reached: `{ code: "FORM_SUBMITTED", label: "Form Submitted", group: { code: "CANDIDATE_DETAILS_VERIFIED", label: "Candidate Details Verified" }, subStatus: { code: "FORM_SUBMITTED", label: "Form Submitted" } }` (likewise for `CANDIDATE_DETAILS_COLLECTED`). Every list, the candidate page, Work Allocation and Job details return the same object.
 
@@ -212,16 +212,16 @@ The Candidates list has a **Status** column (it replaced the old *Progress* colu
 
 **Form Submitted source.** The Candidate Form is a separate application; its table `candidate_form_access` exists only where its migrations ran (the shared database), not in this branch's migrations. The list reads it with one guarded raw query (`to_regclass` check first), modelling nothing of the form: where the table is missing, or cannot be read, nobody shows Form Submitted.
 
-**Manual verification.** `POST /api/admin/candidates/:passportId/verification { kind: "DETAILS" | "DOCUMENTS", verified: boolean }` (ADMIN only; 409 `DETAILS_INCOMPLETE` / `DOCUMENTS_MISSING` when there is nothing to verify) writes `candidate_verification` (migration `20261021120000_candidate_verification`) and an audit entry (`VERIFY_DETAILS`, `UNVERIFY_DETAILS`, `VERIFY_DOCUMENTS`, `UNVERIFY_DOCUMENTS`). The candidate page shows a *Verify details* button on Candidate details and *Verify documents* on Document submission (and who verified, when). Repeating the current state does nothing. No Status field is stored or editable, and the verifications no longer change the derived Status (they remain a recorded sign-off).
+**Manual verification.** `POST /api/admin/candidates/:passportId/verification { kind: "DETAILS" | "DOCUMENTS", verified: boolean }` writes `candidate_verification` (migration `20261021120000_candidate_verification`) and an audit entry (`VERIFY_DETAILS`, `UNVERIFY_DETAILS`, `VERIFY_DOCUMENTS`, `UNVERIFY_DOCUMENTS`). Who: `DETAILS` ADMIN / OWNER only; `DOCUMENTS` (verify and remove) ADMIN, OWNER, TEAM_LEAD and an ANALYST for their allocated candidates (another candidate is 404); never REGISTRATION_DESK or JOB_HANDLER (403). The route and the service both check. 409 `DETAILS_INCOMPLETE` when the Candidate details stage is not complete; 409 `DOCUMENTS_MISSING` with `missing: [{ key, label }]` while a required document is not on record. The candidate page shows a *Verify details* button on Candidate details and *Verify documents* on Document submission (and who verified, when); the candidate payload's `permissions` and `documentSubmission { ready, completed, missing, verifiedAt, verifiedBy }` say whether to show it. Repeating the current state does nothing. No Status field is stored or editable.
 
-The documents verification is the manager's sign-off on the required documents *currently on record* (it needs at least one; the whole set is not required). It is separate from the document-processing status: an OCR-accepted `VERIFIED` document is not a manual verification.
+**Verify documents is the only way Document submission completes** (since 2026-11-29; before, the stage completed automatically from the documents and the verification was a separate sign-off). It needs the five requirements on record, in any review status (VERIFIED not required; SUPERSEDED never counts): Medical, SL Normal police report, SL Verified police report, Romania police report, Scan. The police slip is optional; the passport belongs to Candidate details. It is separate from the document-processing status: an OCR-accepted `VERIFIED` document is not a manual verification. Existing data was not rewritten: a candidate whose stage was complete only because the documents were on record shows not complete until someone verifies (at the 2026-11-29 check, 4 of the 6 such candidates; the other 2 were already verified).
 
 **Automatic reset.** A verification is cleared automatically, in the **same transaction** as the change that made it stale (database triggers, migration `20261022120000_candidate_verification_reset`), so there is never changed data with a stale verification and a rolled-back change leaves the verification alone. The edit itself always succeeds; the admin does not remove anything first.
 
 | Verification | Cleared when | Not cleared by |
 |---|---|---|
 | Details Verified | a Candidate details value changes: first name, surname, address, NIC, job types, job experience, WhatsApp number, contact number, place of birth, date of birth, passport issue / expiry date, nationality, sex; or any Additional details value is saved for the first time or changes (all its fields) | saving the same values, the stage comment / completion, Test result, Job assignment or change, call logs, other stages, document uploads or review, Visa stages |
-| Documents Verified | a required document (passport, medical, police report, scan) is added, removed, replaced (the previous one superseded), or changes status (for example a review approval), file or variant | Candidate details edits, Job or test changes, notes and other stages, other document types (NIC, skill video, police slip, visa document) |
+| Documents Verified | a document of type passport, medical, police report (any variant) or scan is added, removed, replaced (the previous one superseded), or changes status (for example a review approval), file or variant. The passport is not one of Document submission's five requirements any more, but the trigger (unchanged) still covers it | Candidate details edits, Job or test changes, notes and other stages, other document types (NIC, skill video, police slip, visa document) |
 
 Each reset is audited as `DETAILS_VERIFICATION_RESET` / `DOCUMENTS_VERIFICATION_RESET` (actor = the signed-in user whose edit, upload, approval or removal caused it; the reason names the kind of change and, for documents, the type; never field values or file contents). Only a verification that was actually set is cleared and audited, so an edit of unverified data writes nothing. **Limit:** a change made by an automated process with no signed-in user (WhatsApp document processing, OCR passport reconciliation) still resets the verification, but writes no audit entry, because an audit entry needs a user. Admin-driven transactions name the user to the database through `app.actor_id` (`src/services/auditActor.js`).
 
@@ -237,11 +237,13 @@ Candidates saved before the passport dates were required still load; their Candi
 
 The panel shows what is still missing (`Missing: …`) until complete.
 
-**Stage 3 — Document submission** is marked complete when all five required documents are on record:
+**Stage 3 — Document submission** is complete only when the documents are **verified** (*Verify documents*). Verifying is allowed when all five required documents are on record (any review status):
 
-- PASSPORT, MEDICAL, POLICE_REPORT, SCAN.
+- Medical (`MEDICAL`), SL Normal police report (`POLICE_REPORT` / `SL_NORMAL`), SL Verified police report (`POLICE_REPORT` / `SL_VERIFIED`), Romania police report (`POLICE_REPORT` / `ROMANIA`), Scan (`SCAN`). The police slip is optional; the passport is part of Candidate details.
 
-A checklist of the five documents is shown at the top of the panel.
+A checklist of the five documents is shown at the top of the panel (`requiredDocuments`: `{ key, label, documentType, variant, included }`). Uploading them never completes the stage; the stage form cannot complete it either (409 `AUTOMATIC_STAGE`). A change of a required document clears the verification and reopens the stage.
+
+The signed Visa Submission upload needs this stage verified, plus Candidate details and Additional details complete (`Docs/Visa Submission/README.md` section 9).
 
 ### 4.2 Notes stages (1, 4, 5, 6, 7)
 
@@ -280,7 +282,7 @@ Candidate activity is built only from what is already on record. There is no new
 
 Limitations:
 
-- **Automatic stages:** Candidate details and Document submission keep no completion history, so their completion never appears.
+- **Automatic stages:** Candidate details and Document submission keep no completion history, so their completion never appears (Document submission's verification is in the audit log as `VERIFY_DOCUMENTS`).
 - **Earlier stage completions:** for a manual stage, only its current `completed_at` exists from before stage saves were audited. Earlier completions, and reopenings, are not on record.
 - **Approvals of removed documents:** an approval whose document was removed later is not shown. The audit entry has no document type to name it by.
 - **Unattributed documents:** a document stored before submissions were linked (`temporary_id`) and without an upload audit entry has no "by" or "via" line.
@@ -583,7 +585,9 @@ Every route below allows the same roles (`CANDIDATE_STAFF`): ADMIN, ANALYST, REG
 | `NIC_EXISTS` | 409 | NIC is already in use by another candidate |
 | `WHATSAPP_EXISTS` | 409 | WhatsApp number is already registered to another candidate |
 | `WHATSAPP_LOCKED` | 409 | A different WhatsApp number was sent for a candidate who already has one |
-| `AUTOMATIC_STAGE` | 409 | Completion was set by hand on a stage completed by its data (Candidate details, Document submission) |
+| `AUTOMATIC_STAGE` | 409 | Completion was set by hand on Candidate details (completed by its data) or Document submission (completed by Verify documents) |
+| `DOCUMENTS_MISSING` | 409 | Verify documents while a required document is not on record; `missing: [{ key, label }]` |
+| `VISA_PREREQUISITES_MISSING` | 409 | Signed Visa Submission upload (upload-target / finalize) before Candidate details, Additional details and Document submission (verified) are complete; `missing: [{ key, label, message }]` |
 | `VISA_NEEDS_TEST_PASS` | 409 | A visa stage was completed for a candidate whose saved Test details result is not PASS |
 | `VISA_NEEDS_JOB` | 409 | A visa stage was completed for a candidate with no active Job |
 | `SCAN_NEEDS_JOB` | 409 | A Scan was uploaded for a candidate with no active Job |

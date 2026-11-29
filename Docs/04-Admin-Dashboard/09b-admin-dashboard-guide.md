@@ -352,7 +352,8 @@ Who works here: ADMIN (and OWNER) and TEAM_LEAD on every candidate; ANALYST on t
     1. **TEST_DETAILS**: agent name, test ID, test result (`PASS`, `FAIL`), and test date.
     1b. **JOB_DETAILS** (second): the current Job's code and its Client (read-only, from the Job assignment), a date and a note.
     2. **CANDIDATE_DETAILS**: Bio and contact details. WhatsApp number is locked once set to maintain inbound document matching.
-    3. **DOCUMENT_SUBMISSION**: Checklist of 5 required candidate documents (`PASSPORT`, `POLICE_REPORT` [SL Verified + Romania], `MEDICAL`, `AFFIDAVIT`, `SKILL_VIDEO`).
+    3. **DOCUMENT_SUBMISSION**: Checklist of the 5 required documents (`MEDICAL`, `POLICE_REPORT` SL Normal, SL Verified and Romania, `SCAN`; the police slip is optional, the passport belongs to Candidate details). Complete **only** when an ADMIN, OWNER, TEAM_LEAD or the allocated ANALYST clicks **Verify documents**, which needs all five on record (any review status); uploading never completes it, and a change of a required document clears the verification. See `Docs/05-Candidate-Management/20-candidate-management.md` §4.1.
+    3b. The signed Visa Submission upload needs Candidate details, Additional details and Document submission (verified) complete (`Docs/Visa Submission/README.md` §9).
     4. **IVS_INTERVIEW**: Interview completion status and notes.
     5. **VISA_SUBMISSION**: Visa submission completion status and notes (completed by staff, like Visa approval).
     6. **VISA_APPROVAL**: Visa processing completion status and notes.
