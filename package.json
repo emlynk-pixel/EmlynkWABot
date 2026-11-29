@@ -5,6 +5,8 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
+    "predev": "prisma generate",
+    "dev": "node src/app.js",
     "start": "node src/app.js",
     "worker": "node src/worker.js",
     "sheet:check": "node src/sheetSyncCheck.js",
