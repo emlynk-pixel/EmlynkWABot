@@ -5,6 +5,7 @@
 //   node .claude/scripts/token-usage.mjs --session <id>  a given session (id or unique prefix)
 //   node .claude/scripts/token-usage.mjs --csv           CSV on stdout (warnings go to stderr)
 //   node .claude/scripts/token-usage.mjs --watch         live view of the current prompt (Ctrl+C quits)
+//   node .claude/scripts/token-usage.mjs --save-md       save every prompt of the session to .claude/token-history/YYYY-MM.md
 //   node .claude/scripts/token-usage.mjs --project-dir <dir>   override transcript directory
 //   --interval <sec>   refresh period for --watch (default 3; file changes refresh sooner)
 //
@@ -21,6 +22,14 @@
 //  - Missing or unreadable data is shown as "n/a" (or a trailing "*" when only partly
 //    known) and listed under "Data problems"; it is never shown as 0.
 //
+// Markdown history (.claude/token-history/YYYY-MM.md, gitignored via .git/info/exclude)
+//  - --save-md writes all prompts of the selected session (default latest); --watch writes a prompt
+//    automatically once its work is finished (no agent running; newest prompt also 30 s idle) and
+//    updates the same entry if later usage arrives. Entries are keyed by session id + prompt start,
+//    never duplicated, never deleted, and written under a lock file with an atomic rename, so two
+//    watchers (or watch + --save-md) are safe. TOKEN_HISTORY_DIR overrides the folder (testing).
+//    Only a short masked title is stored, never the prompt text.
+//
 // --watch
 //  - Follows the most recently active session (main or agent transcript written last) and
 //    switches when another session becomes more active. --session pins one session instead.
@@ -29,6 +38,9 @@
 //  - Agent status: done (meta.finished or harness notification "completed"), failed/killed
 //    (harness notification), running (not finished and its transcript changed in the last
 //    90 s), otherwise unknown. "unknown" is shown whenever it cannot be told reliably.
+//  - Layout is display only: boxed sections (header / usage table / summary), compact numbers,
+//    a Share column, and fewer columns on narrow panels. NO_COLOR turns colour off; set
+//    TOKEN_WATCH_ASCII=1 for plain ASCII borders (also automatic where box characters fail).
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -37,11 +49,12 @@ import { fileURLToPath } from 'node:url';
 
 // ---------------------------------------------------------------- CLI
 const args = process.argv.slice(2);
-const opt = { csv: false, session: null, projectDir: null, help: false, watch: false, interval: 3 };
+const opt = { csv: false, session: null, projectDir: null, help: false, watch: false, saveMd: false, interval: 3 };
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
   if (a === '--csv') opt.csv = true;
   else if (a === '--watch') opt.watch = true;
+  else if (a === '--save-md') opt.saveMd = true;
   else if (a === '--session') opt.session = args[++i];
   else if (a === '--project-dir') opt.projectDir = args[++i];
   else if (a === '--interval') opt.interval = Number(args[++i]);
@@ -49,11 +62,12 @@ for (let i = 0; i < args.length; i++) {
   else { console.error(`Unknown argument: ${a}`); process.exit(2); }
 }
 if (opt.help) {
-  console.log('Usage: node .claude/scripts/token-usage.mjs [--session <id|prefix>] [--csv | --watch] [--interval <sec>] [--project-dir <dir>]');
+  console.log('Usage: node .claude/scripts/token-usage.mjs [--session <id|prefix>] [--csv | --watch | --save-md] [--interval <sec>] [--project-dir <dir>]');
   process.exit(0);
 }
 if (args.includes('--session') && !opt.session) { console.error('--session needs a value'); process.exit(2); }
 if (opt.watch && opt.csv) { console.error('--watch cannot be combined with --csv'); process.exit(2); }
+if (opt.saveMd && (opt.watch || opt.csv)) { console.error('--save-md cannot be combined with --watch or --csv'); process.exit(2); }
 if (!Number.isFinite(opt.interval) || opt.interval < 1 || opt.interval > 120) { console.error('--interval must be 1-120 seconds'); process.exit(2); }
 
 // ---------------------------------------------------------------- locate transcripts
@@ -538,16 +552,212 @@ function printCsv(M) {
   console.error(problemLines(M.problems).join('\n'));
 }
 
+// ---------------------------------------------------------------- Markdown history
+// .claude/token-history/YYYY-MM.md (month = local date of the prompt). One entry per prompt,
+// identified by session id + prompt start time. Entries are updated in place and never
+// deleted, so they outlive the transcripts. Only a short masked title is stored - never the
+// prompt text. Numbers are exact. Counting is NOT done here: entries are rendered from the
+// same build() model as the normal report.
+const HIST_DIR = process.env.TOKEN_HISTORY_DIR
+  ? path.resolve(process.env.TOKEN_HISTORY_DIR)
+  : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'token-history');
+const HIST_QUIET_MS = 30_000; // newest prompt: no transcript write for this long = finished
+const p2 = (n) => String(n).padStart(2, '0');
+function localParts(ts) {
+  const d = new Date(ts);
+  if (!ts || Number.isNaN(d.getTime())) return null;
+  return { ym: `${d.getFullYear()}-${p2(d.getMonth() + 1)}`, ymd: `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`, hm: `${p2(d.getHours())}:${p2(d.getMinutes())}` };
+}
+const mdCell = (s) => String(s).replace(/[|`]/g, ' ').replace(/</g, '&lt;').replace(/\s+/g, ' ').trim();
+const exactN = (b, v) => (b.reqs ? `${v}${b.partial ? '*' : ''}` : 'n/a');
+
+function historyEntry(M, p) { // -> { key, ts, ym, total, text } or null when the prompt has no usable start time
+  const lp = p.idx >= 0 ? localParts(p.ts) : null;
+  if (!lp) return null;
+  const sid = M.sess.id;
+  const numCols = (b, ok = true) => (ok && b.reqs ? [exactN(b, b.in), exactN(b, b.cw), exactN(b, b.cr), exactN(b, b.out), exactN(b, total(b))] : ['n/a', 'n/a', 'n/a', 'n/a', 'n/a']);
+  const row = (cells) => `| ${cells.join(' | ')} |`;
+  const mm = [...new Set(p.mainReq.map((r) => r.model).filter(Boolean))].join(', ') || 'n/a';
+  const lines = [
+    row(['Task', 'Agent type', 'Model', 'Input', 'Cache write', 'Cache read', 'Output', 'Total']),
+    '|---|---|---|---:|---:|---:|---:|---:|',
+    row(['main session', '-', mdCell(mm), ...numCols(p.mainTotals)]),
+  ];
+  for (const a of p.ag) {
+    const task = `${a.depth > 1 ? '+ ' : ''}${mdCell(clip(mask(a.desc || '(no description)'), 80))}`;
+    lines.push(row([task, mdCell(a.type || 'unknown'), mdCell(agentModels(a).join(', ') || 'n/a'), ...numCols(sum(a.requests), a.readable)]));
+  }
+  lines.push(row(['**Prompt total**', '', '', ...numCols(p.totals)]));
+  const partial = p.totals.partial || p.ag.some((a) => !a.readable);
+  const text = [
+    `<!-- token-entry session=${sid} start=${p.ts} prompt=${p.idx + 1} total=${total(p.totals)} -->`,
+    `## ${lp.ymd} ${lp.hm} - Prompt ${p.idx + 1} - session ${sid}`,
+    '',
+    `> "${mdCell(p.title)}"`,
+    '',
+    ...lines,
+    '',
+    `Requests: ${p.totals.reqs} | Agents: ${p.ag.length} | Time is local${partial ? ' | * = some usage fields missing, n/a = no data' : ''}`,
+    '<!-- /token-entry -->',
+    '',
+  ].join('\n');
+  return { key: `${sid}|${p.ts}`, ts: p.ts, ym: lp.ym, total: total(p.totals), text };
+}
+
+const ENTRY_RE = /<!-- token-entry ([^\n]*?) -->\r?\n[\s\S]*?<!-- \/token-entry -->\r?\n?/g;
+function parseEntries(content) {
+  const out = [];
+  for (const m of content.matchAll(ENTRY_RE)) {
+    const at = Object.fromEntries([...m[1].matchAll(/(\w+)=(\S+)/g)].map((x) => [x[1], x[2]]));
+    out.push({ index: m.index, length: m[0].length, key: `${at.session}|${at.start}`, start: at.start || '', total: Number(at.total), text: m[0] });
+  }
+  return out;
+}
+const sameText = (a, b) => a.replace(/\r\n/g, '\n').trimEnd() === b.replace(/\r\n/g, '\n').trimEnd();
+
+function sleepMs(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+// Cross-process lock (lock file created exclusively). A lock older than 30 s is a crash leftover.
+function withHistoryLock(fn) {
+  fs.mkdirSync(HIST_DIR, { recursive: true });
+  const lock = path.join(HIST_DIR, '.lock');
+  const t0 = Date.now();
+  let fd;
+  for (;;) {
+    try { fd = fs.openSync(lock, 'wx'); fs.writeSync(fd, `${process.pid} ${new Date().toISOString()}`); break; } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > 30_000) { fs.unlinkSync(lock); continue; } } catch { /* released meanwhile */ }
+      if (Date.now() - t0 > 6000) throw new Error('history is locked by another process');
+      sleepMs(40 + Math.floor(Math.random() * 80));
+    }
+  }
+  try { return fn(); } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { fs.unlinkSync(lock); } catch { /* ignore */ }
+  }
+}
+
+// Writes/updates the entries. Under the lock the file is re-read, so concurrent writers merge.
+// An entry is only replaced by one with at least as many tokens (late data wins, a stale or
+// truncated transcript never shrinks a saved entry). Returns counts + file names.
+function saveEntries(entries) {
+  const res = { added: 0, updated: 0, unchanged: 0, kept: 0, files: new Set() };
+  const byMonth = new Map();
+  for (const e of entries) (byMonth.get(e.ym) || byMonth.set(e.ym, []).get(e.ym)).push(e);
+  for (const [ym, list] of byMonth) {
+    const file = path.join(HIST_DIR, `${ym}.md`);
+    withHistoryLock(() => {
+      let content = '';
+      try { content = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      if (!content) content = `# Token usage history ${ym}\n\nWritten by .claude/scripts/token-usage.mjs. Exact token numbers; local time. Entries are updated in place and never removed.\n\n`;
+      let changed = false;
+      for (const e of list.sort((a, b) => a.ts.localeCompare(b.ts))) {
+        const found = parseEntries(content).find((x) => x.key === e.key);
+        if (found) {
+          if (Number.isFinite(found.total) && e.total < found.total) res.kept++;
+          else if (sameText(found.text, e.text)) res.unchanged++;
+          else { content = content.slice(0, found.index) + e.text + content.slice(found.index + found.length); res.updated++; changed = true; }
+        } else {
+          const next = parseEntries(content).find((x) => x.start > e.ts);
+          if (next) content = content.slice(0, next.index) + e.text + '\n' + content.slice(next.index);
+          else content = `${content.replace(/\s*$/, '\n\n')}${e.text}`;
+          res.added++; changed = true;
+        }
+      }
+      if (changed) {
+        const tmp = `${file}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, content);
+        fs.renameSync(tmp, file); // atomic replace
+      }
+      res.files.add(file);
+    });
+  }
+  return res;
+}
+
+// --watch: save a prompt once its work has finished (no agent running; for the newest prompt
+// also no transcript write for HIST_QUIET_MS). Saved again when later usage changes it.
+const histSeen = new Map(); // key -> entry text last written or confirmed
+let histStatus = '';
+let histWrites = 0;
+function autoSave(M, sess) {
+  const now = Date.now();
+  let lastWrite = sess.main.mtimeMs || 0;
+  for (const a of sess.agentFiles.values()) lastWrite = Math.max(lastWrite, a.state.mtimeMs || 0);
+  const newest = M.promptStarts.length - 1;
+  const todo = [];
+  for (const p of M.promptData) {
+    if (p.idx < 0 || p.ag.some((a) => a.status === 'running')) continue;
+    if (p.idx === newest && now - lastWrite < HIST_QUIET_MS) continue;
+    const e = historyEntry(M, p);
+    if (e && histSeen.get(e.key) !== e.text) todo.push(e);
+  }
+  if (!histStatus) histStatus = 'History: waiting for a finished prompt';
+  if (!todo.length) return;
+  try {
+    const r = saveEntries(todo);
+    for (const e of todo) histSeen.set(e.key, e.text);
+    histWrites += r.added + r.updated;
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const shown = [...r.files].map((f) => { const rel = path.relative(root, f); return (rel.startsWith('..') ? f : rel).split(path.sep).join('/'); }).join(', ');
+    histStatus = `History: ${shown} - ${histWrites} saved, last ${new Date().toLocaleTimeString('en-GB')}`;
+  } catch (e) {
+    histStatus = `History: save failed, will retry (${String(e.message || e).slice(0, 80)})`;
+  }
+}
+
+function saveAllMarkdown(M) { // --save-md: every prompt of the session, finished or not
+  const entries = M.promptData.map((p) => historyEntry(M, p)).filter(Boolean);
+  const r = saveEntries(entries);
+  const skipped = M.promptData.filter((p) => p.idx >= 0).length - entries.length;
+  console.log(`Session ${M.sess.id}: ${entries.length} prompt(s) - ${r.added} added, ${r.updated} updated, ${r.unchanged} unchanged${r.kept ? `, ${r.kept} kept (saved entry already had more tokens)` : ''}${skipped ? `, ${skipped} skipped (no start time)` : ''}.`);
+  for (const f of r.files) console.log(`  ${f}`);
+}
+
 // ---------------------------------------------------------------- watch view
-const useColor = !!process.stdout.isTTY && !process.env.NO_COLOR;
-const STATUS_COLOR = { running: '32', done: '2', unknown: '33', failed: '31', killed: '31' };
-const paint = (text, status) => (useColor && STATUS_COLOR[status] ? `\x1b[${STATUS_COLOR[status]}m${text}\x1b[0m` : text);
+// Display only: sections (header / usage table / summary) drawn with box borders.
+// NO_COLOR disables colour; FORCE_COLOR enables it when piped; TOKEN_WATCH_ASCII=1 (or a
+// terminal that cannot show box characters) switches to plain ASCII borders.
+const useColor = !process.env.NO_COLOR && (!!process.stdout.isTTY || !!process.env.FORCE_COLOR);
+const SGR = { bold: '1', dim: '2', red: '31', green: '32', yellow: '33', grey: '90' };
+const sty = (text, k) => (useColor && k ? `\x1b[${SGR[k]}m${text}\x1b[0m` : text);
+const STATUS_STYLE = { done: 'green', running: 'yellow', unknown: 'grey', failed: 'red', killed: 'red' };
+
+function supportsUnicode() {
+  const e = process.env;
+  if (e.TOKEN_WATCH_ASCII) return false;
+  const loc = e.LC_ALL || e.LC_CTYPE || e.LANG || '';
+  if (loc && !/utf-?8/i.test(loc)) return false;
+  if (process.platform === 'win32') {
+    return !!(e.WT_SESSION || e.TERM_PROGRAM === 'vscode' || e.ConEmuTask || e.TERM === 'xterm-256color' || e.TERM === 'alacritty' || e.TERMINAL_EMULATOR === 'JetBrains-JediTerm');
+  }
+  return e.TERM !== 'linux' && e.TERM !== 'dumb';
+}
+const G = supportsUnicode()
+  ? { tl: '┌', tr: '┐', bl: '└', br: '┘', h: '─', v: '│', tj: '┬', bj: '┴', lj: '├', rj: '┤', x: '┼', full: '█', empty: '░', ell: '…', dot: '·' }
+  : { tl: '+', tr: '+', bl: '+', br: '+', h: '-', v: '|', tj: '+', bj: '+', lj: '+', rj: '+', x: '+', full: '#', empty: '.', ell: '~', dot: '-' };
+
 const shortModel = (m) => m.replace(/^claude-/, '');
+const agentLabel = (t) => (t || 'unknown').replace(/^emlynk-/, '').replace(/-specialist$/, '');
+const cut = (s, n) => (n <= 0 ? '' : s.length > n ? (n === 1 ? s.slice(0, 1) : `${s.slice(0, n - 1)}${G.ell}`) : s);
+
+// Clip to n visible characters, keeping colour codes intact - a row must never wrap.
+function clipVisible(s, n) {
+  let out = '', vis = 0, i = 0, cutOff = false;
+  while (i < s.length) {
+    if (s[i] === '\x1b') {
+      const m = /^\x1b\[[0-9;]*m/.exec(s.slice(i, i + 12));
+      if (m) { out += m[0]; i += m[0].length; continue; }
+    }
+    if (vis >= n) { cutOff = true; break; }
+    out += s[i]; vis++; i++;
+  }
+  return cutOff && out.includes('\x1b') ? `${out}\x1b[0m` : out;
+}
 
 function compactNum(n) {
   if (n < 1000) return String(n);
   if (n < 999_950) return `${(n / 1e3).toFixed(1)}k`;
-  return `${(n / 1e6).toFixed(2)}M`;
+  return `${(n / 1e6).toFixed(1)}M`;
 }
 function numCells(b, compact) {
   if (!b.reqs) return ['n/a', 'n/a', 'n/a', 'n/a', 'n/a', 'n/a'];
@@ -562,76 +772,127 @@ function watchRows(M, p) {
   for (const a of p.ag) {
     rows.push({
       task: (a.depth > 1 ? `${' '.repeat(a.depth - 2)}+ ` : '') + mask(a.desc || '(no description)'),
-      type: (a.type || 'unknown').replace(/^emlynk-/, ''), model: agentModels(a).map(shortModel).join(',') || 'n/a',
+      type: agentLabel(a.type), model: agentModels(a).map(shortModel).join(',') || 'n/a',
       status: a.status, b: sum(a.requests), ok: a.readable,
     });
   }
   return rows;
 }
 
+const COLS = {
+  task: ['Task', false], agent: ['Agent', false], model: ['Model', false], status: ['Status', false],
+  reqs: ['Requests', true], in: ['Input', true], cw: ['Cache write', true], cr: ['Cache read', true],
+  out: ['Output', true], total: ['Total', true], share: ['Share', false],
+};
+const FULL_KEYS = ['task', 'agent', 'model', 'status', 'reqs', 'in', 'cw', 'cr', 'out', 'total', 'share'];
+const NARROW_KEYS = ['task', 'status', 'out', 'total', 'share']; // narrow panels
+const TIERS = [ // first one that fits wins; `task` = minimum width of the Task column
+  { keys: FULL_KEYS, bar: 8, task: 16, agent: 16, model: 14 },
+  { keys: FULL_KEYS, bar: 4, task: 12, agent: 12, model: 10 },
+  { keys: NARROW_KEYS, bar: 8, task: 14 },
+  { keys: NARROW_KEYS, bar: 4, task: 10 },
+  { keys: NARROW_KEYS, bar: 0, task: 6 },
+];
+
+function cellText(key, r, n, share, bw) {
+  switch (key) {
+    case 'task': return r.task;
+    case 'agent': return r.type;
+    case 'model': return r.model;
+    case 'status': return r.status;
+    case 'reqs': return n[0];
+    case 'in': return n[1];
+    case 'cw': return n[2];
+    case 'cr': return n[3];
+    case 'out': return n[4];
+    case 'total': return n[5];
+    default: { // share: percentage plus a small bar
+      if (share == null) return 'n/a';
+      const pct = `${(share * 100).toFixed(1)}%`.padStart(6);
+      if (!bw) return pct;
+      let f = Math.round(share * bw);
+      if (share > 0 && f === 0) f = 1;
+      return `${pct} ${G.full.repeat(f)}${G.empty.repeat(bw - f)}`;
+    }
+  }
+}
+function cellStyle(key, r) {
+  if (r.isTotal) return 'bold';
+  if (key === 'status') return STATUS_STYLE[r.status] || null;
+  if (key === 'total') return 'bold';
+  if (key === 'cr') return 'dim';
+  return null;
+}
+
 function watchFrame(M, width, interval, pinned) {
-  const L = [];
+  const W = Math.min(width, 160);
+  const iw = W - 4; // text width inside a box
+  const inner = (t) => `${G.v} ${cut(t, iw).padEnd(iw)} ${G.v}`;
+  const box = (texts) => [`${G.tl}${G.h.repeat(W - 2)}${G.tr}`, ...texts.map(inner), `${G.bl}${G.h.repeat(W - 2)}${G.br}`];
+  const split = (left, right) => (left.length + 2 + right.length <= iw ? left + ' '.repeat(iw - left.length - right.length) + right : left);
+
   const p = [...M.promptData].reverse().find((x) => x.idx >= 0) || M.promptData[0];
   const clock = new Date().toLocaleTimeString('en-GB');
   const nPrompts = M.promptStarts.length;
-  L.push(clip(`Token watch | session ${M.sess.id.slice(0, 8)}${pinned ? ' (pinned)' : ''} | ${p && p.idx >= 0 ? `prompt ${p.idx + 1}/${nPrompts}` : 'no prompt yet'} | ${clock}`, width));
-  L.push(clip(p ? `"${p.title}"` : '', width));
-  if (!p) { L.push('Waiting for data...'); return L; }
 
+  // 1. header: session, prompt title, time (the clock is line 1 - ignored when de-duplicating piped output)
+  const head = [
+    split(`Session ${M.sess.id.slice(0, 8)}${pinned ? ' (pinned)' : ''}`, `Time ${clock}`),
+    p ? `${p.idx >= 0 ? `Prompt ${p.idx + 1}/${nPrompts}  ` : ''}${p.title.startsWith('(') ? p.title : `"${p.title}"`}` : 'Waiting for data...',
+  ];
+  const L = box(head);
+  const done = () => { const out = L.map((l) => clipVisible(l, width)); out.volatile = 1; return out; };
+  if (!p) return done();
+
+  // 2. usage table
   const rows = watchRows(M, p);
-  const totalRow = { task: 'TOTAL', type: '', model: '', status: '', b: p.totals, ok: true };
+  const totalRow = { task: 'TOTAL', type: '', model: '', status: '', b: p.totals, ok: true, isTotal: true };
   const all = [...rows, totalRow];
-  let plan = null;
-  for (const [compact, minTask, minType, minModel] of [[false, 16, 10, 10], [true, 16, 10, 10], [true, 10, 6, 5]]) {
-    const nums = all.map((r) => (r.ok ? numCells(r.b, compact) : numCells(zero(), compact)));
-    const heads = ['reqs', 'input', 'c.write', 'c.read', 'output', 'total'];
-    const numW = heads.map((h, i) => Math.max(h.length, ...nums.map((n) => n[i].length)));
-    const statusW = Math.max(6, ...all.map((r) => r.status.length));
-    const fixed = numW.reduce((s, x) => s + x, 0) + statusW + 9; // 9 single-space gaps
-    if (fixed + minTask + minType + minModel <= width) {
-      const rest = width - fixed;
-      const typeNat = Math.max(4, ...all.map((r) => r.type.length));
-      const modelNat = Math.max(5, ...all.map((r) => r.model.length));
-      const typeW = Math.min(typeNat, Math.max(minType, Math.floor(rest * 0.25)));
-      const modelW = Math.min(modelNat, Math.max(minModel, Math.floor(rest * 0.2)));
-      const taskNat = Math.max(4, ...all.map((r) => r.task.length));
-      const taskW = Math.min(taskNat, rest - typeW - modelW);
-      plan = { compact, nums, numW, heads, statusW, typeW, modelW, taskW };
-      break;
-    }
+  const nums = all.map((r) => numCells(r.ok ? r.b : zero(), true));
+  const grand = total(p.totals);
+  const shares = all.map((r) => (r.ok && r.b.reqs && grand > 0 ? total(r.b) / grand : null));
+
+  let plan = null, last = null;
+  for (const t of TIERS) {
+    const widths = t.keys.map((k) => {
+      if (k === 'task') return 0;
+      const nat = Math.max(COLS[k][0].length, ...all.map((r, i) => cellText(k, r, nums[i], shares[i], t.bar).length));
+      return k === 'agent' ? Math.min(nat, t.agent) : k === 'model' ? Math.min(nat, t.model) : nat;
+    });
+    const taskW = W - (3 * t.keys.length + 1) - widths.reduce((s, x) => s + x, 0);
+    last = { t, widths, taskW };
+    if (taskW >= t.task) { plan = last; break; }
   }
-  if (plan) {
-    const { nums, numW, heads, statusW, typeW, modelW, taskW } = plan;
-    const row = (task, type, model, status, ns) => [
-      clip(task, taskW).padEnd(taskW), clip(type, typeW).padEnd(typeW), clip(model, modelW).padEnd(modelW),
-      paint(status.padEnd(statusW), status), ...ns.map((n, i) => n.padStart(numW[i])),
-    ].join(' ');
-    L.push(row('task', 'type', 'model', 'status', heads).replace(/\x1b\[[0-9;]*m/g, ''));
-    rows.forEach((r, i) => L.push(row(r.task, r.type, r.model, r.status, nums[i])));
-    L.push('-'.repeat(Math.min(width, taskW + typeW + modelW + statusW + numW.reduce((s, x) => s + x, 0) + 9)));
-    L.push(row('TOTAL', '', '', '', nums[nums.length - 1]));
-  } else { // narrow terminal: two lines per row
-    const compactN = (b, ok) => {
-      const n = ok ? numCells(b, true) : numCells(zero(), true);
-      return `  ${n[0]}req in ${n[1]} cw ${n[2]} cr ${n[3]} out ${n[4]} =${n[5]}`;
-    };
-    for (const r of rows) {
-      const tag = r.status === '-' ? '' : `[${r.status}] `;
-      const head = `${tag}${r.task} (${r.type}${r.model !== 'n/a' ? `, ${r.model}` : ''})`;
-      L.push(r.status === '-' ? clip(head, width) : `[${paint(r.status, r.status)}] ${clip(head.slice(tag.length), Math.max(0, width - tag.length))}`);
-      L.push(clip(compactN(r.b, r.ok), width));
-    }
-    L.push('-'.repeat(width));
-    L.push('TOTAL');
-    L.push(clip(compactN(totalRow.b, true), width));
-  }
-  const ags = [...M.agents.values()];
-  const other = ags.filter((a) => a.promptIdx !== p.idx).length;
-  L.push('');
-  L.push(clip(`agents ${p.ag.length} this prompt (${p.ag.filter((a) => a.status === 'running').length} running, ${p.ag.filter((a) => a.status === 'done').length} done, ${p.ag.filter((a) => a.status === 'unknown').length} unknown)${other ? `, ${other} on other prompts` : ''}`, width));
+  if (!plan) plan = last; // terminal narrower than any layout: rows are clipped, never wrapped
+  const { t: tier, widths } = plan;
+  widths[0] = Math.max(4, plan.taskW);
+  const rule = (l, m, r) => l + widths.map((w) => G.h.repeat(w + 2)).join(m) + r;
+  const line = (r, i) => G.v + tier.keys.map((k, c) => {
+    const text = cut(r === null ? COLS[k][0] : cellText(k, r, nums[i], shares[i], tier.bar), widths[c]);
+    const padded = COLS[k][1] ? text.padStart(widths[c]) : text.padEnd(widths[c]);
+    return ` ${r === null ? padded : sty(padded, cellStyle(k, r))} `;
+  }).join(G.v) + G.v;
+  L.push(rule(G.tl, G.tj, G.tr), line(null, 0), rule(G.lj, G.x, G.rj));
+  rows.forEach((r, i) => L.push(line(r, i)));
+  L.push(rule(G.lj, G.x, G.rj), line(totalRow, rows.length), rule(G.bl, G.bj, G.br));
+
+  // 3. summary + legend
+  const other = [...M.agents.values()].filter((a) => a.promptIdx !== p.idx).length;
+  const cnt = (s) => p.ag.filter((a) => a.status === s).length;
+  const parts = [`${cnt('running')} running`, `${cnt('done')} done`, `${cnt('unknown')} unknown`];
+  if (cnt('failed')) parts.push(`${cnt('failed')} failed`);
+  if (cnt('killed')) parts.push(`${cnt('killed')} killed`);
   const uniqProblems = new Set(M.problems.map((x) => `${x.where}|${x.what}`)).size;
-  L.push(clip(`${uniqProblems ? `data problems: ${uniqProblems} (run without --watch for details)` : 'data problems: none'} | * = partial, n/a = no data | Ctrl+C quits`, width));
-  return L;
+  const sep = ` ${G.dot} `;
+  const legendLong = 'Cache write: text saved for reuse. Cache read: saved text reused at a lower cost.';
+  const legendShort = 'Cache write = saved for reuse; cache read = reused cheaply.';
+  L.push(...box([
+    `Agents: ${p.ag.length} this prompt (${parts.join(sep)})${other ? `, ${other} on other prompts` : ''}`,
+    `${uniqProblems ? `Data problems: ${uniqProblems} (run without --watch for details)` : 'Data problems: none'}${sep}* partial, n/a no data${sep}Ctrl+C quits`,
+    legendLong.length <= iw ? legendLong : legendShort,
+    ...(histStatus ? [histStatus] : []),
+  ]));
+  return done();
 }
 
 function runWatch() {
@@ -662,7 +923,7 @@ function runWatch() {
     if (tty) {
       process.stdout.write(`\x1b[H${lines.map((l) => `${l}\x1b[K`).join('\n')}\n\x1b[J`);
     } else {
-      const body = lines.slice(1).join('\n'); // header line holds the clock
+      const body = lines.filter((_, i) => i !== (lines.volatile ?? 0)).join('\n'); // one line holds the clock
       if (body === lastBody) return;
       lastBody = body;
       process.stdout.write(`${lines.join('\n')}\n\n`);
@@ -678,7 +939,9 @@ function runWatch() {
       else {
         if (!sess || sess.id !== target.id) sess = new Session(target.id, target.file); // new session started: load it from scratch
         sess.refresh(false);
-        lines = watchFrame(build(sess), width(), opt.interval, follow.pinned);
+        const M = build(sess);
+        autoSave(M, sess);
+        lines = watchFrame(M, width(), opt.interval, follow.pinned);
       }
     } catch (e) {
       lines = ['Token watch', `Refresh failed (will retry): ${clip(String(e.message || e), width() - 28)}`];
@@ -726,5 +989,5 @@ if (opt.watch) {
     process.exit(1);
   }
   const M = build(sess);
-  if (opt.csv) printCsv(M); else printText(M, session.id === sessions[0].id);
+  if (opt.csv) printCsv(M); else if (opt.saveMd) saveAllMarkdown(M); else printText(M, session.id === sessions[0].id);
 }
