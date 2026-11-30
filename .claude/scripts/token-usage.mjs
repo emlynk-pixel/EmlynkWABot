@@ -30,6 +30,21 @@
 //    watchers (or watch + --save-md) are safe. TOKEN_HISTORY_DIR overrides the folder (testing).
 //    Only a short masked title is stored, never the prompt text.
 //
+// Usage log + hooks (no watch panel needed)
+//  - .claude/token-history/token-usage.log: one JSON line per prompt (exact numbers, rows per agent),
+//    written by --log, --save-md and --watch through the same lock, keyed by session id + prompt start.
+//  - --log reads a Claude Code hook payload from stdin (or --transcript <file>) and re-checks ALL
+//    prompts of that session, adding or updating entries. Hook command (settings.local.json):
+//      node "${CLAUDE_PROJECT_DIR:-.}/.claude/scripts/token-usage.mjs" --log
+//    It prints nothing and always exits 0 (exit 2 would block a Stop hook); failures go to
+//    .claude/token-history/token-usage-errors.log.
+//
+// Readable view
+//  - --view-log turns token-usage.log into .claude/token-history/token-usage-report.md (overwritten each
+//    time): daily totals and totals per agent type / model on top, then days and prompts newest first.
+//    Uses only the latest revision of each entry; unreadable lines are skipped and counted. The log
+//    format and the counting rules are not touched.
+//
 // --watch
 //  - Follows the most recently active session (main or agent transcript written last) and
 //    switches when another session becomes more active. --session pins one session instead.
@@ -49,28 +64,37 @@ import { fileURLToPath } from 'node:url';
 
 // ---------------------------------------------------------------- CLI
 const args = process.argv.slice(2);
-const opt = { csv: false, session: null, projectDir: null, help: false, watch: false, saveMd: false, interval: 3 };
+const LOG_MODE = args.includes('--log'); // hook mode: never exit non-zero, never print
+const fail = (code) => process.exit(LOG_MODE ? 0 : code);
+const opt = { csv: false, session: null, projectDir: null, help: false, watch: false, saveMd: false, log: false, viewLog: false, transcript: null, interval: 3 };
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
   if (a === '--csv') opt.csv = true;
   else if (a === '--watch') opt.watch = true;
   else if (a === '--save-md') opt.saveMd = true;
+  else if (a === '--log') opt.log = true;
+  else if (a === '--view-log') opt.viewLog = true;
+  else if (a === '--transcript') opt.transcript = args[++i];
   else if (a === '--session') opt.session = args[++i];
   else if (a === '--project-dir') opt.projectDir = args[++i];
   else if (a === '--interval') opt.interval = Number(args[++i]);
   else if (a === '--help' || a === '-h') opt.help = true;
-  else { console.error(`Unknown argument: ${a}`); process.exit(2); }
+  else { if (!LOG_MODE) console.error(`Unknown argument: ${a}`); fail(2); }
 }
 if (opt.help) {
-  console.log('Usage: node .claude/scripts/token-usage.mjs [--session <id|prefix>] [--csv | --watch | --save-md] [--interval <sec>] [--project-dir <dir>]');
+  console.log('Usage: node .claude/scripts/token-usage.mjs [--session <id|prefix>] [--csv | --watch | --save-md | --view-log | --log [--transcript <file>]] [--interval <sec>] [--project-dir <dir>]');
   process.exit(0);
 }
-if (args.includes('--session') && !opt.session) { console.error('--session needs a value'); process.exit(2); }
+if (args.includes('--session') && !opt.session) { if (!LOG_MODE) console.error('--session needs a value'); fail(2); }
 if (opt.watch && opt.csv) { console.error('--watch cannot be combined with --csv'); process.exit(2); }
 if (opt.saveMd && (opt.watch || opt.csv)) { console.error('--save-md cannot be combined with --watch or --csv'); process.exit(2); }
-if (!Number.isFinite(opt.interval) || opt.interval < 1 || opt.interval > 120) { console.error('--interval must be 1-120 seconds'); process.exit(2); }
+if (opt.log && (opt.watch || opt.csv || opt.saveMd)) { fail(2); }
+if (opt.viewLog && (opt.watch || opt.csv || opt.saveMd || opt.log)) { console.error('--view-log cannot be combined with other modes'); process.exit(2); }
+if (opt.transcript && !opt.log) { console.error('--transcript only works with --log'); process.exit(2); }
+if (!Number.isFinite(opt.interval) || opt.interval < 1 || opt.interval > 120) { if (!LOG_MODE) console.error('--interval must be 1-120 seconds'); fail(2); }
 
 // ---------------------------------------------------------------- locate transcripts
+if (LOG_MODE) process.on('uncaughtException', (e) => { try { logError('uncaught', e); } catch { /* ignore */ } process.exit(0); });
 function findProjectDir() {
   if (opt.projectDir) return path.resolve(opt.projectDir);
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -84,7 +108,7 @@ function findProjectDir() {
   if (!hit) { console.error(`No transcript folder for this project (looked for "${slug}" in ${base}).`); process.exit(1); }
   return path.join(base, hit);
 }
-const projectDir = findProjectDir();
+const projectDir = opt.log || opt.viewLog ? null : findProjectDir(); // hook mode gets the transcript path from the hook input
 
 function listSessions() {
   return fs.readdirSync(projectDir)
@@ -561,6 +585,10 @@ function printCsv(M) {
 const HIST_DIR = process.env.TOKEN_HISTORY_DIR
   ? path.resolve(process.env.TOKEN_HISTORY_DIR)
   : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'token-history');
+const LOG_FILE = path.join(HIST_DIR, 'token-usage.log');
+const ERR_FILE = path.join(HIST_DIR, 'token-usage-errors.log');
+const REPORT_FILE = path.join(HIST_DIR, 'token-usage-report.md');
+let LOCK_WAIT_MS = 6000;
 const HIST_QUIET_MS = 30_000; // newest prompt: no transcript write for this long = finished
 const p2 = (n) => String(n).padStart(2, '0');
 function localParts(ts) {
@@ -589,6 +617,17 @@ function historyEntry(M, p) { // -> { key, ts, ym, total, text } or null when th
   }
   lines.push(row(['**Prompt total**', '', '', ...numCols(p.totals)]));
   const partial = p.totals.partial || p.ag.some((a) => !a.readable);
+  const nums = (b, ok = true) => (ok && b.reqs
+    ? { requests: b.reqs, input: b.in, cache_write: b.cw, cache_read: b.cr, output: b.out, total: total(b), partial: b.partial > 0 }
+    : { requests: null, input: null, cache_write: null, cache_read: null, output: null, total: null, partial: null });
+  const rec = {
+    key: `${sid}|${p.ts}`, session: sid, prompt: p.idx + 1, start: p.ts, title: p.title,
+    totals: nums(p.totals),
+    rows: [
+      { task: 'main session', agent: null, model: mm, ...nums(p.mainTotals) },
+      ...p.ag.map((a) => ({ task: clip(mask(a.desc || '(no description)'), 80), agent: a.type || 'unknown', model: agentModels(a).join(', ') || null, depth: a.depth, status: a.status, ...nums(sum(a.requests), a.readable) })),
+    ],
+  };
   const text = [
     `<!-- token-entry session=${sid} start=${p.ts} prompt=${p.idx + 1} total=${total(p.totals)} -->`,
     `## ${lp.ymd} ${lp.hm} - Prompt ${p.idx + 1} - session ${sid}`,
@@ -601,7 +640,7 @@ function historyEntry(M, p) { // -> { key, ts, ym, total, text } or null when th
     '<!-- /token-entry -->',
     '',
   ].join('\n');
-  return { key: `${sid}|${p.ts}`, ts: p.ts, ym: lp.ym, total: total(p.totals), text };
+  return { key: `${sid}|${p.ts}`, ts: p.ts, ym: lp.ym, total: total(p.totals), text, line: JSON.stringify(rec) };
 }
 
 const ENTRY_RE = /<!-- token-entry ([^\n]*?) -->\r?\n[\s\S]*?<!-- \/token-entry -->\r?\n?/g;
@@ -626,7 +665,7 @@ function withHistoryLock(fn) {
     try { fd = fs.openSync(lock, 'wx'); fs.writeSync(fd, `${process.pid} ${new Date().toISOString()}`); break; } catch (e) {
       if (e.code !== 'EEXIST') throw e;
       try { if (Date.now() - fs.statSync(lock).mtimeMs > 30_000) { fs.unlinkSync(lock); continue; } } catch { /* released meanwhile */ }
-      if (Date.now() - t0 > 6000) throw new Error('history is locked by another process');
+      if (Date.now() - t0 > LOCK_WAIT_MS) throw new Error('history is locked by another process');
       sleepMs(40 + Math.floor(Math.random() * 80));
     }
   }
@@ -639,8 +678,40 @@ function withHistoryLock(fn) {
 // Writes/updates the entries. Under the lock the file is re-read, so concurrent writers merge.
 // An entry is only replaced by one with at least as many tokens (late data wins, a stale or
 // truncated transcript never shrinks a saved entry). Returns counts + file names.
+// token-usage.log: one JSON line per prompt, same key + same "never shrink" rule as the Markdown.
+function upsertLog(entries) {
+  const out = { added: 0, updated: 0, unchanged: 0, kept: 0 };
+  withHistoryLock(() => {
+    let raw = null;
+    try { raw = fs.readFileSync(LOG_FILE, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    const rows = (raw || '').split(/\r?\n/).filter((l) => l.trim()).map((line) => {
+      try { const o = JSON.parse(line); return { line, key: o.key, start: o.start || '', total: o.totals?.total }; } catch { return { line, key: null, start: '', total: NaN }; } // unparseable lines are kept untouched
+    });
+    let changed = raw === null; // create the file when missing
+    for (const e of [...entries].sort((a, b) => a.ts.localeCompare(b.ts))) {
+      const i = rows.findIndex((x) => x.key === e.key);
+      const item = { line: e.line, key: e.key, start: e.ts, total: e.total };
+      if (i >= 0) {
+        if (Number.isFinite(rows[i].total) && e.total < rows[i].total) out.kept++;
+        else if (rows[i].line === e.line) out.unchanged++;
+        else { rows[i] = item; out.updated++; changed = true; }
+      } else {
+        const j = rows.findIndex((x) => x.key && x.start > e.ts);
+        if (j >= 0) rows.splice(j, 0, item); else rows.push(item);
+        out.added++; changed = true;
+      }
+    }
+    if (changed) {
+      const tmp = `${LOG_FILE}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, rows.map((x) => x.line).join('\n') + (rows.length ? '\n' : ''));
+      fs.renameSync(tmp, LOG_FILE); // atomic replace
+    }
+  });
+  return out;
+}
+
 function saveEntries(entries) {
-  const res = { added: 0, updated: 0, unchanged: 0, kept: 0, files: new Set() };
+  const res = { added: 0, updated: 0, unchanged: 0, kept: 0, files: new Set(), log: upsertLog(entries) };
   const byMonth = new Map();
   for (const e of entries) (byMonth.get(e.ym) || byMonth.set(e.ym, []).get(e.ym)).push(e);
   for (const [ym, list] of byMonth) {
@@ -705,12 +776,133 @@ function autoSave(M, sess) {
   }
 }
 
+// --log (Claude Code hooks): silent, quick, never fails the hook. Re-checks every prompt of the session.
+function logError(where, err) {
+  try {
+    fs.mkdirSync(HIST_DIR, { recursive: true });
+    try { if (fs.statSync(ERR_FILE).size > 262144) fs.writeFileSync(ERR_FILE, fs.readFileSync(ERR_FILE, 'utf8').slice(-131072)); } catch { /* none yet */ }
+    fs.appendFileSync(ERR_FILE, `${new Date().toISOString()} | ${where} | ${String((err && err.message) || err).replace(/\s+/g, ' ').slice(0, 300)}\n`);
+  } catch { /* nothing more we can do - stay silent */ }
+}
+function runLogMode() {
+  let event = 'unknown';
+  try {
+    LOCK_WAIT_MS = 4000;
+    let input = {};
+    if (opt.transcript) input = { transcript_path: opt.transcript, hook_event_name: 'manual' };
+    else if (!process.stdin.isTTY) input = JSON.parse(fs.readFileSync(0, 'utf8'));
+    event = input.hook_event_name || 'unknown';
+    let tp = input.transcript_path;
+    if (!tp || typeof tp !== 'string') throw new Error('hook input has no transcript_path');
+    tp = path.resolve(tp);
+    let id = path.basename(tp).replace(/\.jsonl$/, '');
+    if (/^agent-/.test(path.basename(tp)) && path.basename(path.dirname(tp)) === 'subagents') { // an agent file: use its main session
+      const sdir = path.dirname(path.dirname(tp));
+      id = path.basename(sdir);
+      tp = path.join(path.dirname(sdir), `${id}.jsonl`);
+    }
+    if (!fs.existsSync(tp)) throw new Error(`transcript not found (${path.basename(tp)})`);
+    const sess = new Session(id, tp);
+    sess.refresh(false); // a half-written last line is left for the next run
+    if (sess.main.readError) throw new Error(`transcript unreadable: ${sess.main.readError}`);
+    const M = build(sess);
+    saveEntries(M.promptData.map((p) => historyEntry(M, p)).filter(Boolean));
+  } catch (e) {
+    logError(event, e);
+  }
+}
+
+// --view-log: token-usage.log -> token-usage-report.md. Read-only on the log.
+function viewLog() {
+  let raw;
+  try { raw = fs.readFileSync(LOG_FILE, 'utf8'); } catch (e) { console.error(`Cannot read ${LOG_FILE}: ${e.code || e.message}`); process.exit(1); }
+  const best = new Map(); // key -> latest revision (highest total; later line wins a tie)
+  let skipped = 0, revisions = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let o;
+    try { o = JSON.parse(line); } catch { skipped++; continue; }
+    if (!o || typeof o.key !== 'string' || !o.start || Number.isNaN(Date.parse(o.start)) || !o.totals || typeof o.totals !== 'object' || !Array.isArray(o.rows)) { skipped++; continue; }
+    const prev = best.get(o.key);
+    if (prev) { revisions++; if (!((o.totals.total ?? -1) < (prev.totals.total ?? -1))) best.set(o.key, o); } else best.set(o.key, o);
+  }
+  const prompts = [...best.values()].sort((a, b) => b.start.localeCompare(a.start)); // newest first
+
+  const acc = () => ({ prompts: 0, requests: 0, input: 0, cw: 0, cr: 0, out: 0, total: 0, partial: false });
+  const addRow = (a, r, isAgent) => {
+    a.requests += r.requests || 0; a.input += r.input || 0; a.cw += r.cache_write || 0;
+    a.cr += r.cache_read || 0; a.out += r.output || 0; a.total += r.total || 0;
+    if (r.partial || (isAgent && r.requests == null)) a.partial = true;
+  };
+  const num = (v, partial) => (v == null ? 'n/a' : `${fmt(v)}${partial ? '*' : ''}`);
+  const accCells = (a, withPrompts) => [...(withPrompts ? [fmt(a.prompts)] : []), ...[a.requests, a.input, a.cw, a.cr, a.out, a.total].map((v) => `${fmt(v)}${a.partial ? '*' : ''}`)];
+  const table = (head, rows, right) => [
+    `| ${head.join(' | ')} |`,
+    `|${head.map((_, i) => (right.includes(i) ? '---:' : '---')).join('|')}|`,
+    ...rows.map((r) => `| ${r.join(' | ')} |`),
+  ];
+
+  const byDay = new Map(), byAgent = new Map(), byModel = new Map(), sessions = new Set();
+  const days = new Map(); // date -> prompts (already newest first)
+  for (const p of prompts) {
+    const lp = localParts(p.start);
+    sessions.add(p.session || String(p.key).split('|')[0]);
+    const d = byDay.get(lp.ymd) || byDay.set(lp.ymd, acc()).get(lp.ymd);
+    d.prompts++; addRow(d, { requests: p.totals.requests, input: p.totals.input, cache_write: p.totals.cache_write, cache_read: p.totals.cache_read, output: p.totals.output, total: p.totals.total, partial: p.totals.partial }, false);
+    (days.get(lp.ymd) || days.set(lp.ymd, []).get(lp.ymd)).push({ p, lp });
+    for (const r of p.rows) {
+      const ak = r.agent || '(main session)', mk = r.model || 'unknown';
+      addRow(byAgent.get(ak) || byAgent.set(ak, acc()).get(ak), r, !!r.agent);
+      addRow(byModel.get(mk) || byModel.set(mk, acc()).get(mk), r, !!r.agent);
+    }
+  }
+  const cols = ['Requests', 'Input', 'Cache write', 'Cache read', 'Output', 'Total'];
+  const sorted = (m) => [...m].sort((a, b) => b[1].total - a[1].total);
+  const grand = acc();
+  for (const a of byDay.values()) { grand.prompts += a.prompts; for (const k of ['requests', 'input', 'cw', 'cr', 'out', 'total']) grand[k] += a[k]; grand.partial = grand.partial || a.partial; }
+
+  const out = [
+    '# Token usage report', '',
+    `Generated from \`.claude/token-history/token-usage.log\` on ${localParts(new Date().toISOString()).ymd} ${localParts(new Date().toISOString()).hm} (local time). Token numbers are exact; the newest prompts are first.`,
+    `${fmt(prompts.length)} prompt(s) in ${fmt(sessions.size)} session(s) over ${fmt(byDay.size)} day(s). Skipped ${fmt(skipped)} unreadable line(s)${revisions ? `; ${fmt(revisions)} older revision(s) ignored` : ''}.`,
+    '`*` = some usage data was missing, so the number may be too low. `n/a` = no data.', '',
+    '## Daily totals', '',
+    ...table(['Date', 'Prompts', ...cols], [...[...byDay].sort((a, b) => b[0].localeCompare(a[0])).map(([d, a]) => [d, ...accCells(a, true)]), ['**All days**', ...accCells(grand, true).map((x) => `**${x}**`)]], [1, 2, 3, 4, 5, 6, 7]), '',
+    '## Totals by agent type', '', 'Own requests of each agent type; the main session is its own line.', '',
+    ...table(['Agent type', ...cols], sorted(byAgent).map(([k, a]) => [mdCell(k), ...accCells(a, false)]), [1, 2, 3, 4, 5, 6]), '',
+    '## Totals by model', '', 'Grouped by the model text of each row. A row that used two models is listed under both names together.', '',
+    ...table(['Model', ...cols], sorted(byModel).map(([k, a]) => [mdCell(k), ...accCells(a, false)]), [1, 2, 3, 4, 5, 6]), '',
+  ];
+  for (const [date, list] of [...days].sort((a, b) => b[0].localeCompare(a[0]))) {
+    const d = byDay.get(date);
+    out.push(`## ${date}`, '', `Day total: ${fmt(d.prompts)} prompt(s), ${fmt(d.total)}${d.partial ? '*' : ''} tokens.`, '');
+    for (const { p, lp } of list) {
+      const t = p.totals;
+      out.push(`### ${lp.hm} - Prompt ${p.prompt ?? '?'} - "${mdCell(p.title || '(no title)')}"`, '',
+        `Session ${String(p.session || String(p.key).split('|')[0]).slice(0, 8)} | ${fmt(t.requests ?? 0)} request(s) | ${fmt(p.rows.filter((r) => r.agent).length)} agent(s)`, '');
+      const rows = p.rows.map((r) => [
+        `${(r.depth || 0) > 1 ? '+ ' : ''}${mdCell(r.task || '')}`, mdCell(r.agent || '-'), mdCell(r.model || 'n/a'),
+        ...['input', 'cache_write', 'cache_read', 'output', 'total'].map((k) => num(r[k], r.partial)),
+      ]);
+      rows.push(['**Prompt total**', '', '', ...['input', 'cache_write', 'cache_read', 'output', 'total'].map((k) => `**${num(t[k], t.partial)}**`)]);
+      out.push(...table(['Task', 'Agent', 'Model', 'Input', 'Cache write', 'Cache read', 'Output', 'Total'], rows, [3, 4, 5, 6, 7]), '');
+    }
+  }
+  fs.mkdirSync(HIST_DIR, { recursive: true });
+  const tmp = `${REPORT_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${out.join('\n')}\n`);
+  fs.renameSync(tmp, REPORT_FILE); // atomic replace
+  console.log(`Wrote ${REPORT_FILE}`);
+  console.log(`  ${prompts.length} prompt(s), ${sessions.size} session(s), ${byDay.size} day(s); skipped ${skipped} unreadable line(s)${revisions ? `, ${revisions} older revision(s) ignored` : ''}.`);
+}
+
 function saveAllMarkdown(M) { // --save-md: every prompt of the session, finished or not
   const entries = M.promptData.map((p) => historyEntry(M, p)).filter(Boolean);
   const r = saveEntries(entries);
   const skipped = M.promptData.filter((p) => p.idx >= 0).length - entries.length;
   console.log(`Session ${M.sess.id}: ${entries.length} prompt(s) - ${r.added} added, ${r.updated} updated, ${r.unchanged} unchanged${r.kept ? `, ${r.kept} kept (saved entry already had more tokens)` : ''}${skipped ? `, ${skipped} skipped (no start time)` : ''}.`);
   for (const f of r.files) console.log(`  ${f}`);
+  console.log(`  ${LOG_FILE}: ${r.log.added} added, ${r.log.updated} updated, ${r.log.unchanged} unchanged${r.log.kept ? `, ${r.log.kept} kept` : ''}`);
 }
 
 // ---------------------------------------------------------------- watch view
@@ -969,7 +1161,12 @@ function runWatch() {
 }
 
 // ---------------------------------------------------------------- main
-if (opt.watch) {
+if (opt.log) {
+  runLogMode();
+  process.exit(0);
+} else if (opt.viewLog) {
+  viewLog();
+} else if (opt.watch) {
   runWatch();
 } else {
   let sessions;
