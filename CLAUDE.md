@@ -18,7 +18,8 @@ The user has explicitly asked for automatic delegation under this policy. For ev
 5. **Complex debugging**: spawn the relevant specialist. Pass `model: "opus"` only for deep root-cause analysis (race conditions, concurrency, subtle integration failures).
 6. **Simple documentation or lightweight notes**: handle in the main session on `haiku` when appropriate. Do not spawn `emlynk-project-analyst` for simple documentation.
 7. **Trivial questions and small single-file edits**: handle in the main session; do not delegate.
-8. Do not implement rows 1–5 in the main session. Make the decision before the first edit or analysis, and say which agent(s) you chose.
+8. **Testing tasks** (test planning, test cases, running or verifying tests, regression/QA checks, test reports): spawn `emlynk-test-specialist` directly (default `sonnet`). It tests and reports independently and does not implement fixes; send any defects it finds to the relevant specialist. After a significant implementation, spawn it for independent verification when the user asks for testing.
+9. Do not implement rows 1–5 or testing work in the main session. Make the decision before the first edit or analysis, and say which agent(s) you chose.
 
 ## Task-to-Agent Routing Table
 
@@ -30,6 +31,7 @@ The user has explicitly asked for automatic delegation under this policy. For ev
 | **High-Risk Backend & Database**<br>RBAC, authorization, Supabase Auth, security-sensitive logic, database schema/Prisma migrations, transactions | `emlynk-backend-specialist` | `sonnet` | • Pass **`model: "opus"`** (mandatory) for complex RBAC/permission logic, security-sensitive implementation, complex schema/migration work, transactions and concurrency, and difficult root-cause debugging |
 | **Frontend Development**<br>React 19 Admin Dashboard (`admin/`), Candidate Form (`candidate-form/`), components, forms, UI styling | `emlynk-frontend-specialist` | `sonnet` | • Use **`opus`** for high-risk frontend auth / complex state<br>• Use **`sonnet`** (default) for standard UI implementation |
 | **OCR & Document Processing**<br>OCR worker (`ocr-worker/`), Tesseract, MRZ/passport extraction, document classification | `emlynk-ocr-specialist` | `sonnet` | • Use **`opus`** for high-risk extraction algorithms / complex worker debugging<br>• Use **`sonnet`** (default) for normal OCR changes |
+| **Testing & QA**<br>Test plans, test cases, executing automated/manual tests, regression checks, final test reports in `Docs/10-Testing-and-Quality/test-reports/` | `emlynk-test-specialist` | `sonnet` | • Use **`sonnet`** (default) for normal testing<br>• Use **`opus`** only for complex risk analysis across auth/RBAC/schema changes<br>• Independent: reports defects, never fixes application code |
 | **Complex Debugging**<br>Root-cause analysis of subtle bugs, race conditions, memory leaks, system integration failures | Relevant Specialist (`backend`, `frontend`, or `ocr`) | Agent Default (backend: `sonnet`) | • Override with **`opus`** for complex debugging across all domains |
 
 ## Model Selection Strategy & Overrides
