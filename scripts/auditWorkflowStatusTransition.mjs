@@ -32,7 +32,9 @@ export function previousWorkflowStatusCode(s = {}) {
     const detailsCollected = jobAssigned && Boolean(s.candidateDetailsCompleted);
     const formDone = detailsCollected && Boolean(s.formSubmitted);
     const detailsVerified = formDone && Boolean(s.additionalDetailsCompleted);
-    const documentsDone = detailsVerified && Boolean(s.documentSubmissionCompleted);
+    // That ladder completed Document submission from the documents on record (not from Verify documents):
+    // documentSubmissionDocumentsOnRecord (workflowSignalsOf); signals without it (in-memory callers) fall back.
+    const documentsDone = detailsVerified && Boolean(s.documentSubmissionDocumentsOnRecord ?? s.documentSubmissionCompleted);
     if (documentsDone && s.visaSubmitted) return "VISA_DOCUMENT_READY";
     if (s.visaSubmitted) return "VISA_SUBMITTED";
     if (documentsDone) return "DOCUMENTS_VERIFIED";

@@ -5,7 +5,7 @@ import { ApiError, setApiAccessToken } from "../api/client";
 import { clearRememberedFilters } from "../hooks/rememberedFiltersStorage";
 import { clearRememberChoice, endSessionIfBrowserWasClosed, getAuthClient, setRememberChoice, SupabaseConfigError } from "./supabaseClient";
 
-export { canCorrectPoliceDates, canConfirmSubmittedChanges, canFilterOwnAllocations, canShareJobGroupForm, canAssignJobFromCandidatePage, canCreateJobTypes, canInviteUsers, canManageAllocations, canManageCandidates, canManageJobs, canManageMasterData, canVerifyCandidate, canViewCandidates, canViewJobs, canRegisterCandidates, canReview, canViewDashboard, invitableRoles, isAdmin, canImportCandidates } from "./roles";
+export { canCorrectPoliceDates, canConfirmSubmittedChanges, canFilterOwnAllocations, canShareJobGroupForm, canAssignJobFromCandidatePage, canCreateJobTypes, canInviteUsers, canManageAllocations, canManageCandidates, canManageJobs, canManageMasterData, canVerifyCandidate, canVerifyDocuments, canViewCandidates, canViewJobs, canRegisterCandidates, canReview, canViewDashboard, invitableRoles, isAdmin, canImportCandidates } from "./roles";
 
 // Supabase Auth owns the session; the backend owns the application user.
 //   checking       the stored Supabase session (if any) is being checked

@@ -58,6 +58,9 @@ export const CANDIDATE_AGGREGATE_SELECT = Object.freeze({
     passportId: true, uniqueId: true, firstName: true, otherName: true, dateOfBirth: true, placeOfBirth: true,
     passportExpiryDate: true, passportIssueDate: true, address: true, job: true, nic: true, jobExperience: true,
     whatsappNumber: true, contactNumber: true, nationality: true, sex: true, createdDate: true,
+    // DOCUMENT SUBMISSION STATUS is complete iff the documents are verified (candidateService.js
+    // automaticStageMissing reads user.verification).
+    verification: { select: { documentsVerifiedAt: true } },
     stages: { select: { stage: true, completed: true, completedAt: true, notes: true, testResult: true, testDate: true } },
     documents: {
         where: { documentType: { in: Object.keys(CANDIDATE_DOCUMENT_TYPES) } },

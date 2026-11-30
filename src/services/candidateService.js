@@ -5,10 +5,12 @@
 // record for the same person (passport ID and NIC are both unique).
 //
 // The deployment process has six stages. They are independent: any stage can
-// be opened, edited and completed at any time, in any order. Two stages are
-// completed by their data (CANDIDATE_DETAILS: the required details and a
-// passport; DOCUMENT_SUBMISSION: the five required documents); the others by
-// an admin, stored in candidate_stages.
+// be opened, edited and completed at any time, in any order. CANDIDATE_DETAILS
+// is completed by its data (the required details and a passport);
+// DOCUMENT_SUBMISSION by a manual verification once its five required documents
+// are on record (candidate_verification.documents_verified_at,
+// candidateVerificationService.js); the others by an admin, stored in
+// candidate_stages.
 //
 // Documents uploaded here go into the same clients/{passport_id}/{type}/
 // folders and `documents` rows as documents received on WhatsApp. An upload
@@ -43,6 +45,8 @@ import { andWhere } from "./candidateAccess.js";
 import { normalizeSearchText, searchTokens } from "../utils/searchText.js";
 import { setAuditActor } from "./auditActor.js";
 import { formatTestId } from "./testId.js";
+import { hasRole } from "../middleware/requireRole.js";
+import { VISA_SUBMISSION_DOCUMENT_TYPE, VISA_SUBMISSION_MAX_FILE_SIZE, VISA_SUBMISSION_ROLES } from "../config/visaSubmission.js";
 
 // ---------------------------------------------------------------- definitions
 
@@ -77,22 +81,44 @@ export const CANDIDATE_DOCUMENT_TYPES = Object.freeze({
     SCAN: {},
     // Uploaded in the Visa submission stage (a document type of its own, so
     // the single SCAN stays the scan). Not part of the required submission.
-    VISA_SUBMISSION: {},
+    // PDF only; uploaded and removed by VISA_SUBMISSION_ROLES only (routes/admin.js).
+    VISA_SUBMISSION: { pdfOnly: true },
 });
 
-// The five documents a candidate's submission must include (Document
-// Submission stage): the passport (Candidate Details) and the four collected
-// in Document Submission.
+// The document TYPES the two record-driven stages read (the passport for Candidate Details; the rest for
+// Document Submission). What the lists load (WORKFLOW_STATUS_SELECT), not the requirement itself.
 export const REQUIRED_SUBMISSION_DOCUMENTS = Object.freeze(["PASSPORT", "MEDICAL", "POLICE_REPORT", "SCAN"]);
+
+// The five documents the Document Submission stage requires, in checklist order. Each counts when the
+// candidate has one of that type (and variant) that is not SUPERSEDED, whatever its review status (VERIFIED
+// is not required). The police slip is optional; the passport belongs to Candidate Details, not here.
+// `missing`: the stage's missing item (dailyReportService.js MISSING_LABELS reads it).
+export const DOCUMENT_SUBMISSION_REQUIREMENTS = Object.freeze([
+    { key: "MEDICAL", label: "Medical", documentType: "MEDICAL", variant: null, missing: "medical" },
+    { key: "SL_NORMAL_POLICE_REPORT", label: "SL Normal Police Report", documentType: "POLICE_REPORT", variant: "SL_NORMAL", missing: "sl normal police report" },
+    { key: "SL_VERIFIED_POLICE_REPORT", label: "SL Verified Police Report", documentType: "POLICE_REPORT", variant: "SL_VERIFIED", missing: "sl verified police report" },
+    { key: "ROMANIA_POLICE_REPORT", label: "Romania Police Report", documentType: "POLICE_REPORT", variant: "ROMANIA", missing: "romania police report" },
+    { key: "SCAN", label: "Scan", documentType: "SCAN", variant: null, missing: "scans" },
+].map((requirement) => Object.freeze(requirement)));
+
+// Is a requirement on record in these documents (rows with documentType, documentVariant, verificationStatus)?
+const requirementMet = (documents, { documentType, variant }) => documents.some((d) => d.documentType === documentType
+    && (variant === null || d.documentVariant === variant) && d.verificationStatus !== VERIFICATION_STATUS.SUPERSEDED);
+
+// The requirements not on record, in checklist order.
+export const missingSubmissionRequirements = (documents) => DOCUMENT_SUBMISSION_REQUIREMENTS.filter((r) => !requirementMet(documents, r));
 
 // Skill videos only.
 export const VIDEO_MIME_TYPES = Object.freeze(["video/mp4", "video/quicktime", "video/webm"]);
 
-// A skill video may be up to 50 MB; every other candidate document keeps the
-// 10 MB document limit (MAX_FILE_SIZE, shared with WhatsApp intake). The
+// A skill video and the signed Visa Submission (VISA_SUBMISSION_MAX_FILE_SIZE) may be up to 50 MB; every
+// other candidate document keeps the 10 MB document limit (MAX_FILE_SIZE, shared with WhatsApp intake). The
 // storage bucket's own file size limit must be at least the larger one.
 export const MAX_VIDEO_FILE_SIZE = 50 * 1024 * 1024;
-export const maxFileSizeFor = (documentType) => (CANDIDATE_DOCUMENT_TYPES[documentType]?.video ? MAX_VIDEO_FILE_SIZE : MAX_FILE_SIZE);
+export const maxFileSizeFor = (documentType) => {
+    if (documentType === VISA_SUBMISSION_DOCUMENT_TYPE) return VISA_SUBMISSION_MAX_FILE_SIZE;
+    return CANDIDATE_DOCUMENT_TYPES[documentType]?.video ? MAX_VIDEO_FILE_SIZE : MAX_FILE_SIZE;
+};
 const tooLargeMessage = (limit) => `The file is larger than ${limit / (1024 * 1024)} MB.`;
 
 const MAX_NAME_LENGTH = 100;
@@ -393,20 +419,26 @@ const userSelect = {
 
 const isoDate = (value) => (value ? value.toISOString().slice(0, 10) : null);
 
-// Stages completed by their data, not by an admin: Candidate Details when
-// the required details and a passport are on record, Document Submission
-// when the required documents (the passport included) are. They follow the record (a document
-// received on WhatsApp counts; a superseded one doesn't). The other stages
-// have no data of their own and are completed by an admin.
+// Stages no admin completes by hand (updateStage refuses their completion, 409 AUTOMATIC_STAGE):
+//   CANDIDATE_DETAILS    completed by its data: the required details and a passport on record (a
+//                        document received on WhatsApp counts; a superseded one doesn't).
+//   DOCUMENT_SUBMISSION  completed by the manual verification ONLY (Verify documents,
+//                        candidate_verification.documents_verified_at): complete iff it is set. Uploading the
+//                        documents never completes it; verifying needs the five requirements on record, and
+//                        a change of a required document clears it (database trigger,
+//                        migration 20261022120000_candidate_verification_reset).
+// The other stages have no data of their own and are completed by an admin.
 export const AUTOMATIC_STAGES = Object.freeze(["CANDIDATE_DETAILS", "DOCUMENT_SUBMISSION"]);
+const VERIFIED_STAGE = "DOCUMENT_SUBMISSION";
 
-// documents: rows with documentType and verificationStatus. Returns
-// { CANDIDATE_DETAILS: [missing…], DOCUMENT_SUBMISSION: [missing…] }.
+// user: a candidate row (its verification relation read as { documentsVerifiedAt }, when loaded; a row
+// read without it counts as not verified). documents: rows with documentType, documentVariant and
+// verificationStatus. Returns { CANDIDATE_DETAILS: [missing...], DOCUMENT_SUBMISSION: [missing...],
+// documentsVerifiedAt } (DOCUMENT_SUBMISSION's items are the requirements not on record).
 // Exported (with stageList and currentOf) for the Google Sheet mirror
 // (candidateSheetMapper.js), so the Sheet shows exactly what this page shows.
 export function automaticStageMissing(user, documents) {
     const has = (type) => documents.some((d) => d.documentType === type && d.verificationStatus !== VERIFICATION_STATUS.SUPERSEDED);
-    const hasVariant = (type, variant) => documents.some((d) => d.documentType === type && d.documentVariant === variant && d.verificationStatus !== VERIFICATION_STATUS.SUPERSEDED);
     const details = [];
     if (isBlank(user.otherName)) details.push("surname");
     if (isBlank(user.firstName)) details.push("other names");
@@ -418,23 +450,24 @@ export function automaticStageMissing(user, documents) {
     if (isBlank(user.whatsappNumber)) details.push("WhatsApp number");
     if (!has("PASSPORT")) details.push("passport document");
 
-    // The passport is compulsory for the submission too (REQUIRED_SUBMISSION_DOCUMENTS): the same
-    // on-record PASSPORT document Candidate Details requires.
-    const submissionMissing = [];
-    if (!has("PASSPORT")) submissionMissing.push("passport document");
-    if (!has("MEDICAL")) submissionMissing.push("medical");
-    if (!hasVariant("POLICE_REPORT", "SL_VERIFIED")) submissionMissing.push("sl verified police report");
-    if (!hasVariant("POLICE_REPORT", "ROMANIA")) submissionMissing.push("romania police report");
-    if (!has("SCAN")) submissionMissing.push("scans");
-
     return {
         CANDIDATE_DETAILS: details,
-        DOCUMENT_SUBMISSION: submissionMissing,
+        DOCUMENT_SUBMISSION: missingSubmissionRequirements(documents).map((r) => r.missing),
+        documentsVerifiedAt: user?.verification?.documentsVerifiedAt ?? null,
     };
 }
 
+// Is an automatic stage complete, by automaticStageMissing's result? Document Submission: verified (its
+// missing documents only say whether it may be verified); Candidate Details: nothing missing.
+export function automaticStageCompleted(stage, missingByStage) {
+    if (stage === VERIFIED_STAGE) return Boolean(missingByStage.documentsVerifiedAt);
+    return (missingByStage[stage]?.length ?? 1) === 0;
+}
+
 // Every stage in order: saved notes, and completion (automatic stages from
-// their data, with what is still missing; the others as an admin saved it).
+// their data or verification, with what is still missing; the others as an admin saved it).
+// completion: DATA (Candidate details), VERIFICATION (Document submission: completedAt is the
+// verification time) or MANUAL.
 // jobDisplay: displayJob() of the candidate's assignments (jobAssignmentReader.js: the current
 // Job, else the latest historical one), for the derived Job details fields; callers that don't
 // pass it get none.
@@ -460,9 +493,16 @@ export function stageList(rows, missingByStage, jobDisplay = null) {
             jobSource: stage === "JOB_DETAILS" && jobDisplay?.job ? jobDisplay.source : null,
             jobStatus: stage === "JOB_DETAILS" ? jobDisplay?.status ?? null : null,
         };
-        return missing
-            ? { stage, automatic: true, completed: missing.length === 0, completedAt: null, notes: row?.notes ?? null, missing, ...test, ...job }
-            : { stage, automatic: false, completed: Boolean(row?.completed), completedAt: row?.completedAt ?? null, notes: row?.notes ?? null, missing: [], ...test, ...job };
+        if (!missing) {
+            return { stage, automatic: false, completion: "MANUAL", completed: Boolean(row?.completed), completedAt: row?.completedAt ?? null, notes: row?.notes ?? null, missing: [], ...test, ...job };
+        }
+        const completed = automaticStageCompleted(stage, missingByStage);
+        const verified = stage === VERIFIED_STAGE;
+        return {
+            stage, automatic: true, completion: verified ? "VERIFICATION" : "DATA", completed,
+            completedAt: verified && completed ? missingByStage.documentsVerifiedAt : null,
+            notes: row?.notes ?? null, missing, ...test, ...job,
+        };
     });
 }
 
@@ -815,7 +855,7 @@ export const WORKFLOW_STATUS_SELECT = Object.freeze({
     stages: { select: { stage: true, completed: true, testResult: true } },
     documents: {
         where: { documentType: { in: REQUIRED_SUBMISSION_DOCUMENTS } },
-        select: { documentType: true, documentVariant: true, verificationStatus: true, createdDate: true },
+        select: { documentType: true, documentVariant: true, verificationStatus: true },
     },
     jobAssignments: { where: { isActive: true }, select: { jobId: true }, take: 1 },
     verification: { select: { detailsVerifiedAt: true, documentsVerifiedAt: true } },
@@ -823,20 +863,6 @@ export const WORKFLOW_STATUS_SELECT = Object.freeze({
 });
 
 const stageCompleted = (user, stage) => Boolean(user.stages.find((row) => row.stage === stage)?.completed);
-
-// When Document submission was (approximately) completed: the latest created_date of the documents that
-// count for it (automaticStageMissing). Null when there is none.
-const SUBMISSION_DOCUMENT_VARIANTS = Object.freeze({ PASSPORT: null, MEDICAL: null, SCAN: null, POLICE_REPORT: ["SL_VERIFIED", "ROMANIA"] });
-function documentSubmissionAt(documents = []) {
-    let latest = null;
-    for (const d of documents) {
-        if (!Object.hasOwn(SUBMISSION_DOCUMENT_VARIANTS, d.documentType) || d.verificationStatus === VERIFICATION_STATUS.SUPERSEDED || !d.createdDate) continue;
-        const variants = SUBMISSION_DOCUMENT_VARIANTS[d.documentType];
-        if (variants && !variants.includes(d.documentVariant)) continue;
-        if (!latest || d.createdDate > latest) latest = d.createdDate;
-    }
-    return latest;
-}
 
 // The derivation's inputs (candidateWorkflowStatus.js) of a row read with WORKFLOW_STATUS_SELECT.
 export function workflowSignalsOf(user, formSubmitted, missing = automaticStageMissing(user, user.documents)) {
@@ -849,14 +875,20 @@ export function workflowSignalsOf(user, formSubmitted, missing = automaticStageM
         formSubmitted,
         additionalDetailsCompleted: additionalDetailsComplete(user.additionalDetails),
         additionalDetailsStarted: additionalDetailsStarted(user.additionalDetails),
-        // The tie-break times (Documents Verified vs Additional Details Verified): approximate, derived.
+        // The tie-break times (Documents Verified vs Additional Details Verified): Additional details' last save
+        // (approximate) and the Verify documents time (candidate_verification.documents_verified_at), which is
+        // when Document submission was completed.
         additionalDetailsAt: user.additionalDetails?.updatedDate ?? null,
-        documentSubmissionAt: documentSubmissionAt(user.documents),
-        // The manual verifications (candidateVerificationService.js). No longer read by the Status; kept for
-        // scripts/auditWorkflowStatusTransition.mjs, which compares with the previous ladder.
+        documentSubmissionAt: missing.documentsVerifiedAt ?? null,
+        // The manual verifications (candidateVerificationService.js). Not read by the Status (documentsVerified
+        // is the same signal as documentSubmissionCompleted, which is what is read).
         detailsVerified: Boolean(user.verification?.detailsVerifiedAt),
         documentsVerified: Boolean(user.verification?.documentsVerifiedAt),
-        documentSubmissionCompleted: missing.DOCUMENT_SUBMISSION.length === 0,
+        // Complete iff Verify documents is recorded (candidate_verification.documents_verified_at).
+        documentSubmissionCompleted: automaticStageCompleted("DOCUMENT_SUBMISSION", missing),
+        // Every Document submission requirement on record (verified or not). Not read by the Status; kept for
+        // scripts/auditWorkflowStatusTransition.mjs, whose previous ladder completed the stage from the documents.
+        documentSubmissionDocumentsOnRecord: missing.DOCUMENT_SUBMISSION.length === 0,
         visaSubmitted: stageCompleted(user, "VISA_SUBMISSION"),
         visaApproved: stageCompleted(user, "VISA_APPROVAL"),
         // Recorded as Departed (candidate.departed_at: the import's "Departed" or an Admin's Mark departed).
@@ -975,18 +1007,67 @@ export async function getCandidate({ db, passportId }) {
         stages: stageList(user.stages, automaticStageMissing(user, user.documents), displayJob(jobAssignments)),
         documents,
         variantDocuments: variantDocuments(user.documents),
-        requiredDocuments: REQUIRED_SUBMISSION_DOCUMENTS.map((documentType) => {
-            if (documentType === "POLICE_REPORT") {
-                const hasSLVerified = user.documents.some((d) => d.documentType === "POLICE_REPORT" && d.documentVariant === "SL_VERIFIED" && d.verificationStatus !== VERIFICATION_STATUS.SUPERSEDED);
-                const hasRomania = user.documents.some((d) => d.documentType === "POLICE_REPORT" && d.documentVariant === "ROMANIA" && d.verificationStatus !== VERIFICATION_STATUS.SUPERSEDED);
-                return { documentType, included: hasSLVerified && hasRomania };
-            }
-            return {
-                documentType,
-                included: Boolean(documents[documentType]),
-            };
-        }),
+        // The Document Submission checklist: the five requirements in order (any status but SUPERSEDED counts).
+        requiredDocuments: requirementChecklist(user.documents),
+        // Document Submission's readiness: ready = every requirement on record (Verify documents is allowed);
+        // completed = verified (the only way the stage completes). Who may verify: routes/admin.js `permissions`.
+        documentSubmission: documentSubmissionView(user.documents, user.verification),
+        // Whether the signed Visa Submission may be uploaded now (the upload-target / finalize gate).
+        visaSubmissionUpload: statusRow ? visaUploadReadiness(statusRow) : { ready: false, missing: [] },
     };
+}
+
+const requirementChecklist = (documents) => DOCUMENT_SUBMISSION_REQUIREMENTS.map(({ key, label, documentType, variant }) => ({
+    key, label, documentType, variant, included: requirementMet(documents, { documentType, variant }),
+}));
+
+function documentSubmissionView(documents, verification) {
+    const missing = missingSubmissionRequirements(documents);
+    return {
+        ready: missing.length === 0,
+        completed: Boolean(verification?.documentsVerifiedAt),
+        missing: missing.map(({ key, label }) => ({ key, label })),
+        verifiedAt: verification?.documentsVerifiedAt ? verification.documentsVerifiedAt.toISOString() : null,
+        verifiedBy: verification?.documentsVerifiedAt ? verification.documentsVerifiedBy?.name ?? null : null,
+    };
+}
+
+// ---------------------------------------------------------------- the signed Visa Submission upload gate
+//
+// The signed VISA_SUBMISSION document may be uploaded (upload-target and finalize) only when all of these
+// hold. ONLY that upload is gated: the merged download, the unsigned save, the extraction and the sheet
+// import ("Submit", requireVisaPrerequisites) are not. The visa rules of completing the stage (a passed
+// test, an active Job: requireVisaPrerequisites) are unchanged and still apply after the upload.
+export const VISA_UPLOAD_PREREQUISITES = Object.freeze([
+    { key: "CANDIDATE_DETAILS", label: "Candidate Details", message: "Candidate Details are not complete" },
+    { key: "ADDITIONAL_DETAILS", label: "Additional Details", message: "Additional Details are not complete" },
+    { key: "DOCUMENT_SUBMISSION", label: "Document Submission", message: "Document Submission is not verified" },
+].map((p) => Object.freeze(p)));
+
+// row: read with WORKFLOW_STATUS_SELECT. { ready, missing: [{ key, label, message }] }.
+export function visaUploadReadiness(row) {
+    const stages = automaticStageMissing(row, row.documents ?? []);
+    const holds = {
+        CANDIDATE_DETAILS: automaticStageCompleted("CANDIDATE_DETAILS", stages),
+        ADDITIONAL_DETAILS: additionalDetailsComplete(row.additionalDetails),
+        DOCUMENT_SUBMISSION: automaticStageCompleted("DOCUMENT_SUBMISSION", stages),
+    };
+    const missing = VISA_UPLOAD_PREREQUISITES.filter((p) => !holds[p.key]).map(({ key, label, message }) => ({ key, label, message }));
+    return { ready: missing.length === 0, missing };
+}
+
+export const VISA_PREREQUISITES_MISSING = "VISA_PREREQUISITES_MISSING";
+
+// 409 VISA_PREREQUISITES_MISSING with `missing` (answered by the routes as { message, code, missing }).
+async function requireVisaUploadPrerequisites(db, passportId) {
+    const row = await db.candidate.findUnique({ where: { passportId }, select: WORKFLOW_STATUS_SELECT });
+    if (!row) throw new CandidateError(404, "NOT_FOUND", "Candidate not found");
+    const { missing } = visaUploadReadiness(row);
+    if (!missing.length) return;
+    const error = new CandidateError(409, VISA_PREREQUISITES_MISSING,
+        `The signed Visa Submission can't be uploaded yet: ${missing.map((m) => m.message).join("; ")}.`);
+    error.missing = missing;
+    throw error;
 }
 
 // The documents the registration form (Add Candidate) collects.
@@ -1254,8 +1335,65 @@ async function requireJobForScan(db, passportId, documentType) {
     if (!(await hasActiveJob(db, passportId))) throw new CandidateError(409, "SCAN_NEEDS_JOB", SCAN_NEEDS_JOB_MESSAGE);
 }
 
+// The Visa submission stage also follows its document (VISA_SUBMISSION): storing one completes the
+// stage when the visa rules pass (requireVisaPrerequisites, as for the manual completion, which is
+// unchanged); otherwise the document is still stored and the stage stays as it is, with the rule's
+// code and message. Removing the document reopens the stage. The candidate_stages trigger queues the
+// Google Sheet sync, as for any stage save.
+const VISA_SUBMISSION_STAGE = "VISA_SUBMISSION";
+
+// { completed, code, reason }: what storing the document will do to the stage (read before the write).
+async function visaSubmissionCompletion(db, passportId) {
+    const candidate = await getCandidate({ db, passportId });
+    if (!candidate) throw new CandidateError(404, "NOT_FOUND", "Candidate not found");
+    if (candidate.stages.find((s) => s.stage === VISA_SUBMISSION_STAGE)?.completed) return { completed: true, code: null, reason: null };
+    try {
+        await requireVisaPrerequisites(db, candidate);
+    } catch (error) {
+        if (error instanceof CandidateError) return { completed: false, code: error.code, reason: error.message };
+        throw error;
+    }
+    return { completed: true, code: null, reason: null };
+}
+
+const visaStageRow = async (tx, passportId) =>
+    (await tx.candidateStage.findMany({ where: { passportId, stage: VISA_SUBMISSION_STAGE }, select: { completed: true } }))[0] ?? null;
+
+const writeVisaStageAudit = (tx, { actor, passportId, completed, reason }) => writeCandidateAudit(tx, {
+    actor,
+    action: CANDIDATE_AUDIT_ACTION.UPDATE_STAGE,
+    passportId,
+    previousStatus: stageStatus(!completed),
+    newStatus: stageStatus(completed),
+    reason,
+    previousValue: JSON.stringify({ stage: VISA_SUBMISSION_STAGE, completed: !completed }),
+    newValue: JSON.stringify({ stage: VISA_SUBMISSION_STAGE, completed }),
+});
+
+// In the document's transaction. A stage completed meanwhile (by hand) is left as it is.
+async function completeVisaSubmissionStage(tx, { actor, passportId, now }) {
+    if ((await visaStageRow(tx, passportId))?.completed) return;
+    await tx.candidateStage.upsert({
+        where: { passportId_stage: { passportId, stage: VISA_SUBMISSION_STAGE } },
+        create: { passportId, stage: VISA_SUBMISSION_STAGE, completed: true, completedAt: now },
+        update: { completed: true, completedAt: now },
+    });
+    await writeVisaStageAudit(tx, { actor, passportId, completed: true, reason: "Visa submission document uploaded" });
+}
+
+async function reopenVisaSubmissionStage(tx, { actor, passportId }) {
+    if (!(await visaStageRow(tx, passportId))?.completed) return;
+    await tx.candidateStage.upsert({
+        where: { passportId_stage: { passportId, stage: VISA_SUBMISSION_STAGE } },
+        create: { passportId, stage: VISA_SUBMISSION_STAGE, completed: false, completedAt: null },
+        update: { completed: false, completedAt: null },
+    });
+    await writeVisaStageAudit(tx, { actor, passportId, completed: false, reason: "Visa submission document removed" });
+}
+
 // PUT /api/admin/candidates/:passportId/stages/:stage. Automatic stages take
-// notes only; their completion follows their data.
+// notes only; their completion follows their data (Candidate details) or the
+// documents verification (Document submission).
 export async function updateStage({ db, passportId, stage, values, actor = null, now = new Date() }) {
     if (!isCandidateStage(stage)) throw new CandidateError(404, "STAGE_NOT_FOUND", "Stage not found");
     const candidate = await getCandidate({ db, passportId });
@@ -1263,7 +1401,9 @@ export async function updateStage({ db, passportId, stage, values, actor = null,
 
     const current = candidate.stages.find((s) => s.stage === stage);
     if (current.automatic && values.completed !== undefined) {
-        throw new CandidateError(409, "AUTOMATIC_STAGE", "This stage is completed automatically when its details and documents are on record.");
+        throw new CandidateError(409, "AUTOMATIC_STAGE", current.completion === "VERIFICATION"
+            ? "Document Submission is completed by verifying the documents (Verify documents), not by hand."
+            : "This stage is completed automatically when its details and documents are on record.");
     }
     if (AUTO_COMPLETE_STAGES.includes(stage) && values.completed !== undefined) {
         throw new CandidateError(409, "AUTOMATIC_STAGE", "This stage is completed automatically when its required details are filled in.");
@@ -1341,9 +1481,10 @@ const UPLOAD_REJECTION_MESSAGES = {
     MISSING_MIME_TYPE: "The file has no type.",
     UNSUPPORTED_FILE_TYPE: "This file type is not accepted. Use PDF, JPG or PNG.",
     INVALID_FILE_SIZE: "The file is empty.",
-    FILE_TOO_LARGE: `The file is larger than ${MAX_FILE_SIZE / (1024 * 1024)} MB.`,
     FILE_SIGNATURE_MISMATCH: "The file's content does not match its type.",
+    PDF_ONLY: "This file type is not accepted. Use PDF.",
 };
+const PDF_MIME_TYPE = "application/pdf";
 
 // A video document type (the skill video) takes videos only: a PDF or an
 // image is refused, never checked as a document. Every other type takes
@@ -1357,8 +1498,11 @@ export function validateCandidateUpload({ documentType, mimeType, buffer }) {
         if (buffer.length > MAX_VIDEO_FILE_SIZE) return tooLargeMessage(MAX_VIDEO_FILE_SIZE);
         return videoSignatureMatches(buffer, mimeType) ? null : UPLOAD_REJECTION_MESSAGES.FILE_SIGNATURE_MISMATCH;
     }
-    const result = validateDocumentFile({ mimeType, fileSize: buffer?.length ?? 0, fileBuffer: buffer });
+    // The %PDF signature itself is checked by validateDocumentFile below.
+    if (definition?.pdfOnly && mimeType && mimeType !== PDF_MIME_TYPE) return UPLOAD_REJECTION_MESSAGES.PDF_ONLY;
+    const result = validateDocumentFile({ mimeType, fileSize: buffer?.length ?? 0, fileBuffer: buffer, maxFileSize: maxFileSizeFor(documentType) });
     if (result.valid) return null;
+    if (result.reason === "FILE_TOO_LARGE") return tooLargeMessage(maxFileSizeFor(documentType));
     return UPLOAD_REJECTION_MESSAGES[result.reason] ?? "The file was not accepted.";
 }
 
@@ -1396,6 +1540,8 @@ export function checkDeclaredFile({ documentType, mimeType, fileSize }) {
     if (!mimeType) return UPLOAD_REJECTION_MESSAGES.MISSING_MIME_TYPE;
     if (CANDIDATE_DOCUMENT_TYPES[documentType]?.video) {
         if (!VIDEO_MIME_TYPES.includes(mimeType)) return "This file type is not accepted. Use MP4, MOV or WebM.";
+    } else if (CANDIDATE_DOCUMENT_TYPES[documentType]?.pdfOnly) {
+        if (mimeType !== PDF_MIME_TYPE) return UPLOAD_REJECTION_MESSAGES.PDF_ONLY;
     } else if (!ALLOWED_MIME_TYPES.includes(mimeType)) {
         return UPLOAD_REJECTION_MESSAGES.UNSUPPORTED_FILE_TYPE;
     }
@@ -1497,6 +1643,15 @@ async function storeCandidateDocument({ db, bucket, admin, passportId, documentT
     const sameFile = await db.document.findFirst({ where: { passportId, fileSha256 }, select: { documentId: true } });
     if (sameFile) await refuse(new CandidateError(409, "DUPLICATE_FILE", "This exact file is already stored for this candidate."));
 
+    let visaCompletion = null;
+    if (documentType === VISA_SUBMISSION_DOCUMENT_TYPE) {
+        try {
+            visaCompletion = await visaSubmissionCompletion(db, passportId);
+        } catch (error) {
+            await refuse(error);
+        }
+    }
+
     const extension = extensionForMimeType(mimeType);
     const existingCount = await db.document.count({ where: { passportId, documentType } });
     let placed;
@@ -1555,6 +1710,7 @@ async function storeCandidateDocument({ db, bucket, admin, passportId, documentT
                     newValue: variant,
                 },
             });
+            if (visaCompletion?.completed) await completeVisaSubmissionStage(tx, { actor: admin, passportId, now });
         });
     } catch (error) {
         // The object is not referenced by any row: remove it again.
@@ -1566,7 +1722,8 @@ async function storeCandidateDocument({ db, bucket, admin, passportId, documentT
         throw new Error(`Document record not written (${error.message}); ${cleanup.removed ? "upload removed" : `upload NOT removed (${cleanup.error})`}`);
     }
 
-    return getCandidate({ db, passportId });
+    const details = await getCandidate({ db, passportId });
+    return visaCompletion ? { ...details, stageCompletion: { stage: VISA_SUBMISSION_STAGE, ...visaCompletion } } : details;
 }
 
 // A file whose bytes are already on the server, uploaded to its standard name.
@@ -1630,6 +1787,8 @@ export async function createUploadTarget({ db, bucket, passportId, documentType,
     await requireJobForScan(db, passportId, documentType);
     const rejection = checkDeclaredFile({ documentType, mimeType, fileSize });
     if (rejection) throw new CandidateError(422, "FILE_REJECTED", rejection);
+    // The signed Visa Submission: no URL is issued before its prerequisites hold (checked again at finalize).
+    if (documentType === VISA_SUBMISSION_DOCUMENT_TYPE) await requireVisaUploadPrerequisites(db, passportId);
 
     await removeStaleStagedUploads({ bucket, folder: clientFolderPath(passportId, documentType), now });
     const uploadId = crypto.randomUUID();
@@ -1652,9 +1811,11 @@ export async function finalizeUpload({ db, bucket, admin, passportId, uploadId, 
 
     const stagedPath = stagedUploadPath(passportId, documentType, uploadId, extensionForMimeType(mimeType));
     const discard = () => removeObject(stagedPath, { bucket });
-    // (the Job may have been removed after the target was issued: the staged file is discarded)
+    // (the Job may have been removed, or a prerequisite of the signed Visa Submission lost, after the target
+    // was issued: the staged file is discarded)
     try {
         await requireJobForScan(db, passportId, documentType);
+        if (documentType === VISA_SUBMISSION_DOCUMENT_TYPE) await requireVisaUploadPrerequisites(db, passportId);
     } catch (error) {
         await discard();
         throw error;
@@ -1728,6 +1889,10 @@ export async function removeCandidateDocument({ db, bucket, admin, passportId, d
             select: { documentId: true, documentType: true, verificationStatus: true, storagePath: true, fileSha256: true, temporaryId: true },
         });
         if (!row) throw notFound();
+        // Checked here, on the record itself: the route can't tell the document's type from the request.
+        if (row.documentType === VISA_SUBMISSION_DOCUMENT_TYPE && !hasRole(admin?.role, VISA_SUBMISSION_ROLES)) {
+            throw new CandidateError(403, "VISA_SUBMISSION_FORBIDDEN", "Insufficient permissions");
+        }
 
         await tx.auditLog.create({
             data: {
@@ -1747,6 +1912,7 @@ export async function removeCandidateDocument({ db, bucket, admin, passportId, d
         // Only if it is still the same record: a second, concurrent removal finds nothing.
         const { count } = await tx.document.deleteMany({ where: { documentId: row.documentId, passportId, verificationStatus: row.verificationStatus } });
         if (count !== 1) throw notFound();
+        if (row.documentType === VISA_SUBMISSION_DOCUMENT_TYPE) await reopenVisaSubmissionStage(tx, { actor: admin, passportId });
         // The file goes only if no other record points at it.
         const shared = row.storagePath ? await tx.document.count({ where: { storagePath: row.storagePath } }) : 0;
         return { path: shared === 0 ? row.storagePath : null };
