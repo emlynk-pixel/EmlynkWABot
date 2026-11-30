@@ -239,18 +239,25 @@ describe("candidate -> Sheet row", () => {
         assert.deepEqual(["GOOD", "BASIC", "FLUENT", "NO KNOWLEDGE", null].map(english), ["ENGLISH 8", "ENGLISH 6", "ENGLISH 10", "NO KNOWLEDGE", ""]);
     });
 
-    test("stage statuses: stored stages as saved, automatic stages from the record", () => {
+    test("stage statuses: stored stages as saved, Candidate details from the record, Document submission from Verify documents", () => {
         const complete = [
             doc("PASSPORT"), doc("MEDICAL"), doc("SCAN"),
+            doc("POLICE_REPORT", "VERIFIED", { documentVariant: "SL_NORMAL" }),
             doc("POLICE_REPORT", "VERIFIED", { documentVariant: "SL_VERIFIED" }),
             doc("POLICE_REPORT", "REVIEW_REQUIRED", { documentVariant: "ROMANIA" }),
         ];
         const stages = [{ stage: "TEST_DETAILS", completed: true }, { stage: "VISA_SUBMISSION", completed: true }, { stage: "VISA_APPROVAL", completed: true }];
-        const row = map({ user: user(), stages, documents: complete });
+        const verified = { documentsVerifiedAt: new Date("2026-11-20T10:00:00Z") };
+        const row = map({ user: user({ verification: verified }), stages, documents: complete });
         assert.deepEqual(
             ["testDetailsStatus", "candidateDetailsStatus", "documentSubmissionStatus", "visaSubmissionStatus", "visaApprovalStatus"].map((f) => cell(row, f)),
             ["COMPLETED", "COMPLETED", "COMPLETED", "COMPLETED", "COMPLETED"],
         );
+        // Every document on record but not verified: Document submission is not complete (upload never completes it).
+        assert.equal(cell(map({ user: user(), stages, documents: complete }), "documentSubmissionStatus"), "INCOMPLETE");
+        assert.equal(cell(map({ user: user({ verification: { documentsVerifiedAt: null } }), stages, documents: complete }), "documentSubmissionStatus"), "INCOMPLETE");
+        // Verified is complete whatever is on record (a verification recorded before the five-document rule).
+        assert.equal(cell(map({ user: user({ verification: verified }), stages, documents: [] }), "documentSubmissionStatus"), "COMPLETED");
         // Same rules as the Admin page: the address is optional; the passport dates are required.
         const noAddress = map({ user: user({ address: null }), documents: complete });
         assert.equal(cell(noAddress, "candidateDetailsStatus"), "COMPLETED");

@@ -62,8 +62,14 @@ describe("the schedule", () => {
         assert.equal(colomboTime(new Date("2026-06-15T00:30:00Z")), "06:00");
     });
 
-    test("the documented Cloud Scheduler command uses exactly this schedule", { skip: !existsSync(new URL("../Docs/GOOGLE_SHEET_CANDIDATE_SYNC_ARCHITECTURE.md", import.meta.url)) }, () => {
-        const docs = readFileSync(new URL("../Docs/GOOGLE_SHEET_CANDIDATE_SYNC_ARCHITECTURE.md", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    // Docs live on the docs/restructure branch (topic folders); skip when this checkout has no copy.
+    const DOC_URLS = [
+        new URL("../Docs/GOOGLE_SHEET_CANDIDATE_SYNC_ARCHITECTURE.md", import.meta.url),
+        new URL("../Docs/07-Integrations/GOOGLE_SHEET_CANDIDATE_SYNC_ARCHITECTURE.md", import.meta.url),
+    ];
+    const DOC_URL = DOC_URLS.find((u) => existsSync(u));
+    test("the documented Cloud Scheduler command uses exactly this schedule", { skip: !DOC_URL && "architecture doc not present in this checkout" }, () => {
+        const docs = readFileSync(DOC_URL, "utf8").replace(/\r\n/g, "\n");
         const create = docs.match(/gcloud scheduler jobs create http (\S+)[^\n]*\\\n[^\n]*\\\n[^\n]*/);
         assert.ok(create, "a scheduler create command is documented");
         const command = create[0];

@@ -22,14 +22,17 @@
 //        VISA_DOCUMENT_READY           Document submission, Additional details and Visa submission all complete
 //                                      (Candidate details and the Candidate Form are not needed)
 //        VISA_SUBMITTED                (see below)
-//        otherwise the stage completed LAST, by the approximate times: Document submission = documentSubmissionAt,
-//        Additional details = additionalDetailsAt, Candidate details has no stored time (treated as the oldest). A
+//        otherwise the stage completed LAST, by the times: Document submission = documentSubmissionAt (the Verify
+//        documents time), Additional details = additionalDetailsAt (approximate: the row's last save), Candidate
+//        details has no stored time (treated as the oldest). A
 //        tie or a missing time falls back in this order: ADDITIONAL_DETAILS_VERIFIED, DOCUMENTS_VERIFIED,
 //        CANDIDATE_DETAILS_VERIFIED. So:
 //          Documents and Additional details both complete: DOCUMENTS_VERIFIED only when documentSubmissionAt is
 //            strictly later than additionalDetailsAt, else ADDITIONAL_DETAILS_VERIFIED
 //          ADDITIONAL_DETAILS_VERIFIED   every Additional details field is filled (additionalDetailsCompletion.js)
-//          DOCUMENTS_VERIFIED            the Document submission stage is complete (Additional details not)
+//          DOCUMENTS_VERIFIED            the Document submission stage is complete (Additional details not). It
+//                                        completes ONLY by Verify documents (candidate_verification.documents_verified_at),
+//                                        never by the documents on record alone
 //          CANDIDATE_DETAILS_VERIFIED    the Candidate details stage alone
 //        JOB_ASSIGNED                  none of the three complete (the form progress is not shown here)
 //      Sub-statuses: while Additional details are NOT complete and Documents Verified or Candidate Details Verified
@@ -131,12 +134,14 @@ const timeOf = (value) => {
 //   additionalDetailsCompleted    every Additional details field is filled (additionalDetailsCompletion.js)
 //   additionalDetailsStarted      an Additional details row with at least one field filled
 //   additionalDetailsAt           candidate_additional_details.updated_date, or null
-//   documentSubmissionCompleted   the Document submission stage is complete (every required document on record)
-//   documentSubmissionAt          the latest created_date of the documents that count for it, or null
+//   documentSubmissionCompleted   the Document submission stage is complete (the documents are verified:
+//                                 candidate_verification.documents_verified_at is set)
+//   documentSubmissionAt          when it was completed: candidate_verification.documents_verified_at, or null
 //   visaSubmitted       the Visa submission stage is completed
 //   visaApproved        the Visa approval stage is completed
 //   departed            candidate.departed_at is set
-// detailsVerified / documentsVerified (the manual verifications) may be passed and are ignored.
+// detailsVerified / documentsVerified may be passed and are ignored (documentsVerified is the same signal
+// as documentSubmissionCompleted, which is what is read).
 export function deriveCandidateWorkflowStatus({
     outcome = null, testResult = null, hasCurrentJob = false, candidateDetailsCompleted = false, formSubmitted = false,
     additionalDetailsCompleted = false, additionalDetailsStarted = false, additionalDetailsAt = null,

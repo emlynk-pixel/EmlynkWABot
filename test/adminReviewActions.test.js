@@ -596,7 +596,10 @@ describe("security and error handling", () => {
             "POST /candidates/:passportId/form-submission/confirm-field", // ADMIN, TEAM_LEAD, ANALYST (own candidates): one field, audited (candidateFormFieldConfirm.test.js)
             "POST /candidates/:passportId/form-submission/reject-all", // ADMIN, TEAM_LEAD, ANALYST (own candidates): dismiss every pending value, record unchanged, audited per field
             "POST /candidates/:passportId/form-submission/reject-field", // ADMIN, TEAM_LEAD, ANALYST (own candidates): dismiss one proposed value, record unchanged, audited
-            "POST /candidates/:passportId/verification", // Verify details / documents: ADMIN only, audited (candidateWorkflowStatus.test.js)
+            "POST /candidates/:passportId/verification", // Verify details: ADMIN only; Verify documents: ADMIN, TEAM_LEAD, ANALYST (own candidates); audited (documentSubmissionVerification.test.js)
+            "POST /candidates/:passportId/visa-submission/merged-download", // VISA_SUBMISSION_ROLES: writes one audit entry only (visaSubmission.test.js)
+            "POST /candidates/:passportId/visa-submission/unsigned/finalize", // VISA_SUBMISSION_ROLES: checks the stored unsigned PDF, one audit entry (visaJobFolders.test.js)
+            "POST /candidates/:passportId/visa-submission/unsigned/upload-target", // VISA_SUBMISSION_ROLES: a signed URL for the one unsigned PDF path the server resolves (visaJobFolders.test.js)
             "POST /client-management",
             "POST /documents/:documentId/police-date",
             "POST /follow-ups/:followUpId/complete", // the row is kept, audited
@@ -616,6 +619,7 @@ describe("security and error handling", () => {
             "POST /review/:reviewId/remove",
             "POST /review/:reviewId/replace-verified", // M4 Policy B: existing verified document of the same type only
             "POST /review/:reviewId/retry", // H3: failed submissions only
+            "POST /visa-submission/extraction/jobs/:jobId/extract", // VISA_SUBMISSION_ROLES: copies into VISA SUBMISSION/ and its Excel files only, audited (visaExtraction.test.js)
             "POST /work-allocation/allocate",
             "POST /work-allocation/assign", // Work Allocation: ADMIN only; one transaction, audited (workAllocation.test.js)
             "POST /work-allocation/auto-allocate",

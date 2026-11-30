@@ -1,4 +1,4 @@
-import { apiRequest, uploadToSignedUrl } from "./client";
+import { apiRequest, apiRequestBlob, uploadToSignedUrl } from "./client";
 import type { CandidateJobAssignment } from "./jobs";
 import type { AllocationStatus } from "./workAllocation";
 
@@ -63,6 +63,8 @@ export type StageState = StageProgress & {
     completedAt: string | null;
     notes: string | null;
     automatic: boolean;
+    // How the stage completes: DATA (Candidate details), VERIFICATION (Document submission: Verify documents), MANUAL.
+    completion?: "DATA" | "VERIFICATION" | "MANUAL";
     missing: string[];
     testAgentName: string | null;
     testId: string | null;
@@ -174,8 +176,36 @@ export type CandidateDetails = {
     // Police reports and affidavits: the current document of each variant (a
     // candidate can have all of them), and one with no known variant, if any.
     variantDocuments: Record<VariantDocumentType, VariantDocuments>;
-    requiredDocuments: { documentType: CandidateDocumentType; included: boolean }[];
+    // The five Document Submission requirements, in order: Medical, Police SL Normal / SL Verified / Romania, Scan.
+    requiredDocuments: RequiredDocument[];
+    // Document Submission is complete only when verified: ready = all five on record (Verify documents allowed).
+    // Absent from an older server.
+    documentSubmission?: DocumentSubmissionState;
+    // The signed Visa submission upload gate (Candidate details, Additional details, Document submission verified).
+    visaSubmissionUpload?: VisaSubmissionUploadState;
+    // What this user may do on this candidate (a convenience for showing actions; the server checks every action).
+    // Absent for REGISTRATION_DESK.
+    permissions?: CandidatePermissions;
 };
+
+export type RequiredDocument = { key: string; label: string; documentType: CandidateDocumentType; variant: string | null; included: boolean };
+export type DocumentSubmissionState = {
+    ready: boolean;
+    completed: boolean;
+    missing: { key: string; label: string }[];
+    verifiedAt: string | null;
+    verifiedBy: string | null;
+};
+export type VisaPrerequisite = { key: string; label: string; message: string };
+export type VisaSubmissionUploadState = { ready: boolean; missing: VisaPrerequisite[] };
+export type CandidatePermissions = { verifyDocuments: boolean; verifyDetails: boolean; visaSubmission: boolean };
+
+// The `missing` list of a 409 (VISA_PREREQUISITES_MISSING, DOCUMENTS_MISSING), kept by the API client in details.missing.
+export function missingOf(error: { details?: Record<string, unknown> }): { key: string; label: string; message?: string }[] {
+    const list = error.details?.missing;
+    if (!Array.isArray(list)) return [];
+    return list.filter((m): m is { key: string; label: string; message?: string } => typeof (m as { label?: unknown })?.label === "string" && typeof (m as { key?: unknown })?.key === "string");
+}
 
 export type VariantDocumentType = "POLICE_REPORT";
 export type VariantDocuments = { byVariant: Record<string, CandidateDocument | null>; untyped: CandidateDocument | null };
@@ -314,7 +344,8 @@ export function updateCandidate(token: string, passportId: string, body: Candida
     return apiRequest<CandidateDetails>(base(passportId), { method: "PUT", token, body });
 }
 
-// Explicit manual verification of a candidate's details or documents (ADMIN only; audited).
+// Explicit manual verification of a candidate's details (ADMIN, OWNER) or documents (ADMIN, OWNER, TEAM_LEAD,
+// ANALYST on allocated candidates); audited. 409 DOCUMENTS_MISSING carries `missing` (see missingOf).
 export function setCandidateVerification(token: string, passportId: string, kind: "DETAILS" | "DOCUMENTS", verified: boolean): Promise<CandidateDetails> {
     return apiRequest<CandidateDetails>(`${base(passportId)}/verification`, { method: "POST", token, body: { kind, verified } });
 }
@@ -333,19 +364,77 @@ export function updateCandidateStage(
     return apiRequest<CandidateDetails>(`${base(passportId)}/stages/${stage}`, { method: "PUT", token, body });
 }
 
+// A VISA_SUBMISSION finalize also answers whether the upload completed the Visa submission stage
+// (code / reason: why not, e.g. VISA_NEEDS_TEST_PASS). Absent for every other document type.
+export type StageCompletion = { stage: CandidateStageKey; completed: boolean; code: string | null; reason: string | null };
+export type UploadedCandidate = CandidateDetails & { stageCompletion?: StageCompletion };
+
 // The file goes browser -> storage, never through the API: the API checks the
 // description (type, variant, MIME type, size) and answers with a signed URL
 // for one object; the file is PUT there; then the API checks the stored
 // bytes and records the document.
-export async function uploadCandidateDocument(token: string, passportId: string, documentType: CandidateDocumentType, file: File, variant?: string): Promise<CandidateDetails> {
+export async function uploadCandidateDocument(token: string, passportId: string, documentType: CandidateDocumentType, file: File, variant?: string): Promise<UploadedCandidate> {
     const described = { type: documentType, ...(variant ? { variant } : {}), mimeType: file.type, fileName: file.name };
     const target = await apiRequest<{ uploadId: string; uploadUrl: string }>(`${base(passportId)}/documents/upload-target`, {
         method: "POST", token, body: { ...described, fileSize: file.size },
     });
     await uploadToSignedUrl(target.uploadUrl, file);
-    return apiRequest<CandidateDetails>(`${base(passportId)}/documents/finalize`, {
+    return apiRequest<UploadedCandidate>(`${base(passportId)}/documents/finalize`, {
         method: "POST", token, body: { ...described, uploadId: target.uploadId },
     });
+}
+
+// ---------------------------------------------------------------- visa submission (roles.ts VISA_SUBMISSION_ROLES)
+
+// The documents merged into the unsigned submission file, in merge order (the server's
+// src/config/visaSubmission.js is the only list). document: set only when the slot is VERIFIED.
+export type VisaSubmissionSlotStatus = "VERIFIED" | "UNVERIFIED" | "MISSING";
+export type VisaSubmissionSlot = {
+    order: number;
+    key: string;
+    label: string;
+    documentType: CandidateDocumentType;
+    variant: string | null;
+    status: VisaSubmissionSlotStatus;
+    document: { documentId: string; mimeType: string; size: number | null; fileUrl: string } | null;
+};
+export type VisaSubmissionManifest = { passportId: string; slots: VisaSubmissionSlot[] };
+
+export function getVisaSubmissionManifest(token: string, passportId: string, signal?: AbortSignal): Promise<VisaSubmissionManifest> {
+    return apiRequest<VisaSubmissionManifest>(`${base(passportId)}/visa-submission/manifest`, { token, signal });
+}
+
+// One slot's file, streamed from private storage through the API.
+export function getVisaSubmissionFile(token: string, passportId: string, documentId: string, signal?: AbortSignal): Promise<Blob> {
+    return apiRequestBlob(`${base(passportId)}/visa-submission/files/${encodeURIComponent(documentId)}`, { token, signal });
+}
+
+// The audit entry of a merged download (the merged file itself is never sent). 409 SLOT_NOT_VERIFIED:
+// a slot changed since the manifest was read.
+export function recordVisaSubmissionDownload(token: string, passportId: string, includedSlots: string[]): Promise<{ auditId: string; passportId: string; includedSlots: string[]; excludedSlots: string[] }> {
+    return apiRequest(`${base(passportId)}/visa-submission/merged-download`, { method: "POST", token, body: { includedSlots } });
+}
+
+// The unsigned file's copy in storage (VISA SUBMISSION/{date}/{JobCode}/Plan B/{passportId}_Unsigned.pdf).
+export type UnsignedSaveJob = { jobId: string; jobCode: string };
+export type UnsignedUploadTarget =
+    | { skipped: false; uploadUrl: string; path: string; fileName: string; date: string; job: UnsignedSaveJob; maxFileSize: number }
+    | { skipped: true; reason: "NO_ACTIVE_JOB" | "TOO_LARGE" | string; message: string; maxFileSize: number };
+export type UnsignedSaved = { saved: true; path: string; fileName: string; size: number; date: string; job: UnsignedSaveJob };
+export type UnsignedSaveResult = { status: "SAVED"; saved: UnsignedSaved } | { status: "SKIPPED"; reason: string; message: string };
+
+// The merged PDF goes browser -> storage (never through the API body): upload-target resolves the path,
+// the PDF is PUT to the signed URL, finalize checks the stored object and audits it. A skip (no active
+// Job, over the size limit) is an answer, not an error. Callers treat a thrown error as non-blocking.
+export async function saveUnsignedVisaSubmission(token: string, passportId: string, bytes: Uint8Array): Promise<UnsignedSaveResult> {
+    const blob = new Blob([bytes as BlobPart], { type: "application/pdf" });
+    const target = await apiRequest<UnsignedUploadTarget>(`${base(passportId)}/visa-submission/unsigned/upload-target`, {
+        method: "POST", token, body: { fileSize: blob.size, mimeType: "application/pdf" },
+    });
+    if (target.skipped) return { status: "SKIPPED", reason: target.reason, message: target.message };
+    await uploadToSignedUrl(target.uploadUrl, blob);
+    const saved = await apiRequest<UnsignedSaved>(`${base(passportId)}/visa-submission/unsigned/finalize`, { method: "POST", token, body: { path: target.path } });
+    return { status: "SAVED", saved };
 }
 
 // Deletes the candidate's current document (record and file); the reason is
