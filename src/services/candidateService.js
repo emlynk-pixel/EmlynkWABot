@@ -37,7 +37,7 @@ import { openFollowUp } from "./callLogFollowUpService.js";
 import { notifyNeedAttention } from "./notificationEvents.js";
 import { candidateJobAssignments, displayJob } from "./jobAssignmentReader.js";
 import { deriveCandidateWorkflowStatus } from "./candidateWorkflowStatus.js";
-import { ADDITIONAL_DETAILS_COMPLETION_SELECT, additionalDetailsComplete } from "./additionalDetailsCompletion.js";
+import { ADDITIONAL_DETAILS_COMPLETION_SELECT, additionalDetailsComplete, additionalDetailsStarted } from "./additionalDetailsCompletion.js";
 import { candidateFilterWhere, derivedFilterMatch, needsDerivedFilter, parseCandidateFilters, queryValue, WORK_ALLOCATION_VIEWS, workAllocationViewWhere } from "./candidateListFilters.js";
 import { andWhere } from "./candidateAccess.js";
 import { normalizeSearchText, searchTokens } from "../utils/searchText.js";
@@ -395,7 +395,7 @@ const isoDate = (value) => (value ? value.toISOString().slice(0, 10) : null);
 
 // Stages completed by their data, not by an admin: Candidate Details when
 // the required details and a passport are on record, Document Submission
-// when the five required documents are. They follow the record (a document
+// when the required documents (the passport included) are. They follow the record (a document
 // received on WhatsApp counts; a superseded one doesn't). The other stages
 // have no data of their own and are completed by an admin.
 export const AUTOMATIC_STAGES = Object.freeze(["CANDIDATE_DETAILS", "DOCUMENT_SUBMISSION"]);
@@ -418,7 +418,10 @@ export function automaticStageMissing(user, documents) {
     if (isBlank(user.whatsappNumber)) details.push("WhatsApp number");
     if (!has("PASSPORT")) details.push("passport document");
 
+    // The passport is compulsory for the submission too (REQUIRED_SUBMISSION_DOCUMENTS): the same
+    // on-record PASSPORT document Candidate Details requires.
     const submissionMissing = [];
+    if (!has("PASSPORT")) submissionMissing.push("passport document");
     if (!has("MEDICAL")) submissionMissing.push("medical");
     if (!hasVariant("POLICE_REPORT", "SL_VERIFIED")) submissionMissing.push("sl verified police report");
     if (!hasVariant("POLICE_REPORT", "ROMANIA")) submissionMissing.push("romania police report");
@@ -812,14 +815,28 @@ export const WORKFLOW_STATUS_SELECT = Object.freeze({
     stages: { select: { stage: true, completed: true, testResult: true } },
     documents: {
         where: { documentType: { in: REQUIRED_SUBMISSION_DOCUMENTS } },
-        select: { documentType: true, documentVariant: true, verificationStatus: true },
+        select: { documentType: true, documentVariant: true, verificationStatus: true, createdDate: true },
     },
     jobAssignments: { where: { isActive: true }, select: { jobId: true }, take: 1 },
     verification: { select: { detailsVerifiedAt: true, documentsVerifiedAt: true } },
-    additionalDetails: { select: ADDITIONAL_DETAILS_COMPLETION_SELECT },
+    additionalDetails: { select: { ...ADDITIONAL_DETAILS_COMPLETION_SELECT, updatedDate: true } },
 });
 
 const stageCompleted = (user, stage) => Boolean(user.stages.find((row) => row.stage === stage)?.completed);
+
+// When Document submission was (approximately) completed: the latest created_date of the documents that
+// count for it (automaticStageMissing). Null when there is none.
+const SUBMISSION_DOCUMENT_VARIANTS = Object.freeze({ PASSPORT: null, MEDICAL: null, SCAN: null, POLICE_REPORT: ["SL_VERIFIED", "ROMANIA"] });
+function documentSubmissionAt(documents = []) {
+    let latest = null;
+    for (const d of documents) {
+        if (!Object.hasOwn(SUBMISSION_DOCUMENT_VARIANTS, d.documentType) || d.verificationStatus === VERIFICATION_STATUS.SUPERSEDED || !d.createdDate) continue;
+        const variants = SUBMISSION_DOCUMENT_VARIANTS[d.documentType];
+        if (variants && !variants.includes(d.documentVariant)) continue;
+        if (!latest || d.createdDate > latest) latest = d.createdDate;
+    }
+    return latest;
+}
 
 // The derivation's inputs (candidateWorkflowStatus.js) of a row read with WORKFLOW_STATUS_SELECT.
 export function workflowSignalsOf(user, formSubmitted, missing = automaticStageMissing(user, user.documents)) {
@@ -831,6 +848,10 @@ export function workflowSignalsOf(user, formSubmitted, missing = automaticStageM
         candidateDetailsCompleted: missing.CANDIDATE_DETAILS.length === 0,
         formSubmitted,
         additionalDetailsCompleted: additionalDetailsComplete(user.additionalDetails),
+        additionalDetailsStarted: additionalDetailsStarted(user.additionalDetails),
+        // The tie-break times (Documents Verified vs Additional Details Verified): approximate, derived.
+        additionalDetailsAt: user.additionalDetails?.updatedDate ?? null,
+        documentSubmissionAt: documentSubmissionAt(user.documents),
         // The manual verifications (candidateVerificationService.js). No longer read by the Status; kept for
         // scripts/auditWorkflowStatusTransition.mjs, which compares with the previous ladder.
         detailsVerified: Boolean(user.verification?.detailsVerifiedAt),
@@ -854,8 +875,8 @@ export async function candidateWorkflowSignals(db, users) {
 }
 
 // The same workflow Status the Candidates list shows, for rows read with WORKFLOW_STATUS_SELECT
-// (Job details' assigned candidates). Map passportId -> { code, label } (plus group / subStatus while
-// step 4 is partial).
+// (Job details' assigned candidates). Map passportId -> { code, label } (plus group / subStatus for a
+// sub-status of Candidate Details Verified or Documents Verified).
 export async function candidateWorkflowStatuses(db, users) {
     const signals = await candidateWorkflowSignals(db, users);
     return new Map([...signals].map(([passportId, values]) => [passportId, deriveCandidateWorkflowStatus(values)]));

@@ -9,7 +9,8 @@ import { noRateLimit } from "./helpers/fakeAdminDb.js";
 import { createAdminRouter } from "../src/routes/admin.js";
 import { createPublicCandidateDetailsRouter, PUBLIC_CANDIDATE_DETAILS_PATH } from "../src/routes/publicCandidateDetails.js";
 import { errorHandler } from "../src/middleware/errorHandler.js";
-import { ANSWER_FIELDS } from "../src/services/candidateFormDataService.js";
+import { ANSWER_FIELDS, NOT_APPLICABLE_FIELDS } from "../src/services/candidateFormDataService.js";
+import { CONFIRMABLE_FIELDS } from "../src/services/candidateFormFieldConfirmService.js";
 
 const SECRET = "test-candidate-form-secret-0123456789-abcdefghijklmnop";
 const ORIGIN = "https://candidate-form.example.test";
@@ -168,5 +169,88 @@ describe("Admin: Candidate Form submission", () => {
         assert.deepEqual(Object.keys(form.body).sort(), ["answers", "draftSavedAt", "expiresAt", "identity", "jobCategories", "prefilled", "romanianCities", "savedSteps"]);
         const text = JSON.stringify(form.body);
         assert.ok(!text.includes("KAMAL PERERA") && !text.includes("901234567V") && !text.includes(A.passportId));
+    });
+});
+
+// "N/A" answers: the record is deliberately left empty for them (pendingChange), so the response lists them
+// separately (notApplicable) and Admin shows "N/A" instead of "not recorded".
+describe("Admin: fields the candidate answered N/A", () => {
+    const view = async (candidate = A) => (await admin(USERS.ADMIN, `/candidates/${candidate.passportId}/form-submission`)).body;
+    // Case 1: both parents do not apply (name N/A). Case 2: every other N/A-capable text field (lower case and bare "na" included).
+    const PARENTS_NA = answers({ family: { ...answers().family, father: { name: "N/A", surname: "", passportNumber: "", birthDate: "" }, mother: { name: "n/a", surname: "", passportNumber: "", birthDate: "" } } });
+    const FIELDS_NA = answers({
+        basic: { ...answers().basic, otherLanguages: "na" },
+        contact: { ...answers().contact, city: "n/a", alternativePhone: "N/A", cityInRomania: "NA" },
+        qualifications: { ...answers().qualifications, experience: "n/a", otherSkills1: "N/A", otherSkills2: "N/A" },
+        family: { ...answers().family, father: { ...answers().family.father, passportNumber: "N/A" }, mother: { ...answers().family.mother, passportNumber: "n/a" }, spouse: { ...answers().family.spouse, passportNumber: "N/A" }, child1: "N/A", child2: "", child3: "" },
+    });
+    const CASE1 = ["family.father.fullName", "family.mother.fullName"];
+    const CASE2 = ["basic.otherLanguages", "contact.city", "contact.alternativePhone", "contact.cityInRomania", "qualifications.experience", "qualifications.otherSkills1", "qualifications.otherSkills2",
+        "family.father.passportNumber", "family.mother.passportNumber", "family.spouse.passportNumber", "family.child1"];
+
+    test("a final submission with N/A in a parent's name: the response lists it, shows N/A, and the record still gets nothing", async () => {
+        await submitAs(A, PARENTS_NA);
+        const r = await view();
+        assert.deepEqual(CASE1.filter((f) => !r.notApplicable.includes(f)), []);
+        assert.equal(r.submitted["family.father.name"], "N/A");
+        assert.equal(r.submitted["family.mother.name"], "N/A");
+        for (const field of CASE1) assert.ok(!r.pending.some((p) => p.field === field), `${field} is not a pending change`);
+        const details = await prisma.candidateAdditionalDetails.findUnique({ where: { passportId: A.passportId } });
+        assert.ok(!details?.fatherFullName && !details?.motherFullName, "N/A is not written to the record");
+    });
+
+    test("N/A as the 2nd and 3rd child (the 1st is a real name) is listed too", async () => {
+        await submitAs(A, answers({ family: { ...answers().family, child1: "nimal", child2: "n/a", child3: "N/A" } }));
+        const r = await view();
+        assert.deepEqual(["family.child2", "family.child3"].filter((f) => !r.notApplicable.includes(f)), []);
+        assert.ok(!r.notApplicable.includes("family.child1"));
+    });
+
+    test("a final submission with N/A in every other N/A-capable text field (any letter case, bare NA): each is listed, none pending, none written", async () => {
+        await submitAs(A, FIELDS_NA);
+        const r = await view();
+        assert.deepEqual(CASE2.filter((f) => !r.notApplicable.includes(f)), [], "every N/A field is exposed");
+        for (const field of CASE2) {
+            assert.ok(!r.pending.some((p) => p.field === field), `${field} is not pending`);
+            assert.equal(r.current[field], null, `${field} stays empty in the record`);
+        }
+        const candidate = await prisma.candidate.findUnique({ where: { passportId: A.passportId } });
+        assert.ok(!candidate.jobExperience);
+        assert.equal(r.submitted["qualifications.experience"], "N/A");
+        assert.equal(r.submitted["contact.alternativePhone"], "N/A");
+    });
+
+    test("every N/A-capable reviewable field is covered by the cases above (a field added to the form must be added here)", () => {
+        const reviewable = [...NOT_APPLICABLE_FIELDS].map((path) => path.replace(/\.name$/, ".fullName")).filter((field) => Object.hasOwn(CONFIRMABLE_FIELDS, field));
+        // basic.otherNames maps to candidate.first_name, which is NOT NULL: the record always has a value to show.
+        const uncovered = reviewable.filter((field) => ![...CASE1, ...CASE2, "family.child2", "family.child3", "basic.otherNames"].includes(field));
+        assert.deepEqual(uncovered, []);
+    });
+
+    test("a field the record already holds a value for is not listed; neither is a real answer; no submission: empty list", async () => {
+        assert.deepEqual((await view()).notApplicable, []);
+        await prisma.candidate.update({ where: { passportId: A.passportId }, data: { jobExperience: "3 years" } });
+        await submitAs(A, FIELDS_NA);
+        const r = await view();
+        assert.ok(!r.notApplicable.includes("qualifications.experience"), "the record has a value: it is shown as is");
+        assert.ok(!r.notApplicable.includes("basic.height") && !r.notApplicable.includes("contact.address"));
+    });
+
+    test("a saved draft with N/A is not a submission: Admin sees nothing of it", async () => {
+        await prisma.candidateFormDraft.create({ data: { passportId: A.passportId, answers: { contact: { city: "N/A" } } } });
+        const r = await view();
+        assert.deepEqual([r.submitted, r.notApplicable], [null, []]);
+    });
+
+    test("fields that refuse N/A (select, date, number, yes/no, guardian, measurements) are rejected on submit, so they never appear", async () => {
+        const link = (await call(app(USERS.ADMIN), "POST", `/api/admin/candidates/${A.passportId}/form-share`)).body.url.split("#k=")[1];
+        const token = (await pub("/verify", { body: { linkSecret: link, passportNumber: A.passportId, nic: A.nic } })).body.token;
+        await pub("/form", { token, body: {} });
+        for (const [section, key] of [["basic", "sex"], ["basic", "birthDate"], ["basic", "weight"], ["basic", "drivingLicence"], ["basic", "bloodGroup"], ["measurements", "shirtSize"], ["guardian", "name"], ["passport", "expiryDate"]]) {
+            const body = answers();
+            body[section][key] = "N/A";
+            const res = await pub("/submit", { token, body: { answers: body, idempotencyKey: "key-0000000000000009" } });
+            assert.equal(res.status, 400, `${section}.${key} refuses N/A: ${JSON.stringify(res.body)}`);
+        }
     });
 });

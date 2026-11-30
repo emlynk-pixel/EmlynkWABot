@@ -1,5 +1,6 @@
-// Dry run of the Candidates tab Status order (candidateWorkflowStatus.js): how many candidates would
-// move from each previous Status to each new one, split by manually created vs sheet-imported.
+// Dry run of the workflow Status after Job Assigned (candidateWorkflowStatus.js): how many candidates would
+// move from each previous Status to each new one, split by manually created vs sheet-imported and by Work
+// Allocation view (UNALLOCATED / ALLOCATED / COMPLETED).
 //
 //   node scripts/auditWorkflowStatusTransition.mjs
 //
@@ -14,27 +15,66 @@
 import { pathToFileURL } from "node:url";
 
 import { WORKFLOW_STATUS_SELECT, candidateWorkflowSignals } from "../src/services/candidateService.js";
-import { deriveCandidateWorkflowStatus, isCandidateOutcome } from "../src/services/candidateWorkflowStatus.js";
+import { COMPLETED_OUTCOMES, deriveCandidateWorkflowStatus, isCandidateOutcome } from "../src/services/candidateWorkflowStatus.js";
 
 export const ACK_VARIABLE = "AUDIT_WORKFLOW_STATUS_ACK";
 export const ACK_VALUE = "READ_ONLY_DRY_RUN";
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const BATCH = 1000;
 
-// The Status ladder before the Candidates tab order, kept here only to compare with (same signals).
-export function previousWorkflowStatusCode(s) {
+// The Status ladder before the post-Job-Assigned statuses, frozen here only to compare with (same signals).
+export function previousWorkflowStatusCode(s = {}) {
     if (isCandidateOutcome(s.outcome)) return s.outcome;
     if (s.testResult === "FAIL") return "STOPPED_WITH_TEST";
     if (s.departed) return "DEPARTED";
     if (s.visaApproved) return "VISA_APPROVED";
+    const jobAssigned = s.testResult === "PASS" && Boolean(s.hasCurrentJob);
+    const detailsCollected = jobAssigned && Boolean(s.candidateDetailsCompleted);
+    const formDone = detailsCollected && Boolean(s.formSubmitted);
+    const detailsVerified = formDone && Boolean(s.additionalDetailsCompleted);
+    const documentsDone = detailsVerified && Boolean(s.documentSubmissionCompleted);
+    if (documentsDone && s.visaSubmitted) return "VISA_DOCUMENT_READY";
     if (s.visaSubmitted) return "VISA_SUBMITTED";
-    if (s.documentSubmissionCompleted) return "VISA_DOCUMENT_READY";
-    if (s.documentsVerified) return "DOCUMENTS_VERIFIED";
-    if (s.detailsVerified) return "DETAILS_VERIFIED";
-    if (s.formSubmitted) return "FORM_SUBMITTED";
-    if (s.hasCurrentJob) return "JOB_ASSIGNED";
+    if (documentsDone) return "DOCUMENTS_VERIFIED";
+    if (detailsVerified) return "CANDIDATE_DETAILS_VERIFIED";
+    if (formDone) return "FORM_SUBMITTED";
+    if (detailsCollected) return "CANDIDATE_DETAILS_COLLECTED";
+    if (jobAssigned) return "JOB_ASSIGNED";
     if (s.testResult === "PASS") return "TEST_PASSED";
     return "REGISTERED";
+}
+
+// The Work Allocation view of a row (workAllocationViewWhere): COMPLETED first, then by allocation.
+export function allocationViewOf(row) {
+    if (row.departedAt || COMPLETED_OUTCOMES.includes(row.outcome)) return "COMPLETED";
+    return row.allocation ? "ALLOCATED" : "UNALLOCATED";
+}
+
+const emptyGroup = () => ({ candidates: 0, changed: 0, transitions: {} });
+
+// Pure: entries [{ signals, imported, view }] -> { total, changed, manual, imported, views }. Codes and counts only.
+export function transitionReport(entries) {
+    const groups = { manual: emptyGroup(), imported: emptyGroup() };
+    const views = { UNALLOCATED: emptyGroup(), ALLOCATED: emptyGroup(), COMPLETED: emptyGroup() };
+    for (const { signals, imported, view } of entries) {
+        const before = previousWorkflowStatusCode(signals);
+        const after = deriveCandidateWorkflowStatus(signals).code;
+        const key = `${before} -> ${after}`;
+        for (const group of [groups[imported ? "imported" : "manual"], views[view]]) {
+            group.candidates += 1;
+            if (before !== after) group.changed += 1;
+            group.transitions[key] = (group.transitions[key] ?? 0) + 1;
+        }
+    }
+    for (const group of [...Object.values(groups), ...Object.values(views)]) {
+        group.transitions = Object.fromEntries(Object.entries(group.transitions).sort(([a], [b]) => a.localeCompare(b)));
+    }
+    return {
+        total: groups.manual.candidates + groups.imported.candidates,
+        changed: groups.manual.changed + groups.imported.changed,
+        ...groups,
+        views,
+    };
 }
 
 // Why the script must not run with this environment (null: it may). Never echoes the URL.
@@ -59,17 +99,15 @@ async function importedUniqueIds(tx) {
     return new Set(rows.map((row) => row.uniqueId));
 }
 
-// { total, changed, manual: { candidates, changed, transitions }, imported: { ... } } where transitions maps
-// "OLD -> NEW" to a count. Codes and counts only.
 export async function auditWorkflowStatusTransition(db) {
     return db.$transaction(async (tx) => {
         await tx.$executeRawUnsafe("SET TRANSACTION READ ONLY");
         const imported = await importedUniqueIds(tx);
-        const groups = { manual: { candidates: 0, changed: 0, transitions: {} }, imported: { candidates: 0, changed: 0, transitions: {} } };
+        const entries = [];
         let cursor;
         for (;;) {
             const rows = await tx.candidate.findMany({
-                select: WORKFLOW_STATUS_SELECT,
+                select: { ...WORKFLOW_STATUS_SELECT, allocation: { select: { analystId: true } } },
                 orderBy: { passportId: "asc" },
                 take: BATCH,
                 ...(cursor ? { cursor: { passportId: cursor }, skip: 1 } : {}),
@@ -77,26 +115,12 @@ export async function auditWorkflowStatusTransition(db) {
             if (!rows.length) break;
             const signals = await candidateWorkflowSignals(tx, rows);
             for (const row of rows) {
-                const values = signals.get(row.passportId);
-                const before = previousWorkflowStatusCode(values);
-                const after = deriveCandidateWorkflowStatus(values).code;
-                const group = groups[imported.has(row.uniqueId) ? "imported" : "manual"];
-                const key = `${before} -> ${after}`;
-                group.candidates += 1;
-                if (before !== after) group.changed += 1;
-                group.transitions[key] = (group.transitions[key] ?? 0) + 1;
+                entries.push({ signals: signals.get(row.passportId), imported: imported.has(row.uniqueId), view: allocationViewOf(row) });
             }
             cursor = rows.at(-1).passportId;
             if (rows.length < BATCH) break;
         }
-        for (const group of Object.values(groups)) {
-            group.transitions = Object.fromEntries(Object.entries(group.transitions).sort(([a], [b]) => a.localeCompare(b)));
-        }
-        return {
-            total: groups.manual.candidates + groups.imported.candidates,
-            changed: groups.manual.changed + groups.imported.changed,
-            ...groups,
-        };
+        return transitionReport(entries);
     }, { timeout: 300_000, maxWait: 30_000 });
 }
 

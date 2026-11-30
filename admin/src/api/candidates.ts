@@ -80,11 +80,12 @@ export type StageState = StageProgress & {
 // candidate data, never edited, never stored. VISA_NOT_GOING, CANCELLED and REJECTED are recorded final
 // outcomes (the import's VISA STATUS, or an Admin's final status) and outrank everything.
 export type WorkflowStatusCode =
-    | "REGISTERED" | "STOPPED_WITH_TEST" | "TEST_PASSED" | "JOB_ASSIGNED" | "CANDIDATE_DETAILS_COLLECTED" | "FORM_SUBMITTED" | "CANDIDATE_DETAILS_VERIFIED" | "ADDITIONAL_DETAILS_COLLECTED"
+    | "REGISTERED" | "STOPPED_WITH_TEST" | "TEST_PASSED" | "JOB_ASSIGNED" | "CANDIDATE_DETAILS_COLLECTED" | "FORM_SUBMITTED" | "CANDIDATE_DETAILS_VERIFIED" | "ADDITIONAL_DETAILS_COLLECTED" | "ADDITIONAL_DETAILS_VERIFIED"
     | "DETAILS_VERIFIED" | "DOCUMENTS_VERIFIED"
     | "VISA_DOCUMENT_READY" | "VISA_SUBMITTED" | "VISA_APPROVED" | "DEPARTED" | "VISA_NOT_GOING" | "CANCELLED" | "REJECTED";
-// While step 4 is partial, `group` is the main status (Candidate Details Verified) and `subStatus` the part
-// reached; `code` stays the flat code the ?workflowStatus= filter uses.
+// While the form progress is partial, `group` is the main status (Candidate Details Verified, or Documents
+// Verified once the Document submission stage is complete) and `subStatus` the part reached (Form Submitted /
+// Additional Details Collected); `code` stays the flat code the ?workflowStatus= filter uses.
 export type WorkflowStatus = {
     code: WorkflowStatusCode;
     label: string;
@@ -506,6 +507,8 @@ export type FormSubmission = {
     submitted: Record<string, string | null> | null;
     original: Record<string, string | null> | null;
     changed: string[];
+    // Fields the candidate answered "N/A" whose record value is empty (shown as "N/A", never written).
+    notApplicable?: string[];
     // Differences from the record that can be confirmed one field at a time.
     pending: PendingChange[];
     // Staff decisions already taken on this submission (a field with one is no longer pending).

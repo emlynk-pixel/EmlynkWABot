@@ -105,8 +105,12 @@ export function mergeRefreshed<T extends Record<string, unknown>>(current: T, pr
     return merged;
 }
 
+// The candidate's own "N/A" answer, shown as typed in every language (it is never translated).
+export const NOT_APPLICABLE_LABEL = "N/A";
+
 export function display(field: string, value: string | null): string {
     if (value === null || value === "") return "Not recorded";
+    if (value.trim().toUpperCase() === NOT_APPLICABLE_LABEL) return NOT_APPLICABLE_LABEL;
     if (field === "qualifications.englishKnowledge") return englishLevelLabel(value);
     const kind = CONFIRMABLE_LABELS[field]?.kind ?? "text";
     return kind === "date" ? formatDay(value) : kind === "code" ? humanize(value) : value;
@@ -116,6 +120,8 @@ type Action = "confirm" | "reject";
 type Context = {
     pending: ReadonlyMap<string, PendingChange>;
     rejected: ReadonlySet<string>;
+    // Fields the candidate answered "N/A" while the record is empty (not pending: nothing to accept).
+    notApplicable: ReadonlySet<string>;
     canConfirm: boolean;
     ask: (change: PendingChange, action: Action) => void;
     // Confirm All / Reject All: every pending change at once (one server transaction).
@@ -126,10 +132,11 @@ type Context = {
 };
 const SubmittedChanges = createContext<Context | null>(null);
 
-export function SubmittedChangesProvider({ pending, rejected = [], canConfirm, passportId, token, onConfirmed, focusField = null, children }: {
+export function SubmittedChangesProvider({ pending, rejected = [], notApplicable = [], canConfirm, passportId, token, onConfirmed, focusField = null, children }: {
     pending: readonly PendingChange[];
     // Fields whose candidate-submitted change staff already rejected.
     rejected?: readonly string[];
+    notApplicable?: readonly string[];
     canConfirm: boolean;
     passportId: string;
     token: string | null;
@@ -160,12 +167,13 @@ export function SubmittedChangesProvider({ pending, rejected = [], canConfirm, p
     const value = useMemo<Context>(() => ({
         pending: new Map(pending.map((change) => [change.field, change])),
         rejected: new Set(rejected),
+        notApplicable: new Set(notApplicable),
         canConfirm: canConfirm && Boolean(token),
         ask: (change, action) => { setError(null); setAsking({ change, action }); },
         askAll: (action) => { setError(null); setExcluded(new Set()); setAskingAll({ changes: pending, action }); },
         takeConfirmed,
         focusField,
-    }), [pending, rejected, canConfirm, token, takeConfirmed, focusField]);
+    }), [pending, rejected, notApplicable, canConfirm, token, takeConfirmed, focusField]);
 
     const close = () => { if (!busy) { setAsking(null); setAskingAll(null); setError(null); } };
     const reviewAll = async () => {
@@ -334,6 +342,9 @@ export function SubmittedHint({ field }: { field: string }) {
     const change = context?.pending.get(field);
     if (context && !change && context.rejected.has(field)) {
         return <p data-testid={`rejected-note-${field}`} className="mt-1 text-label-sm text-ink-muted">Candidate change rejected</p>;
+    }
+    if (context && !change && context.notApplicable.has(field)) {
+        return <p data-testid={`submitted-na-${field}`} className="mt-1 text-label-sm text-ink-muted">Candidate submitted: <strong className="font-semibold">{NOT_APPLICABLE_LABEL}</strong></p>;
     }
     if (!context || !change) return null;
     const label = CONFIRMABLE_LABELS[field]?.label ?? field;

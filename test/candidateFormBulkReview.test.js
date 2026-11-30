@@ -10,6 +10,7 @@ import { noRateLimit } from "./helpers/fakeAdminDb.js";
 import { createAdminRouter } from "../src/routes/admin.js";
 import { createPublicCandidateDetailsRouter, PUBLIC_CANDIDATE_DETAILS_PATH } from "../src/routes/publicCandidateDetails.js";
 import { errorHandler } from "../src/middleware/errorHandler.js";
+import { BULK_REVIEW_TX_OPTIONS, confirmAllFormFields, rejectAllFormFields } from "../src/services/candidateFormFieldConfirmService.js";
 
 const SECRET = "test-candidate-form-secret-0123456789-abcdefghijklmnop";
 const ORIGIN = "https://candidate-form.example.test";
@@ -286,6 +287,37 @@ describe("Reject All (BULK-007 .. 009)", () => {
         const shoe = audits.find((a) => a.reason.includes("measurements.shoeSize"));
         assert.deepEqual(JSON.parse(shoe.newValue), { field: "measurements.shoeSize", currentValue: "9", rejectedSubmittedValue: "42" });
     });
+});
+
+describe("Transaction options (P2028 regression)", () => {
+    // Many pending fields -> 3 sequential statements each in ONE transaction: Prisma's default 5 s
+    // interactive-transaction timeout expired on the remote database (P2028 on the AuditLog write).
+    const recording = () => {
+        const options = [];
+        const db = new Proxy(prisma, {
+            get(target, prop) {
+                if (prop === "$transaction") return (fn, opts) => { options.push(opts); return target.$transaction(fn, opts); };
+                const value = Reflect.get(target, prop);
+                return typeof value === "function" ? value.bind(target) : value;
+            },
+        });
+        return { db, options };
+    };
+    for (const [name, review, decision] of [["Confirm All", confirmAllFormFields, "CONFIRMED"], ["Reject All", rejectAllFormFields, "REJECTED"]]) {
+        test(`${name} runs in one transaction with BULK_REVIEW_TX_OPTIONS and writes one review row and one audit entry per field`, async () => {
+            assert.deepEqual(BULK_REVIEW_TX_OPTIONS, { maxWait: 10000, timeout: 30000 });
+            await prisma.candidateAdditionalDetails.create({ data: CONFLICTING_DETAILS });
+            await submitForm();
+            const pending = (await view()).body.pending;
+            assert.ok(pending.length > 10);
+            const { db, options } = recording();
+            const result = await review({ db, actor: USERS.OWNER, passportId: A.passportId, changes: seenBody(pending).changes });
+            assert.deepEqual(options, [BULK_REVIEW_TX_OPTIONS]);
+            assert.equal(result.decided.length, pending.length);
+            assert.ok(Object.values(await reviews()).every((status) => status === decision));
+            assert.equal((await decisionAudits()).length, pending.length);
+        });
+    }
 });
 
 describe("RBAC and request shape (BULK-010 .. 012)", () => {

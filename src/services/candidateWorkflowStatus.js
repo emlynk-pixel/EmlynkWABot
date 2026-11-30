@@ -13,22 +13,38 @@
 //   3. the sheet-driven states, highest first, each on its own signal (no earlier step needed):
 //        DEPARTED            candidate.departed_at (import "Departed", or an Admin on the candidate page)
 //        VISA_APPROVED       the Visa approval stage is completed (import "Got Visa", or completed by hand)
-//   4. the Candidates tab flow, strictly gated: a step counts only when every earlier step holds.
+//   4. the Candidates tab flow, gated up to Job Assigned: a step counts only when every earlier step holds.
 //        1 REGISTERED                  otherwise
 //        2 TEST_PASSED                 the saved Test details result is PASS
 //        3 JOB_ASSIGNED                an active job assignment
-//        4 CANDIDATE_DETAILS_VERIFIED  all three sub-steps below, in order (a contiguous prefix counts):
-//            CANDIDATE_DETAILS_COLLECTED   the Candidate details stage is complete
-//            FORM_SUBMITTED                the candidate submitted the Candidate Form
-//            ADDITIONAL_DETAILS_COLLECTED  every Additional details field is filled (additionalDetailsCompletion.js)
-//        5 DOCUMENTS_VERIFIED          the Document submission stage is complete
-//        6 VISA_DOCUMENT_READY         the Visa submission stage is complete
-//      VISA_SUBMITTED (import "Submit", or completed by hand) keeps its old meaning: the Visa submission
-//      stage is complete. It is shown whenever that holds but steps 1-5 do not all hold (a sheet-imported
-//      candidate without the Candidates tab data), so it outranks steps 1-5 exactly as before; with steps
-//      1-5 all holding the same stage is step 6 instead.
-// DETAILS_VERIFIED is no longer derived (the manual Verify details action no longer moves the Status);
-// the code and label are kept so old links and saved filters stay valid.
+//      then three INDEPENDENT stages, each counted on its own once Job Assigned holds (none gates another):
+//      Candidate details, Document submission, Additional details. The first that holds:
+//        VISA_DOCUMENT_READY           Document submission, Additional details and Visa submission all complete
+//                                      (Candidate details and the Candidate Form are not needed)
+//        VISA_SUBMITTED                (see below)
+//        otherwise the stage completed LAST, by the approximate times: Document submission = documentSubmissionAt,
+//        Additional details = additionalDetailsAt, Candidate details has no stored time (treated as the oldest). A
+//        tie or a missing time falls back in this order: ADDITIONAL_DETAILS_VERIFIED, DOCUMENTS_VERIFIED,
+//        CANDIDATE_DETAILS_VERIFIED. So:
+//          Documents and Additional details both complete: DOCUMENTS_VERIFIED only when documentSubmissionAt is
+//            strictly later than additionalDetailsAt, else ADDITIONAL_DETAILS_VERIFIED
+//          ADDITIONAL_DETAILS_VERIFIED   every Additional details field is filled (additionalDetailsCompletion.js)
+//          DOCUMENTS_VERIFIED            the Document submission stage is complete (Additional details not)
+//          CANDIDATE_DETAILS_VERIFIED    the Candidate details stage alone
+//        JOB_ASSIGNED                  none of the three complete (the form progress is not shown here)
+//      Sub-statuses: while Additional details are NOT complete and Documents Verified or Candidate Details Verified
+//      is shown, a submitted Candidate Form is shown inside it: ADDITIONAL_DETAILS_COLLECTED (form submitted and
+//      Additional details started) or FORM_SUBMITTED, with `group` the status shown (Documents Verified when the
+//      Document submission stage is complete, otherwise Candidate Details Verified). `code` / `label` stay the flat
+//      sub-status (what the ?workflowStatus= filter matches), so a filter on FORM_SUBMITTED or
+//      ADDITIONAL_DETAILS_COLLECTED matches both groups, and a filter on DOCUMENTS_VERIFIED does not match a
+//      candidate shown as Documents Verified · <sub-status>.
+//      VISA_SUBMITTED (import "Submit", or completed by hand): the Visa submission stage is complete and NONE of
+//      Candidate details, Document submission, Additional details counts as complete (all three are read only
+//      after Job Assigned, so a sheet-imported "Submit" candidate without a PASS and a Job stays Visa Submitted).
+//      With any of them complete, the status above shows, so Visa submission never skips a step.
+// CANDIDATE_DETAILS_COLLECTED and DETAILS_VERIFIED are no longer derived; the codes and labels are kept so
+// old links and saved filters stay valid.
 // Docs/20-candidate-management.md §4.0 has the signals.
 
 export const WORKFLOW_STATUS = Object.freeze({
@@ -49,6 +65,7 @@ export const WORKFLOW_STATUS = Object.freeze({
     CANDIDATE_DETAILS_COLLECTED: "CANDIDATE_DETAILS_COLLECTED",
     ADDITIONAL_DETAILS_COLLECTED: "ADDITIONAL_DETAILS_COLLECTED",
     CANDIDATE_DETAILS_VERIFIED: "CANDIDATE_DETAILS_VERIFIED",
+    ADDITIONAL_DETAILS_VERIFIED: "ADDITIONAL_DETAILS_VERIFIED",
 });
 
 export const WORKFLOW_STATUS_LABELS = Object.freeze({
@@ -69,13 +86,14 @@ export const WORKFLOW_STATUS_LABELS = Object.freeze({
     CANDIDATE_DETAILS_COLLECTED: "Candidate Details Collected",
     ADDITIONAL_DETAILS_COLLECTED: "Additional Details Collected",
     CANDIDATE_DETAILS_VERIFIED: "Candidate Details Verified",
+    ADDITIONAL_DETAILS_VERIFIED: "Additional Details Verified",
 });
 
-// Step 4's sub-statuses, in order. While step 4 is partial the Status is the sub-step reached (its own
-// code and label) and carries `group` (step 4 itself) and `subStatus` (that sub-step). Reaching the last
-// one completes step 4, so ADDITIONAL_DETAILS_COLLECTED is a sub-step label, never the Status itself.
+// The sub-statuses of Candidate Details Verified (and of Documents Verified), in order. The Status is then the
+// sub-status (its own code and label, what filters match) and carries `group` (the status it belongs to:
+// Candidate Details Verified or Documents Verified) and `subStatus`.
 export const CANDIDATE_DETAILS_SUB_STATUSES = Object.freeze([
-    WORKFLOW_STATUS.CANDIDATE_DETAILS_COLLECTED, WORKFLOW_STATUS.FORM_SUBMITTED, WORKFLOW_STATUS.ADDITIONAL_DETAILS_COLLECTED,
+    WORKFLOW_STATUS.FORM_SUBMITTED, WORKFLOW_STATUS.ADDITIONAL_DETAILS_COLLECTED,
 ]);
 
 // The final outcomes a candidate can have recorded (candidate.outcome; the database CHECK holds the
@@ -95,24 +113,34 @@ export const completedPlacementWhere = () => ({ OR: [{ outcome: { in: [...COMPLE
 export const notCompletedPlacementWhere = () => ({ departedAt: null, OR: [{ outcome: null }, { outcome: { notIn: [...COMPLETED_OUTCOMES] } }] });
 
 const status = (code) => ({ code, label: WORKFLOW_STATUS_LABELS[code] });
-// A partial step 4: its own code and label (what filters match), plus the step it belongs to.
-const subStatus = (code) => ({ ...status(code), group: status(WORKFLOW_STATUS.CANDIDATE_DETAILS_VERIFIED), subStatus: status(code) });
+// A sub-status: its own code and label (what filters match), plus the status it belongs to (groupCode).
+const subStatus = (groupCode, code) => ({ ...status(code), group: status(groupCode), subStatus: status(code) });
 
-// signals (plain booleans / the saved test result / the recorded outcome, gathered by candidateService):
+// A Date, ISO string or ms as ms; null when missing or invalid.
+const timeOf = (value) => {
+    const time = value === null || value === undefined ? NaN : new Date(value).getTime();
+    return Number.isNaN(time) ? null : time;
+};
+
+// signals (plain booleans / the saved test result / the recorded outcome / two times, gathered by candidateService):
 //   outcome             candidate.outcome (VISA_NOT_GOING | CANCELLED | REJECTED) or null
 //   testResult          the saved TEST_DETAILS result ("PASS" | "FAIL" | null)
 //   hasCurrentJob       an active job_candidate on a PROCESSING job
 //   candidateDetailsCompleted     the Candidate details stage is complete (automaticStageMissing)
 //   formSubmitted       the Candidate Form was submitted (candidate_form_access.status = SUBMITTED)
 //   additionalDetailsCompleted    every Additional details field is filled (additionalDetailsCompletion.js)
+//   additionalDetailsStarted      an Additional details row with at least one field filled
+//   additionalDetailsAt           candidate_additional_details.updated_date, or null
 //   documentSubmissionCompleted   the Document submission stage is complete (every required document on record)
+//   documentSubmissionAt          the latest created_date of the documents that count for it, or null
 //   visaSubmitted       the Visa submission stage is completed
 //   visaApproved        the Visa approval stage is completed
 //   departed            candidate.departed_at is set
 // detailsVerified / documentsVerified (the manual verifications) may be passed and are ignored.
 export function deriveCandidateWorkflowStatus({
     outcome = null, testResult = null, hasCurrentJob = false, candidateDetailsCompleted = false, formSubmitted = false,
-    additionalDetailsCompleted = false, documentSubmissionCompleted = false, visaSubmitted = false, visaApproved = false, departed = false,
+    additionalDetailsCompleted = false, additionalDetailsStarted = false, additionalDetailsAt = null,
+    documentSubmissionCompleted = false, documentSubmissionAt = null, visaSubmitted = false, visaApproved = false, departed = false,
 } = {}) {
     if (isCandidateOutcome(outcome)) return status(WORKFLOW_STATUS[outcome]);
     if (testResult === "FAIL") return status(WORKFLOW_STATUS.STOPPED_WITH_TEST);
@@ -121,17 +149,29 @@ export function deriveCandidateWorkflowStatus({
 
     const testPassed = testResult === "PASS";
     const jobAssigned = testPassed && hasCurrentJob;
-    const detailsCollected = jobAssigned && candidateDetailsCompleted;
-    const formDone = detailsCollected && formSubmitted;
-    const detailsVerified = formDone && additionalDetailsCompleted;
-    const documentsDone = detailsVerified && documentSubmissionCompleted;
+    // The three stages after Job Assigned, each on its own (no stage gates another).
+    const detailsDone = jobAssigned && candidateDetailsCompleted;
+    const documentsDone = jobAssigned && documentSubmissionCompleted;
+    const additionalDone = jobAssigned && additionalDetailsCompleted;
 
-    if (documentsDone && visaSubmitted) return status(WORKFLOW_STATUS.VISA_DOCUMENT_READY);
-    if (visaSubmitted) return status(WORKFLOW_STATUS.VISA_SUBMITTED);
-    if (documentsDone) return status(WORKFLOW_STATUS.DOCUMENTS_VERIFIED);
-    if (detailsVerified) return status(WORKFLOW_STATUS.CANDIDATE_DETAILS_VERIFIED);
-    if (formDone) return subStatus(WORKFLOW_STATUS.FORM_SUBMITTED);
-    if (detailsCollected) return subStatus(WORKFLOW_STATUS.CANDIDATE_DETAILS_COLLECTED);
+    if (documentsDone && additionalDone && visaSubmitted) return status(WORKFLOW_STATUS.VISA_DOCUMENT_READY);
+    // Visa submission with none of the three stages complete: Visa Submitted.
+    if (visaSubmitted && !detailsDone && !documentsDone && !additionalDone) return status(WORKFLOW_STATUS.VISA_SUBMITTED);
+    // The stage completed last. Candidate details has no stored time (the oldest), so it shows only alone;
+    // Documents vs Additional details by their times, a tie or a missing time is Additional Details Verified.
+    if (documentsDone && additionalDone) {
+        const documentsAt = timeOf(documentSubmissionAt);
+        const additionalAt = timeOf(additionalDetailsAt);
+        const documentsLast = documentsAt !== null && additionalAt !== null && documentsAt > additionalAt;
+        return status(documentsLast ? WORKFLOW_STATUS.DOCUMENTS_VERIFIED : WORKFLOW_STATUS.ADDITIONAL_DETAILS_VERIFIED);
+    }
+    if (additionalDone) return status(WORKFLOW_STATUS.ADDITIONAL_DETAILS_VERIFIED);
+    // Additional details not complete: the form progress is a sub-status of the status shown (Documents
+    // Verified, else Candidate Details Verified). With neither complete it stays plain Job Assigned.
+    const shown = documentsDone ? WORKFLOW_STATUS.DOCUMENTS_VERIFIED : detailsDone ? WORKFLOW_STATUS.CANDIDATE_DETAILS_VERIFIED : null;
+    if (shown && formSubmitted && additionalDetailsStarted) return subStatus(shown, WORKFLOW_STATUS.ADDITIONAL_DETAILS_COLLECTED);
+    if (shown && formSubmitted) return subStatus(shown, WORKFLOW_STATUS.FORM_SUBMITTED);
+    if (shown) return status(shown);
     if (jobAssigned) return status(WORKFLOW_STATUS.JOB_ASSIGNED);
     if (testPassed) return status(WORKFLOW_STATUS.TEST_PASSED);
     return status(WORKFLOW_STATUS.REGISTERED);

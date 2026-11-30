@@ -45,3 +45,10 @@ export function additionalDetailsComplete(details) {
     ];
     return required.every((field) => filled(details[field]));
 }
+
+// At least one field the rule reads is filled (staff entry, an import or the Candidate Form's auto-fill).
+// Backend only: the workflow Status's Additional Details Collected.
+export function additionalDetailsStarted(details) {
+    if (!details) return false;
+    return Object.keys(ADDITIONAL_DETAILS_COMPLETION_SELECT).some((field) => filled(details[field]));
+}

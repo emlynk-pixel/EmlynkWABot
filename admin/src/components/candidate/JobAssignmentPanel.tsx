@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { ApiError } from "../../api/client";
 import { activeJobsOf, getCandidate, type CandidateDetails, type JobAssignments } from "../../api/candidates";
-import { addCandidateToJob, listJobs, type CandidateJobAssignment, type JobListItem } from "../../api/jobs";
+import { addCandidateToJob, listJobs, type CandidateJobAssignment, type JobListItem, type JobTypeRef } from "../../api/jobs";
 import { useAdminResource } from "../../api/useAdminResource";
 import { canAssignJobFromCandidatePage, canManageCandidates, canManageJobs, canViewJobs, useAuth } from "../../auth/AuthProvider";
 import { ActionDialog, DialogError, primaryButton, secondaryButton } from "../Dialog";
@@ -22,6 +22,10 @@ import { filterControl } from "../ui";
 // Only a candidate whose Test result is PASS can be assigned (the server also
 // refuses others with CANDIDATE_TEST_NOT_PASSED), so the button stays disabled until then.
 
+// The job's (primary) Job type. The server sends jobType null for a job without one
+// (jobAssignmentReader.js jobSummaryView), as the Jobs list already allows.
+const jobTypeName = (job: { jobType: JobTypeRef | null; jobTypes?: JobTypeRef[] }) => job.jobType?.name ?? job.jobTypes?.[0]?.name ?? "—";
+
 function JobLine({ job, historic = false, onSuffixSaved }: { job: CandidateJobAssignment; historic?: boolean; onSuffixSaved?: () => void }) {
     const { user } = useAuth();
     const code = canViewJobs(user) ? <Link to={`/jobs/${job.jobId}`} className="font-medium text-primary hover:underline">{job.jobCode}</Link> : <span className="font-medium">{job.jobCode}</span>;
@@ -29,7 +33,7 @@ function JobLine({ job, historic = false, onSuffixSaved }: { job: CandidateJobAs
         <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <Detail label="Internal job code">{code}</Detail>
             <Detail label="Client Job ID">{job.companyJobId ?? <span className="text-ink-muted">Not assigned</span>}</Detail>
-            <Detail label="Job type">{job.jobType.name}</Detail>
+            <Detail label="Job type">{jobTypeName(job)}</Detail>
             <Detail label="Client">{job.client.name}</Detail>
             <Detail label="Responsible agent">{job.responsibleAgent.name}</Detail>
             {!historic && <Detail label="Status"><JobStatusBadge status={job.status} /></Detail>}
@@ -169,7 +173,7 @@ function AssignToJobDialog({ token, candidate, assignedJobIds = [], onClose, onA
                                 <li key={job.jobId} className="flex items-center justify-between gap-3 px-3 py-2">
                                     <div className="min-w-0 text-body-sm">
                                         <p className="font-medium text-ink">{job.jobCode} <span className="font-normal text-ink-muted">· Client Job ID: {job.companyJobId ?? NO_COMPANY_JOB_ID}</span></p>
-                                        <p className="text-ink-soft">{job.client.name} · {job.jobType.name}</p>
+                                        <p className="text-ink-soft">{job.client.name} · {jobTypeName(job)}</p>
                                         <p className="text-label-sm text-ink-muted">{job.countryCode} · {job.responsibleAgent.name} · {job.candidateCount} candidate{job.candidateCount === 1 ? "" : "s"}</p>
                                     </div>
                                     {assignedJobIds.includes(job.jobId)
@@ -194,7 +198,7 @@ function AssignToJobDialog({ token, candidate, assignedJobIds = [], onClose, onA
             ) : (
                 <>
                     <p className="text-body-sm text-ink-soft">
-                        Assign <strong>{name}</strong> to <strong>{chosen.jobCode}</strong> ({chosen.client.name}, {chosen.jobType.name})?
+                        Assign <strong>{name}</strong> to <strong>{chosen.jobCode}</strong> ({chosen.client.name}, {jobTypeName(chosen)})?
                     </p>
                     <DialogError message={error} />
                     <div className="mt-4 flex justify-end gap-2">
