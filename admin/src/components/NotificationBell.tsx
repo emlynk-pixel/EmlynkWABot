@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { useAuth } from "../auth/AuthProvider";
+import { ApiError } from "../api/client";
 import { getUnreadCount, listNotifications, markNotificationRead, type AdminNotification } from "../api/notifications";
 import { NO_ACCESS_MESSAGE, notificationTarget, type NotificationNavState } from "../notifications/targets";
 import { Icon } from "./Icon";
@@ -12,6 +13,9 @@ import { Icon } from "./Icon";
 // the panel open with a short message.
 
 const POLL_MS = 30_000;
+const LOAD_ERROR_MESSAGE = "Could not load notifications. Please try again.";
+// The list's error text: the calm access message for the access check's temporary 503, else the usual one.
+const loadErrorMessage = (caught: unknown) => (caught instanceof ApiError && caught.isAccessUnavailable ? caught.message : LOAD_ERROR_MESSAGE);
 const dateFormat = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Colombo", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 
 function formatWhen(iso: string): string {
@@ -29,7 +33,7 @@ export function NotificationBell() {
     const [unreadCount, setUnreadCount] = useState(0);
     const [loading, setLoading] = useState(false);
     const [loadingMore, setLoadingMore] = useState(false);
-    const [error, setError] = useState(false);
+    const [error, setError] = useState<string | null>(null);
     const dropdownRef = useRef<HTMLDivElement>(null);
     const countRef = useRef(0);
     const openRef = useRef(false);
@@ -45,7 +49,7 @@ export function NotificationBell() {
     const loadList = useCallback(async (signal?: AbortSignal) => {
         if (!token) return;
         setLoading(true);
-        setError(false);
+        setError(null);
         try {
             const page = await listNotifications(token, { limit: 30 }, signal);
             // Presentation only: a refresh while the panel is open that brings ids not seen before is a
@@ -60,7 +64,7 @@ export function NotificationBell() {
             setNextCursor(page.nextCursor);
             setUnreadCount(page.unreadCount);
         } catch (e) {
-            if ((e as Error)?.name !== "AbortError") setError(true);
+            if ((e as Error)?.name !== "AbortError") setError(loadErrorMessage(e));
         } finally {
             setLoading(false);
         }
@@ -74,7 +78,8 @@ export function NotificationBell() {
             setUnreadCount(next);
             if (increased && openRef.current) void loadList();
         } catch {
-            // A failed poll keeps the last count; the next tick retries.
+            // A failed poll (including the access check's temporary 503) keeps the last count, quietly:
+            // no message and no sign-out; the next tick retries.
         }
     }, [token, loadList]);
 
@@ -128,8 +133,8 @@ export function NotificationBell() {
             });
             setNextCursor(page.nextCursor);
             setUnreadCount(page.unreadCount);
-        } catch {
-            setError(true);
+        } catch (e) {
+            setError(loadErrorMessage(e));
         } finally {
             setLoadingMore(false);
         }
@@ -202,7 +207,7 @@ export function NotificationBell() {
                             </div>
                         ) : error && items.length === 0 ? (
                             <div role="alert" className="flex h-32 items-center justify-center px-4 text-center text-body-sm text-critical">
-                                Could not load notifications. Please try again.
+                                {error}
                             </div>
                         ) : items.length === 0 ? (
                             <div className="flex h-32 items-center justify-center text-body-sm text-ink-subtle">
@@ -245,7 +250,7 @@ export function NotificationBell() {
                                     })}
                                 </ul>
                                 {error && (
-                                    <p role="alert" className="px-4 py-2 text-center text-body-sm text-critical">Could not load notifications. Please try again.</p>
+                                    <p role="alert" className="px-4 py-2 text-center text-body-sm text-critical">{error}</p>
                                 )}
                                 {nextCursor && (
                                     <div className="border-t border-border p-2 text-center">

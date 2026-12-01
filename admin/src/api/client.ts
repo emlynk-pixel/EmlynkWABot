@@ -19,16 +19,53 @@ function authorizationToken(token?: string): string | null {
 // validation), so a form can mark the fields to fix.
 export type FieldError = { field: string; message: string };
 
+// 503 ACCESS_UNAVAILABLE: the backend's permission gate could not determine access right now
+// (src/middleware: temporary, never a denial). Not a sign-out and not a generic failure; the
+// texts below are what every screen shows for it.
+export const ACCESS_UNAVAILABLE_CODE = "ACCESS_UNAVAILABLE";
+export const ACCESS_UNAVAILABLE_MESSAGE = "Access check temporarily unavailable. Please try again in a moment.";
+export const ACCESS_RETRYING_MESSAGE = "Access check temporarily unavailable, retrying…";
+// Automatic retry of a READ only (a write is never repeated silently): this many retries, then the
+// message stays with a manual retry.
+export const ACCESS_AUTO_RETRIES = 3;
+export const ACCESS_RETRY_DEFAULT_SECONDS = 5;
+export const ACCESS_RETRY_MIN_SECONDS = 1;
+export const ACCESS_RETRY_MAX_SECONDS = 30;
+
+// Retry-After: delay-seconds (a non-negative integer) or an HTTP date. Anything else -> undefined.
+export function parseRetryAfter(value: string | null | undefined, now: number = Date.now()): number | undefined {
+    if (typeof value !== "string") return undefined;
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.length > 64) return undefined;
+    if (/^\d+$/.test(trimmed)) {
+        const seconds = Number(trimmed);
+        return Number.isSafeInteger(seconds) ? seconds : undefined;
+    }
+    // An HTTP date always names a weekday and a GMT time; a bare number or other text is not one.
+    if (!/^[A-Za-z]{3},\s/.test(trimmed)) return undefined;
+    const at = Date.parse(trimmed);
+    if (Number.isNaN(at)) return undefined;
+    return Math.max(0, Math.ceil((at - now) / 1000));
+}
+
+// The delay before an automatic read retry: Retry-After when usable, else 5 s, clamped to 1-30 s.
+export function accessRetryDelaySeconds(retryAfterSeconds: number | undefined): number {
+    const seconds = typeof retryAfterSeconds === "number" && Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : ACCESS_RETRY_DEFAULT_SECONDS;
+    return Math.min(ACCESS_RETRY_MAX_SECONDS, Math.max(ACCESS_RETRY_MIN_SECONDS, seconds));
+}
+
 export class ApiError extends Error {
     readonly status: number;
     readonly resetTime?: Date;
     readonly fieldErrors: FieldError[];
-    // A 409 of the import API: a machine code (e.g. IMPORT_ALREADY_ACTIVE) and the details to act on it
-    // (import id, committed chunks); undefined elsewhere.
+    // A machine code from the server (e.g. IMPORT_ALREADY_ACTIVE on a 409, ACCESS_UNAVAILABLE on a 503)
+    // and, for the import API, the details to act on it (import id, committed chunks); undefined elsewhere.
     readonly code?: string;
     readonly details?: Record<string, unknown>;
+    // Retry-After in seconds as sent by the server (unclamped); undefined when absent or invalid.
+    readonly retryAfterSeconds?: number;
 
-    constructor(status: number, message: string, resetTime?: Date, fieldErrors: FieldError[] = [], code?: string, details?: Record<string, unknown>) {
+    constructor(status: number, message: string, resetTime?: Date, fieldErrors: FieldError[] = [], code?: string, details?: Record<string, unknown>, retryAfterSeconds?: number) {
         super(message);
         this.name = "ApiError";
         this.status = status;
@@ -36,6 +73,17 @@ export class ApiError extends Error {
         this.fieldErrors = fieldErrors;
         this.code = code;
         this.details = details;
+        this.retryAfterSeconds = retryAfterSeconds;
+    }
+
+    // The permission gate's temporary 503: retry later; never sign out.
+    get isAccessUnavailable(): boolean {
+        return this.status === 503 && this.code === ACCESS_UNAVAILABLE_CODE;
+    }
+
+    // The same error with another message (e.g. the "retrying" text while a read retries).
+    withMessage(message: string): ApiError {
+        return new ApiError(this.status, message, this.resetTime, this.fieldErrors, this.code, this.details, this.retryAfterSeconds);
     }
 }
 
@@ -49,6 +97,14 @@ type RequestOptions = {
 };
 
 const FALLBACK_MESSAGE = "Something went wrong. Please try again.";
+
+// The message an error response shows: the server's own for 4xx and 502, a generic one for other 5xx,
+// and the calm access text for the permission gate's 503 ACCESS_UNAVAILABLE.
+function errorMessageFor(status: number, data: ErrorData, fallbackFor5xx: (status: number) => boolean = (s) => s >= 500 && s !== 502): string {
+    if (status === 503 && data.code === ACCESS_UNAVAILABLE_CODE) return ACCESS_UNAVAILABLE_MESSAGE;
+    return fallbackFor5xx(status) ? FALLBACK_MESSAGE : data.message ?? FALLBACK_MESSAGE;
+}
+const retryAfterOf = (response: Response): number | undefined => parseRetryAfter(response.headers?.get?.("Retry-After") ?? null);
 
 type ErrorData = { message: string | null; resetTime?: string; fieldErrors?: FieldError[]; code?: string; details?: Record<string, unknown> };
 const isFieldError = (value: unknown): value is FieldError =>
@@ -98,8 +154,8 @@ export async function apiRequest<T>(path: string, { method = "GET", body, signal
 
     if (!response.ok) {
         const data = await readErrorData(response);
-        const message = response.status >= 500 && response.status !== 502 ? FALLBACK_MESSAGE : data.message ?? FALLBACK_MESSAGE;
-        throw new ApiError(response.status, message, data.resetTime ? new Date(data.resetTime) : undefined, response.status === 400 ? data.fieldErrors : [], data.code, data.details);
+        const message = errorMessageFor(response.status, data);
+        throw new ApiError(response.status, message, data.resetTime ? new Date(data.resetTime) : undefined, response.status === 400 ? data.fieldErrors : [], data.code, data.details, retryAfterOf(response));
     }
 
     return (await response.json()) as T;
@@ -142,8 +198,8 @@ export async function apiPostForFile(path: string, body: unknown, { signal, toke
     }
     if (!response.ok) {
         const data = await readErrorData(response);
-        const message = response.status >= 500 && response.status !== 502 ? FALLBACK_MESSAGE : data.message ?? FALLBACK_MESSAGE;
-        throw new ApiError(response.status, message, data.resetTime ? new Date(data.resetTime) : undefined);
+        const message = errorMessageFor(response.status, data);
+        throw new ApiError(response.status, message, data.resetTime ? new Date(data.resetTime) : undefined, [], data.code === ACCESS_UNAVAILABLE_CODE ? data.code : undefined, undefined, retryAfterOf(response));
     }
     return { blob: await response.blob(), filename: filenameFromDisposition(response.headers.get("Content-Disposition")) };
 }
@@ -164,8 +220,8 @@ export async function apiGetForFile(path: string, { signal, token }: Pick<Reques
     }
     if (!response.ok) {
         const data = await readErrorData(response);
-        const message = response.status >= 500 && response.status !== 502 ? FALLBACK_MESSAGE : data.message ?? FALLBACK_MESSAGE;
-        throw new ApiError(response.status, message, data.resetTime ? new Date(data.resetTime) : undefined, [], data.code);
+        const message = errorMessageFor(response.status, data);
+        throw new ApiError(response.status, message, data.resetTime ? new Date(data.resetTime) : undefined, [], data.code, undefined, retryAfterOf(response));
     }
     return { blob: await response.blob(), filename: filenameFromDisposition(response.headers.get("Content-Disposition")) };
 }
@@ -205,8 +261,8 @@ export async function apiRequestBlob(path: string, { signal, token }: Pick<Reque
     }
     if (!response.ok) {
         const data = await readErrorData(response);
-        const message = response.status >= 500 ? FALLBACK_MESSAGE : data.message ?? FALLBACK_MESSAGE;
-        throw new ApiError(response.status, message, data.resetTime ? new Date(data.resetTime) : undefined);
+        const message = errorMessageFor(response.status, data, (s) => s >= 500);
+        throw new ApiError(response.status, message, data.resetTime ? new Date(data.resetTime) : undefined, [], data.code === ACCESS_UNAVAILABLE_CODE ? data.code : undefined, undefined, retryAfterOf(response));
     }
     return response.blob();
 }

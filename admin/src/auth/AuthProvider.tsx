@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { fetchCurrentUser, type AppUser } from "../api/auth";
-import { ApiError, setApiAccessToken } from "../api/client";
+import { ACCESS_AUTO_RETRIES, ACCESS_UNAVAILABLE_MESSAGE, accessRetryDelaySeconds, ApiError, setApiAccessToken } from "../api/client";
 import { clearRememberedFilters } from "../hooks/rememberedFiltersStorage";
 import { clearRememberChoice, endSessionIfBrowserWasClosed, getAuthClient, setRememberChoice, SupabaseConfigError } from "./supabaseClient";
 
@@ -48,6 +48,17 @@ function signInError(error: { status?: number; code?: string }): ApiError {
     return new ApiError(error.status ?? 0, FALLBACK_MESSAGE);
 }
 
+// Resolves after `ms`, or rejects with an AbortError when `signal` aborts first.
+function waitFor(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+        const abortError = () => Object.assign(new Error("Aborted"), { name: "AbortError" });
+        if (signal.aborted) return reject(abortError());
+        const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, ms);
+        const onAbort = () => { clearTimeout(timer); reject(abortError()); };
+        signal.addEventListener("abort", onAbort, { once: true });
+    });
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
     const [state, setState] = useState<AuthState>(CHECKING);
     const stateRef = useRef(state);
@@ -68,8 +79,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // accepts the session -> drop it here too. 403: a genuine session without
     // an ACTIVE application user (e.g. an invitation not completed yet), or one
     // whose role is no longer supported -> not signed in to the app; the
-    // Supabase session is kept for the setup page. Anything else (backend
-    // unreachable): not signed in, try again.
+    // Supabase session is kept for the setup page. A 503 ACCESS_UNAVAILABLE (the
+    // backend's temporary access check; /auth/me is not expected to send it) is
+    // rethrown: it never ends a session, the caller decides. Anything else
+    // (backend unreachable): not signed in, try again.
     const loadUser = useCallback(async (session: Session | null, signal?: AbortSignal): Promise<AuthState> => {
         if (!session) return anonymous();
         try {
@@ -77,6 +90,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             return { status: "authenticated", user, token: session.access_token, notice: null };
         } catch (error) {
             if ((error as Error)?.name === "AbortError") throw error;
+            if (error instanceof ApiError && error.isAccessUnavailable) throw error;
             if (error instanceof ApiError && error.status === 401) {
                 await getAuthClient().signOut({ scope: "local" }).catch(() => {});
                 return anonymous();
@@ -87,6 +101,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             return anonymous(error instanceof ApiError ? error.message : FALLBACK_MESSAGE);
         }
     }, []);
+
+    // The start-up profile load: a 503 ACCESS_UNAVAILABLE is retried (still "checking", the Supabase
+    // session untouched) after Retry-After, a few times; if it persists, the same outcome as an
+    // unreachable backend, with the access message (the Supabase session is kept, a reload restores it).
+    const loadUserAtStartup = useCallback(async (session: Session | null, signal: AbortSignal): Promise<AuthState> => {
+        for (let retries = 0; ; retries += 1) {
+            try {
+                return await loadUser(session, signal);
+            } catch (error) {
+                if (!(error instanceof ApiError && error.isAccessUnavailable)) throw error;
+                if (retries >= ACCESS_AUTO_RETRIES) return anonymous(ACCESS_UNAVAILABLE_MESSAGE);
+                await waitFor(accessRetryDelaySeconds(error.retryAfterSeconds) * 1000, signal);
+            }
+        }
+    }, [loadUser]);
 
     // Restore the session on load (also one set up from an invite or recovery
     // link), and follow Supabase's session events afterwards. A session not
@@ -102,7 +131,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const controller = new AbortController();
         endSessionIfBrowserWasClosed(auth)
             .then(() => auth.getSession())
-            .then(({ data }) => loadUser(data.session, controller.signal))
+            .then(({ data }) => loadUserAtStartup(data.session, controller.signal))
             .then((next) => { if (!controller.signal.aborted) apply(next); })
             .catch((error: unknown) => { if ((error as Error)?.name !== "AbortError") apply(anonymous(FALLBACK_MESSAGE)); });
 
@@ -121,7 +150,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             controller.abort();
             data.subscription.unsubscribe();
         };
-    }, [apply, loadUser]);
+    }, [apply, loadUserAtStartup]);
 
     const signIn = useCallback(async (email: string, password: string, remember = false) => {
         const auth = getAuthClient();
@@ -131,7 +160,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         clearRememberChoice();
         const { data, error } = await auth.signInWithPassword({ email, password });
         if (error || !data.session) throw signInError(error ?? {});
-        const next = await loadUser(data.session);
+        let next: AuthState;
+        try {
+            next = await loadUser(data.session);
+        } catch (error) {
+            // 503 ACCESS_UNAVAILABLE: not signed in to the app yet; the attempt is undone like any
+            // other unusable sign-in, and the login page shows the access message (retry by hand).
+            await auth.signOut({ scope: "local" }).catch(() => {});
+            clearRememberChoice();
+            apply(anonymous());
+            throw error;
+        }
         if (next.status !== "authenticated") {
             // Valid credentials but no usable application account: sign the
             // Supabase session out again and say why.
@@ -159,6 +198,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         apply(anonymous());
     }, [apply]);
 
+    // A 503 ACCESS_UNAVAILABLE keeps the current session and user as they are; the error goes to the
+    // caller, which shows its message (retry by hand).
     const refreshUser = useCallback(async () => {
         const { data } = await getAuthClient().getSession();
         apply(await loadUser(data.session));

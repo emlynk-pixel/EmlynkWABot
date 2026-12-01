@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ACCESS_RETRYING_MESSAGE, ACCESS_UNAVAILABLE_MESSAGE } from "../api/client";
 import { Icon } from "./Icon";
 
 // A flat card: white, with a hairline border and no shadow.
@@ -15,12 +16,18 @@ export function LoadingState({ label = "Loading…" }: { label?: string }) {
     );
 }
 
+// The access check's temporary 503 (api/client.ts) is not a failure: it is shown calmly (a neutral
+// icon, a polite status), with no retry button while the read retries by itself.
 export function ErrorState({ message, onRetry }: { message: string; onRetry?: () => void }) {
+    const retrying = message === ACCESS_RETRYING_MESSAGE;
+    const accessPending = retrying || message === ACCESS_UNAVAILABLE_MESSAGE;
     return (
-        <div role="alert" className="flex flex-col items-center gap-3 py-12 text-center">
-            <span className="flex size-11 items-center justify-center rounded-full bg-critical-bg"><Icon name="error" className="size-5 text-critical" /></span>
+        <div role={accessPending ? "status" : "alert"} aria-live={accessPending ? "polite" : undefined} className="flex flex-col items-center gap-3 py-12 text-center">
+            {accessPending
+                ? <span className="flex size-11 items-center justify-center rounded-full bg-canvas"><Icon name={retrying ? "progress_activity" : "schedule"} className={`size-5 text-ink-muted ${retrying ? "animate-spin" : ""}`} /></span>
+                : <span className="flex size-11 items-center justify-center rounded-full bg-critical-bg"><Icon name="error" className="size-5 text-critical" /></span>}
             <p className="max-w-md text-body-sm text-ink-soft">{message}</p>
-            {onRetry && (
+            {onRetry && !retrying && (
                 <button
                     type="button"
                     onClick={onRetry}
