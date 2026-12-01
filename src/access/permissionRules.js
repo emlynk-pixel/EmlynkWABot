@@ -1,8 +1,10 @@
 // The rules that are not a plain route allow/deny (access-notification-audit.md section 4.4), as
 // pure functions of a permission set (and role attributes). "Highest key held wins"; coverage
 // (permissionCatalog.js COVERAGE) is never used here. The parity tests hold each one to the code
-// it describes, for every role. In the running application only shadow mode uses it (src/createApp.js
-// -> permissionShadow.js) to compare decisions after the response; nothing enforces permissions yet.
+// it describes, for every role. In the running application it backs shadow mode (src/createApp.js ->
+// permissionShadow.js, compared after the response), the stacked in-handler gate rules (Phase 4d) and the
+// narrowest-of-both value rules (Phase 4e), both bound by permissionEnforcement.js bindPermissionRules and
+// applied only for a route of an ENFORCED group; deny-only, never wider than the legacy check.
 
 import { CANDIDATE_SCOPE } from "./permissionCatalog.js";
 

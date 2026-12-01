@@ -6,7 +6,7 @@
 //   stage limit             PUT  /candidates/:id/stages/:stage          mayUpdateStage       candidates_core
 //   document types / visa   POST /candidates/:id/documents/upload-target, /finalize   documentUploadFor   candidate_documents
 //   visa on removal         POST /candidates/:id/documents/:docId/remove (stored type) documentRemoveFor   candidate_documents
-//   police date             POST /review/:id/approve (and the other police-date review actions)  mayEnterPoliceDate  review
+//   police date             POST /review/:id/approve, /replace-verified (reviewAction policeDateAdminOnly)  mayEnterPoliceDate  review
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -28,6 +28,7 @@ const USERS = Object.fromEntries(ALL_ROLES.map((role, n) => [role, userOf(role, 
 const pid = (tag) => `PP${tag}`.slice(0, 20);
 const ALLOCATED = Object.fromEntries(ALL_ROLES.map((role, n) => [role, pid(`00000${n + 1}`)]));
 const REVIEW_ID = "document-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+const REPLACED_DOCUMENT_ID = "8b1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
 const INSUFFICIENT = { message: "Insufficient permissions" };
 const VISA_FORBIDDEN = { message: "Insufficient permissions", code: "VISA_SUBMISSION_FORBIDDEN" };
 const POLICE_DATE_ADMIN_ONLY = { message: "Only an Administrator can enter a police slip's submitted date.", code: "POLICE_DATE_ADMIN_ONLY" };
@@ -124,6 +125,7 @@ function ruleRequests(visaDocument) {
         }
         requests.push([role, "POST", `/api/admin/candidates/${candidate}/documents/${visaDocument[candidate]}/remove`, { reason: "test" }]);
         requests.push([role, "POST", `/api/admin/review/${REVIEW_ID}/approve`, { policeSubmittedDate: "2026-11-01" }]);
+        requests.push([role, "POST", `/api/admin/review/${REVIEW_ID}/replace-verified`, { documentId: REPLACED_DOCUMENT_ID, policeSubmittedDate: "2026-11-01" }]);
     }
     return requests;
 }
@@ -249,6 +251,27 @@ describe("a revoked pair: the stacked rule refuses with the legacy body while it
             assert.equal(on.denySources.at(-1), "handler");
             assert.notEqual((await on.call("ADMIN", "POST", path, {})).status, 403, "no date sent: unaffected");
             assert.notEqual((await off.call("ADMIN", "POST", path, { policeSubmittedDate: "2026-11-01" })).status, 403, "not enforced");
+        });
+    });
+
+    test("police date on replace-verified (the other reviewAction with policeDateAdminOnly): ADMIN without review.police_date", async () => {
+        await withRevoked([["ADMIN", "review.police_date", false]], async ({ on, off }) => {
+            const path = `/api/admin/review/${REVIEW_ID}/replace-verified`;
+            const refused = await on.call("ADMIN", "POST", path, { documentId: REPLACED_DOCUMENT_ID, policeSubmittedDate: "2026-11-01" });
+            assert.deepEqual([refused.status, refused.body], [403, POLICE_DATE_ADMIN_ONLY]);
+            assert.equal(on.denySources.at(-1), "handler");
+            assert.notEqual((await on.call("ADMIN", "POST", path, { documentId: REPLACED_DOCUMENT_ID })).status, 403, "no date sent: unaffected");
+            assert.notEqual((await off.call("ADMIN", "POST", path, { documentId: REPLACED_DOCUMENT_ID, policeSubmittedDate: "2026-11-01" })).status, 403, "not enforced");
+        });
+    });
+
+    test("police date: review actions without policeDateAdminOnly ignore a sent date (ADMIN without review.police_date)", async () => {
+        await withRevoked([["ADMIN", "review.police_date", false]], async ({ on }) => {
+            for (const [action, body] of [["keep-pending", { reason: "test" }], ["keep-as-version", {}], ["retry", {}], ["remove", { reason: "test" }]]) {
+                const response = await on.call("ADMIN", "POST", `/api/admin/review/${REVIEW_ID}/${action}`, { ...body, policeSubmittedDate: "2026-11-01" });
+                assert.notEqual(response.status, 403, `${action}: no police-date rule`);
+                assert.notEqual(on.denySources.at(-1), "handler", action);
+            }
         });
     });
 
