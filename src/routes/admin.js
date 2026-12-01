@@ -5,6 +5,7 @@ import { pipeline } from "node:stream/promises";
 import { createRequireActiveUser } from "../middleware/requireActiveUser.js";
 import { ALL_ROLES, hasRole, requireRole, ROLES } from "../middleware/requireRole.js";
 import { createApiRateLimiter } from "../middleware/apiRateLimiter.js";
+import { defaultPermissionGate } from "../middleware/permissionGateRegistry.js";
 import {
     listDocuments,
     getClientDetails,
@@ -270,6 +271,9 @@ export function createAdminRouter({
     verifyAccessToken,
     authAdmin,
     requireAdmin = createRequireActiveUser({ db, verifyAccessToken }),
+    // Phase 4 permission gate (src/access/permissionEnforcement.js), stacked with every requireRole below:
+    // null unless PERMISSIONS_ENFORCE=enforce with valid groups (tests may pass their own).
+    permissionGate = defaultPermissionGate(),
     apiLimiter = createApiRateLimiter(),
     // Where Candidate Form share links point (the public form's own origin;
     // never taken from a request header). Unset: no link can be created.
@@ -287,6 +291,8 @@ export function createAdminRouter({
         next();
     });
     router.use(requireAdmin);
+    // After the ACTIVE user is loaded, before every route's requireRole: can only refuse (403/503), never admit.
+    if (permissionGate) router.use(permissionGate);
 
     // ---------------------------------------------------------------- notifications (every role)
     // The signed-in user's own in-app notifications (notificationService.js). Always scoped to

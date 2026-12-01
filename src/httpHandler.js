@@ -25,11 +25,14 @@ assertValidRuntime();
 assertValidEnv();
 
 // Imported after the check: some modules read env vars when loaded.
-const { createApp } = await import("./createApp.js");
+const { createApp, logPermissionMode } = await import("./createApp.js");
 const { createSystemAlertReporter } = await import("./services/notificationEvents.js");
 
 // A 500 tells the Owner (System Alert, once a business day per issue); the database client is
 // loaded only when that happens.
 const app = createApp({ onServerError: createSystemAlertReporter({ getDb: async () => (await import("./config/prisma.js")).default }) });
+// One line per cold start: the permission mode. The enforcement preflight (enforce mode only) starts when
+// the app is built and re-runs lazily on requests; it leaves no timer or open handle behind.
+logPermissionMode();
 
 export default app;

@@ -1278,8 +1278,9 @@ model ImportJobGroup {
 }
 
 // Access & Notification Management (access-notification-audit.md section 5). Additive only:
-// migration 20261201120000_access_management_tables. NOT used by the running application yet:
-// nothing imports these models until the resolver phase. The permission catalog lives in code
+// migration 20261201120000_access_management_tables. The running application reads these tables with raw
+// SQL only (src/access: the permission resolver, shadow mode and the enforcement preflight); no code imports
+// these models, and only scripts/seedAccessBaseline.js writes them (insert-only). The permission catalog lives in code
 // (src/access/permissionCatalog.js); these tables store only who holds which key.
 // No foreign key to "user" or auth.users: user ids are plain TEXT (public."user".admin_id), so
 // nothing here locks, references or constrains an existing table. user.role stays TEXT.

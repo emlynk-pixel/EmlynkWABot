@@ -1,6 +1,6 @@
-// Shadow mode (access-notification-audit.md section 4.2 step 3). PERMISSIONS_ENFORCE = off | shadow.
-// Unset, empty or unknown: off. "enforce" is NOT implemented in Phase 3: it is treated as off (one
-// warning when the app is built) and never changes a decision.
+// Shadow mode (access-notification-audit.md section 4.2 step 3). PERMISSIONS_ENFORCE = off | shadow |
+// enforce. Unset, empty or unknown: off. With enforce, the groups in PERMISSIONS_ENFORCE_GROUPS are
+// gated (permissionEnforcement.js, after the preflight passes); every group is still observed here.
 //
 // off     nothing is mounted (createApp.js): no code runs per request.
 // shadow  the existing role checks keep deciding every request. After the response has been SENT
@@ -25,17 +25,16 @@ import { parseFinalizeUploadBody, parseUploadTargetBody } from "../services/cand
 import { safeErrorInfo } from "../utils/safeLog.js";
 import { settleWithin } from "../utils/storageTimeout.js";
 
-export const ENFORCE_MODE = Object.freeze({ OFF: "off", SHADOW: "shadow" });
+export const ENFORCE_MODE = Object.freeze({ OFF: "off", SHADOW: "shadow", ENFORCE: "enforce" });
 
-// The mode from PERMISSIONS_ENFORCE. Never "enforce" in Phase 3.
+// The global mode from PERMISSIONS_ENFORCE: off | shadow | enforce (unset, empty or unknown: off, an
+// unknown value with one warning). Whether enforce gates anything depends on PERMISSIONS_ENFORCE_GROUPS
+// (permissionEnforcement.js parsePermissionConfig): with no valid group it behaves exactly like shadow.
 export function permissionsEnforceMode(value = process.env.PERMISSIONS_ENFORCE, logger = console) {
     const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
     if (normalized === ENFORCE_MODE.SHADOW) return ENFORCE_MODE.SHADOW;
-    if (normalized === "enforce") {
-        logger.warn("PERMISSIONS_ENFORCE=enforce is not available yet; permission checks stay as they are (treated as off)");
-    } else if (normalized && normalized !== ENFORCE_MODE.OFF) {
-        logger.warn("PERMISSIONS_ENFORCE has an unknown value; treated as off");
-    }
+    if (normalized === ENFORCE_MODE.ENFORCE) return ENFORCE_MODE.ENFORCE;
+    if (normalized && normalized !== ENFORCE_MODE.OFF) logger.warn("PERMISSIONS_ENFORCE has an unknown value; treated as off");
     return ENFORCE_MODE.OFF;
 }
 
@@ -101,7 +100,8 @@ const REMOVE_DOCUMENT = `POST ${A}/candidates/:passportId/documents/:documentId/
 const INVITE = `POST ${A}/users/invite`;
 const POLICE_DATE_ROUTES = new Set([`POST ${A}/review/:reviewId/approve`, `POST ${A}/review/:reviewId/replace-verified`, `POST ${A}/review/:reviewId/keep-as-version`]);
 
-const TIER_MESSAGE = "Insufficient permissions";
+// The body requireRole answers (middleware/requireRole.js INSUFFICIENT_ROLE); the gate reuses it.
+export const TIER_MESSAGE = "Insufficient permissions";
 // Refusals decided by rules that stay fixed in code (user hierarchy, import ownership): not compared.
 const FIXED_IN_CODE_CODES = new Set(["NOT_YOUR_IMPORT", "OWNER_REQUIRED", "OWNER_LOCKED", "FORBIDDEN", "ACCOUNT_NOT_ACTIVE"]);
 
@@ -265,10 +265,18 @@ export function createPermissionShadow({
     schedule = setImmediate,
     now = Date.now,
     onResult = null,
+    // (req, user) -> resolution. permissionEnforcement.js passes one shared per request, so a request the
+    // gate already resolved is not queried twice.
+    resolveFor = null,
+    // Called after each evaluation (the periodic stats line, permissionEnforcement.js).
+    afterEvaluation = null,
 } = {}) {
-    if (mode !== ENFORCE_MODE.SHADOW || !resolver) return null;
+    if ((mode !== ENFORCE_MODE.SHADOW && mode !== ENFORCE_MODE.ENFORCE) || !resolver) return null;
+    const resolveUser = resolveFor ?? ((req, user) => resolver.resolve({ adminId: user.adminId, role: user.role }));
     // done: evaluations finished (whatever the outcome); the other counters say how they ended.
-    const stats = { done: 0, evaluated: 0, matched: 0, mismatched: 0, skipped: 0, skippedBusy: 0, unavailable: 0, errors: 0 };
+    // denySource: who answered each 403 ("gate" is set by the gate; "tier" = the requireRole body,
+    // which an in-handler rule with the same body cannot be told apart from; "handler" = a coded refusal).
+    const stats = { done: 0, evaluated: 0, matched: 0, mismatched: 0, skipped: 0, skippedBusy: 0, unavailable: 0, errors: 0, denySource: { gate: 0, tier: 0, handler: 0 } };
     let inFlight = 0;
     const lastLogged = new Map();
     const throttled = (message, fields) => {
@@ -293,7 +301,7 @@ export function createPermissionShadow({
         }
         inFlight += 1;
         try {
-            const resolved = await withTimeout(resolver.resolve({ adminId: user.adminId, role: user.role }), evaluationTimeoutMs);
+            const resolved = await withTimeout(resolveUser(req, user), evaluationTimeoutMs);
             stats.evaluated += 1;
             if (resolved.status !== RESOLVE_STATUS.OK) {
                 stats.unavailable += 1;
@@ -332,8 +340,20 @@ export function createPermissionShadow({
             res.once("finish", () => {
                 try {
                     observed.status = res.statusCode;
+                    // Internal only (res.locals is never serialized): who answered a 403.
+                    if (observed.status === 403 && res.locals) {
+                        res.locals.denySource ??= observed.summary?.message === TIER_MESSAGE && !observed.summary?.code ? "tier" : "handler";
+                        if (Object.hasOwn(stats.denySource, res.locals.denySource)) stats.denySource[res.locals.denySource] += 1;
+                    }
                     schedule(() => {
-                        evaluate(req, observed).catch(() => { stats.errors += 1; }).finally(() => { stats.done += 1; });
+                        evaluate(req, observed).catch(() => { stats.errors += 1; }).finally(() => {
+                            stats.done += 1;
+                            try {
+                                afterEvaluation?.();
+                            } catch {
+                                stats.errors += 1;
+                            }
+                        });
                     });
                 } catch {
                     stats.errors += 1;
@@ -344,6 +364,6 @@ export function createPermissionShadow({
         }
         next();
     };
-    middleware.stats = () => ({ ...stats, inFlight });
+    middleware.stats = () => ({ ...stats, denySource: { ...stats.denySource }, inFlight });
     return middleware;
 }

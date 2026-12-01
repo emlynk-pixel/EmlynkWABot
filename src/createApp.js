@@ -8,12 +8,21 @@ import { trustProxyHops } from "./config/env.js";
 import { createAdminFrontendRouter, DEFAULT_ADMIN_DIST_DIR } from "./adminFrontend.js";
 import { createPublicCandidateDetailsRouter, PUBLIC_CANDIDATE_DETAILS_PATH } from "./routes/publicCandidateDetails.js";
 import { createTaskRouter } from "./routes/tasks.js";
-import { createPermissionShadow, permissionsEnforceMode } from "./access/permissionShadow.js";
-import { createPermissionResolver } from "./access/permissionResolver.js";
+import { formatModeLine, getProcessPermissionRuntime } from "./access/permissionEnforcement.js";
+import { defaultPermissionRuntime, setPermissionRuntimeProvider } from "./middleware/permissionGateRegistry.js";
 
-// Permission shadow mode (src/access/permissionShadow.js): PERMISSIONS_ENFORCE=shadow only; null (nothing
-// mounted, no per-request work) when it is unset, off, unknown or "enforce" (not available yet).
-export const createDefaultPermissionShadow = () => createPermissionShadow({ mode: permissionsEnforceMode(), resolver: createPermissionResolver() });
+// Permissions (src/access/permissionEnforcement.js): one runtime per process, built on first use from
+// PERMISSIONS_ENFORCE and PERMISSIONS_ENFORCE_GROUPS (read once). Registered here so routes/admin.js gets its
+// gate (enforce mode only) without importing src/access; a test may register its own runtime first.
+setPermissionRuntimeProvider(getProcessPermissionRuntime);
+// The shadow middleware (shadow or enforce mode), or null (off: nothing mounted, no per-request work).
+export const createDefaultPermissionShadow = () => defaultPermissionRuntime()?.shadow ?? null;
+// The startup line (src/app.js, src/httpHandler.js), e.g. `Permission mode: off (PERMISSIONS_ENFORCE=null)`.
+// It names PERMISSIONS_ENFORCE's mode and the enforced group ids only, never another environment value.
+export function logPermissionMode(logger = console) {
+    const runtime = defaultPermissionRuntime();
+    if (runtime) logger.info(formatModeLine(runtime));
+}
 
 // Candidate documents are uploaded from the admin's browser straight to
 // Supabase Storage, to a signed URL the API issues, so the admin page may

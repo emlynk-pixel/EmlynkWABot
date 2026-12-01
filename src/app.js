@@ -15,7 +15,7 @@ try {
 }
 
 // Imported after the check: some modules read env vars when loaded.
-const { createApp } = await import("./createApp.js");
+const { createApp, logPermissionMode } = await import("./createApp.js");
 
 const { startSubmissionWorker } = await import("./services/submissionQueue.js");
 const { createShutdown } = await import("./shutdown.js");
@@ -25,6 +25,8 @@ const { createSystemAlertReporter } = await import("./services/notificationEvent
 
 // A 500 tells the Owner (System Alert, once a business day per issue).
 const app = createApp({ onServerError: createSystemAlertReporter({ getDb: () => prisma }) });
+// One line: the permission mode (off | shadow | enforce, the enforced groups, the preflight status).
+logPermissionMode();
 
 const PORT = process.env.PORT || 3000;
 

@@ -311,6 +311,10 @@ export const SYSTEM_ISSUE = Object.freeze({
     DOCUMENT_PROCESSING_DELAYED: "Document processing is delayed",
     SHEET_SYNC_WORKER_STALE: "Sheet sync worker is not responding",
     IMPORT_RECOVERY_NEEDS_ATTENTION: "Bulk import recovery needs attention",
+    // Permission enforcement (src/access/permissionEnforcement.js): requests answered 503, and the
+    // preflight that keeps enforcement in shadow until the access data is healthy.
+    ACCESS_UNAVAILABLE: "Access permissions could not be loaded; some requests were refused",
+    ACCESS_PREFLIGHT_FAILED: "Permission enforcement is held in shadow mode (preflight failed)",
 });
 
 // The dedupe key of an issue on a business day (Asia/Colombo).

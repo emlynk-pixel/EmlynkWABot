@@ -15,7 +15,8 @@ import crypto from "node:crypto";
 import { createTestDatabase } from "./helpers/pgliteDatabase.js";
 import { noRateLimit } from "./helpers/fakeAdminDb.js";
 import { createFakeAuthAdmin } from "./helpers/fakeSupabaseAuth.js";
-import { createApp, createDefaultPermissionShadow } from "../src/createApp.js";
+import { createApp } from "../src/createApp.js";
+import { createPermissionRuntime } from "../src/access/permissionEnforcement.js";
 import { createAdminRouter } from "../src/routes/admin.js";
 import { createAuthRouter } from "../src/routes/auth.js";
 import { ALL_ROLES } from "../src/middleware/requireRole.js";
@@ -35,38 +36,42 @@ const sorted = (set) => [...set].sort();
 // ---------------------------------------------------------------- pure parts
 
 describe("PERMISSIONS_ENFORCE", () => {
-    test("off unless exactly shadow; enforce is not available (off, one warning); unknown values off (one warning)", () => {
+    test("off unless shadow or enforce (case-insensitive, trimmed); enforce with no warning; unknown values off (one warning)", () => {
         for (const value of [undefined, null, "", "off", "OFF", " off "]) {
             const logger = recorder();
             assert.equal(permissionsEnforceMode(value, logger), ENFORCE_MODE.OFF, String(value));
             assert.equal(logger.lines.length, 0);
         }
         for (const value of ["shadow", "SHADOW", " Shadow "]) assert.equal(permissionsEnforceMode(value, recorder()), ENFORCE_MODE.SHADOW);
-        for (const value of ["enforce", "ENFORCE", "on", "true", "1"]) {
+        for (const value of ["enforce", "ENFORCE", " Enforce "]) {
+            const logger = recorder();
+            assert.equal(permissionsEnforceMode(value, logger), ENFORCE_MODE.ENFORCE, value);
+            assert.equal(logger.lines.length, 0, value);
+        }
+        for (const value of ["on", "true", "1"]) {
             const logger = recorder();
             assert.equal(permissionsEnforceMode(value, logger), ENFORCE_MODE.OFF, value);
             assert.equal(logger.lines.length, 1, value);
         }
     });
 
-    test("off and enforce: no shadow middleware at all (nothing runs per request); shadow: a middleware", () => {
-        const saved = process.env.PERMISSIONS_ENFORCE;
-        const savedWarn = console.warn;
-        console.warn = () => {};
-        try {
-            for (const value of [undefined, "off", "enforce", "nonsense"]) {
-                if (value === undefined) delete process.env.PERMISSIONS_ENFORCE;
-                else process.env.PERMISSIONS_ENFORCE = value;
-                assert.equal(createDefaultPermissionShadow(), null, String(value));
-            }
-            process.env.PERMISSIONS_ENFORCE = "shadow";
-            assert.equal(typeof createDefaultPermissionShadow(), "function");
-            assert.equal(createPermissionShadow({ mode: "off", resolver: { resolve: () => assert.fail("never called") } }), null);
-        } finally {
-            console.warn = savedWarn;
-            if (saved === undefined) delete process.env.PERMISSIONS_ENFORCE;
-            else process.env.PERMISSIONS_ENFORCE = saved;
+    test("off mounts nothing (nothing runs per request); shadow mounts the shadow and no gate; enforce with groups mounts the shadow and the gate; enforce with no valid group behaves as shadow", () => {
+        const runtime = (env) => createPermissionRuntime({ env, logger: { warn() {}, info() {} }, startPreflight: false });
+        for (const env of [{}, { PERMISSIONS_ENFORCE: "off" }, { PERMISSIONS_ENFORCE: "nonsense" }]) {
+            const off = runtime(env);
+            assert.equal(off.shadow, null, JSON.stringify(env));
+            assert.equal(off.gate, null, JSON.stringify(env));
         }
+        const shadow = runtime({ PERMISSIONS_ENFORCE: "shadow", PERMISSIONS_ENFORCE_GROUPS: "reports" });
+        assert.equal(typeof shadow.shadow, "function");
+        assert.equal(shadow.gate, null);
+        const enforce = runtime({ PERMISSIONS_ENFORCE: "enforce", PERMISSIONS_ENFORCE_GROUPS: "reports,users" });
+        assert.equal(typeof enforce.shadow, "function");
+        assert.equal(typeof enforce.gate, "function");
+        const noGroups = runtime({ PERMISSIONS_ENFORCE: "enforce", PERMISSIONS_ENFORCE_GROUPS: "nope" });
+        assert.equal(typeof noGroups.shadow, "function");
+        assert.equal(noGroups.gate, null);
+        assert.equal(createPermissionShadow({ mode: "off", resolver: { resolve: () => assert.fail("never called") } }), null);
     });
 });
 
