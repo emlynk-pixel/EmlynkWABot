@@ -8,7 +8,7 @@ import { createTestDatabase } from "./helpers/pgliteDatabase.js";
 import { PERMISSION_KEYS } from "../src/access/permissionCatalog.js";
 import { BASELINE_ROLES, BASELINE_ROLE_ATTRIBUTES, BASELINE_UNALLOCATING_ROLES, baselinePermissions } from "../src/access/permissionBaseline.js";
 import { insertMissingRolePairs, seedAccessBaseline } from "../src/access/accessBaselineSeed.js";
-import { ACCESS_STATE, RESOLVE_STATUS, SOURCE, createPermissionResolver, parseSettingsVersion } from "../src/access/permissionResolver.js";
+import { ACCESS_STATE, RESOLVE_STATUS, ResolverTimeoutError, SOURCE, createPermissionResolver, parseSettingsVersion } from "../src/access/permissionResolver.js";
 import {
     allocatedToRolesFor, candidatePagePermissionsFor, candidateScopeFor, filterAccessFor, mayVerify, overviewViewFor,
 } from "../src/access/permissionRules.js";
@@ -71,12 +71,16 @@ function instrumentedDb({ versionQuery, roleQuery, overrideQuery } = {}) {
 }
 const fail = () => { throw new Error("connection terminated"); };
 const hang = () => new Promise(() => {});
+// A query that timed out, deterministically: the very error the resolver's timeout raises. Used wherever real
+// PGlite queries also run, so no short real-time timer races them (the timer itself: the dedicated test below).
+const timedOut = () => { throw new ResolverTimeoutError(); };
 
 describe("effective permissions in baseline state", () => {
-    test("every role's effective set equals the Phase 1 baseline; three queries per resolve", async () => {
+    test("every role's effective set equals the Phase 1 baseline; one round trip (version + overrides) plus the role rows on a cache miss (4f)", async () => {
         for (const role of BASELINE_ROLES) {
             const db = instrumentedDb();
-            const result = await createPermissionResolver({ db, logger: recorder() }).resolve(userOf(role));
+            const resolver = createPermissionResolver({ db, logger: recorder() });
+            const result = await resolver.resolve(userOf(role));
             assert.equal(result.status, RESOLVE_STATUS.OK, role);
             assert.deepEqual(sorted(result.permissions), sorted(baselinePermissions(role)), role);
             if (role === "OWNER") {
@@ -85,8 +89,11 @@ describe("effective permissions in baseline state", () => {
             } else {
                 assert.equal(result.state, ACCESS_STATE.BASELINE);
                 assert.equal(result.source, SOURCE.DATABASE);
-                assert.deepEqual(db.calls, ["version", "role", "override"]);
+                assert.deepEqual(db.calls, ["version", "role"], "the combined version + overrides statement, then the role rows (miss)");
                 assert.deepEqual(result.missing, []);
+                db.calls.length = 0;
+                assert.deepEqual(sorted((await resolver.resolve(userOf(role))).permissions), sorted(baselinePermissions(role)));
+                assert.deepEqual(db.calls, ["version"], "cache hit: one round trip");
             }
         }
     });
@@ -221,7 +228,7 @@ describe("state and load failures (7.4 and the 8.2 undetermined-state list)", ()
 
     const cases = {
         "the version read throws": { versionQuery: fail },
-        "the version read times out": { versionQuery: hang },
+        "the version read times out": { versionQuery: timedOut },
         "the version row is missing": { versionQuery: () => [] },
         "the version value is empty (null)": { versionQuery: () => [{ version: null }] },
         "the version value is unparseable": { versionQuery: () => [{ version: "abc" }] },
@@ -229,14 +236,14 @@ describe("state and load failures (7.4 and the 8.2 undetermined-state list)", ()
     };
     for (const [name, failure] of Object.entries(cases)) {
         test(`${name}: undetermined = changed; rows readable -> rows used, removed permission stays removed`, async () => {
-            const result = await createPermissionResolver({ db: instrumentedDb(failure), queryTimeoutMs: 50, logger: recorder() }).resolve(userOf(REMOVED[0]));
+            const result = await createPermissionResolver({ db: instrumentedDb(failure), logger: recorder() }).resolve(userOf(REMOVED[0]));
             assert.equal(result.state, ACCESS_STATE.UNDETERMINED);
             assert.equal(result.status, RESOLVE_STATUS.OK);
             assert.ok(!result.permissions.has(REMOVED[1]));
         });
         test(`${name}, and the rows are unreadable too: unavailable, never the code baseline; OWNER unaffected`, async () => {
             const db = instrumentedDb({ ...failure, roleQuery: fail });
-            const resolver = createPermissionResolver({ db, queryTimeoutMs: 50, logger: recorder() });
+            const resolver = createPermissionResolver({ db, logger: recorder() });
             const result = await resolver.resolve(userOf(REMOVED[0]));
             assert.deepEqual(result, { status: RESOLVE_STATUS.UNAVAILABLE, state: ACCESS_STATE.UNDETERMINED });
             assert.equal((await resolver.resolve(userOf("OWNER"))).permissions.size, PERMISSION_KEYS.length);
@@ -254,13 +261,18 @@ describe("state and load failures (7.4 and the 8.2 undetermined-state list)", ()
             await other.prisma.$executeRawUnsafe(`DROP TABLE "user_permission_override"`);
             assert.equal((await createPermissionResolver({ db: other.prisma, logger: recorder() }).resolve(userOf("JOB_HANDLER"))).status, RESOLVE_STATUS.UNAVAILABLE);
         } finally {
+            // The statements above fail on purpose. Before closing this database, wait until its connection has
+            // processed everything already sent to it: one more round trip on the same (single, in-order)
+            // connection completes only after every earlier message, including the driver's follow-up to the
+            // failed statements, has been handled.
+            await other.prisma.$queryRawUnsafe("SELECT 1");
             await other.close();
         }
     });
 
     test("a database error or timeout on the rows in BASELINE state (positively read): the code baseline", async () => {
-        for (const roleQuery of [fail, hang]) {
-            const result = await createPermissionResolver({ db: instrumentedDb({ roleQuery }), queryTimeoutMs: 50, logger: recorder() }).resolve(userOf("TEAM_LEAD"));
+        for (const roleQuery of [fail, timedOut]) {
+            const result = await createPermissionResolver({ db: instrumentedDb({ roleQuery }), logger: recorder() }).resolve(userOf("TEAM_LEAD"));
             assert.equal(result.state, ACCESS_STATE.BASELINE);
             assert.equal(result.source, SOURCE.CODE_BASELINE);
             assert.deepEqual(sorted(result.permissions), sorted(baselinePermissions("TEAM_LEAD")));
@@ -272,7 +284,8 @@ describe("state and load failures (7.4 and the 8.2 undetermined-state list)", ()
         let clock = 1_000_000;
         let failRows = false;
         const db = instrumentedDb({ roleQuery: (run) => (failRows ? fail() : run()) });
-        const resolver = createPermissionResolver({ db, lastGoodTtlMs: 60_000, now: () => clock, logger: recorder() });
+        // Role cache off (4f): this test is about the last-good copy, which a cache hit would otherwise pre-empt.
+        const resolver = createPermissionResolver({ db, lastGoodTtlMs: 60_000, roleCacheTtlMs: 0, now: () => clock, logger: recorder() });
 
         failRows = true;
         assert.equal((await resolver.resolve(userOf("ANALYST"))).status, RESOLVE_STATUS.UNAVAILABLE, "nothing loaded yet: unavailable");
@@ -320,11 +333,117 @@ describe("state and load failures (7.4 and the 8.2 undetermined-state list)", ()
         assert.equal(result.status, RESOLVE_STATUS.UNAVAILABLE);
     });
 
+    test("the query timeout itself (a real timer, a database that never answers, no real query to race): unavailable, never an allow or the code baseline", async () => {
+        const logger = recorder();
+        const result = await createPermissionResolver({ db: { $queryRawUnsafe: hang }, queryTimeoutMs: 50, logger }).resolve(userOf("ANALYST"));
+        assert.deepEqual(result, { status: RESOLVE_STATUS.UNAVAILABLE, state: ACCESS_STATE.UNDETERMINED });
+        assert.ok(logger.lines.some((line) => line.fields?.reason === "version_timeout"), "classified as a version timeout");
+    });
+
     test("parseSettingsVersion", () => {
         assert.equal(parseSettingsVersion(0n), 0);
         assert.equal(parseSettingsVersion("7"), 7);
         assert.equal(parseSettingsVersion(3), 3);
         for (const bad of [null, undefined, "", "x", -1, 1.5, -1n, {}, "1e3"]) assert.equal(parseSettingsVersion(bad), null, String(bad));
+    });
+});
+
+describe("4f: one round trip and the (role, version) cache (D10)", () => {
+    const ANALYST = userOf("ANALYST");
+
+    test("1 query on a cache hit, 2 on a miss; the version is read fresh every time", async () => {
+        const db = instrumentedDb();
+        const resolver = createPermissionResolver({ db, logger: recorder() });
+        await resolver.resolve(ANALYST);
+        assert.deepEqual(db.calls, ["version", "role"]);
+        for (let i = 0; i < 3; i += 1) {
+            db.calls.length = 0;
+            await resolver.resolve(ANALYST);
+            assert.deepEqual(db.calls, ["version"]);
+        }
+    });
+
+    test("a version change invalidates the entry (state re-derived from the fresh read); the cache holds role rows only", async () => {
+        const db = instrumentedDb();
+        const resolver = createPermissionResolver({ db, logger: recorder() });
+        assert.equal((await resolver.resolve(ANALYST)).state, ACCESS_STATE.BASELINE);
+        await setVersion(4);
+        await setPair("ANALYST", "candidates.view", false);
+        db.calls.length = 0;
+        const changed = await resolver.resolve(ANALYST);
+        assert.deepEqual(db.calls, ["version", "role"], "new version: the rows are read again");
+        assert.equal(changed.state, ACCESS_STATE.CHANGED);
+        assert.ok(!changed.permissions.has("candidates.view"));
+        await setVersion(0);
+        db.calls.length = 0;
+        assert.equal((await resolver.resolve(ANALYST)).state, ACCESS_STATE.BASELINE, "never a cached state");
+        assert.deepEqual(db.calls, ["version", "role"], "back to 0: the entry for version 4 is not reused");
+    });
+
+    test("an unreadable version never uses or fills the cache", async () => {
+        let versionDown = false;
+        const db = instrumentedDb({ versionQuery: (run) => (versionDown ? fail() : run()) });
+        const resolver = createPermissionResolver({ db, logger: recorder() });
+        await resolver.resolve(ANALYST);
+        versionDown = true;
+        db.calls.length = 0;
+        const undetermined = await resolver.resolve(ANALYST);
+        assert.equal(undetermined.state, ACCESS_STATE.UNDETERMINED);
+        assert.ok(db.calls.includes("role"), "the rows are read, not taken from the cache");
+        const rolesDown = createPermissionResolver({ db: instrumentedDb({ versionQuery: fail, roleQuery: fail }), logger: recorder() });
+        assert.equal((await rolesDown.resolve(ANALYST)).status, RESOLVE_STATUS.UNAVAILABLE);
+        assert.equal(rolesDown.roleCacheSize(), 0);
+    });
+
+    test("TTL: hit up to 60 s, miss after; a TTL above 60 s is capped", async () => {
+        let clock = 0;
+        const db = instrumentedDb();
+        const resolver = createPermissionResolver({ db, logger: recorder(), roleCacheTtlMs: 600_000, now: () => clock });
+        await resolver.resolve(ANALYST);
+        clock = 60_000;
+        db.calls.length = 0;
+        await resolver.resolve(ANALYST);
+        assert.deepEqual(db.calls, ["version"], "at 60 s: still a hit");
+        clock = 60_001;
+        db.calls.length = 0;
+        await resolver.resolve(ANALYST);
+        assert.deepEqual(db.calls, ["version", "role"], "after 60 s: a miss (the 600 s setting is capped)");
+    });
+
+    test("a failed load is never cached", async () => {
+        let rolesDown = true;
+        const db = instrumentedDb({ roleQuery: (run) => (rolesDown ? fail() : run()) });
+        const resolver = createPermissionResolver({ db, logger: recorder() });
+        assert.equal((await resolver.resolve(ANALYST)).source, SOURCE.CODE_BASELINE, "baseline state: the code baseline");
+        assert.equal(resolver.roleCacheSize(), 0);
+        rolesDown = false;
+        db.calls.length = 0;
+        assert.equal((await resolver.resolve(ANALYST)).source, SOURCE.DATABASE);
+        assert.deepEqual(db.calls, ["version", "role"]);
+    });
+
+    test("overrides come from the single statement, fresh on every request, even on a cache hit", async () => {
+        const db = instrumentedDb();
+        const resolver = createPermissionResolver({ db, logger: recorder() });
+        await resolver.resolve(ANALYST);
+        await prisma.$executeRawUnsafe(`INSERT INTO "user_permission_override" ("user_id","permission_key","effect","set_by") VALUES ('u-analyst','reports.daily','GRANT','x'),('u-analyst','call_logs.create','REVOKE','x')`);
+        db.calls.length = 0;
+        const result = await resolver.resolve(ANALYST);
+        assert.deepEqual(db.calls, ["version"]);
+        assert.ok(result.permissions.has("reports.daily"));
+        assert.ok(!result.permissions.has("call_logs.create"));
+    });
+
+    test("cross-user isolation: user A's overrides never reach user B of the same role, nor the role cache", async () => {
+        await prisma.$executeRawUnsafe(`INSERT INTO "user_permission_override" ("user_id","permission_key","effect","set_by") VALUES ('u-a','audit_logs.view','GRANT','x'),('u-a','call_logs.view','REVOKE','x')`);
+        const resolver = createPermissionResolver({ db: prisma, logger: recorder() });
+        const a = await resolver.resolve({ adminId: "u-a", role: "ANALYST" });
+        const b = await resolver.resolve({ adminId: "u-b", role: "ANALYST" });
+        assert.ok(a.permissions.has("audit_logs.view") && !a.permissions.has("call_logs.view"));
+        assert.deepEqual(sorted(b.permissions), sorted(baselinePermissions("ANALYST")));
+        const again = await resolver.resolve({ adminId: "u-a", role: "ANALYST" });
+        assert.deepEqual(sorted(again.permissions), sorted(a.permissions));
+        assert.deepEqual(sorted((await resolver.resolve({ adminId: "u-b", role: "ANALYST" })).permissions), sorted(baselinePermissions("ANALYST")));
     });
 });
 

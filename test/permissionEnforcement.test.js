@@ -19,6 +19,7 @@ import {
     ACCESS_UNAVAILABLE_BODY, ALERT_ISSUE, PREFLIGHT_CHECK, PREFLIGHT_STATUS, createPermissionRuntime, formatModeLine, parsePermissionConfig,
 } from "../src/access/permissionEnforcement.js";
 import { notifySystemAlert, systemAlertDedupeKey } from "../src/services/notificationEvents.js";
+import { ResolverTimeoutError } from "../src/access/permissionResolver.js";
 
 const recorder = () => {
     const lines = [];
@@ -148,7 +149,9 @@ function switchableDb(target = () => prisma) {
             const table = sql.includes("access_settings_version") && !sql.includes("to_regclass") ? "version" : sql.includes("user_permission_override") && !sql.includes("to_regclass") ? "override" : sql.includes('"access_role"') && sql.includes("LEFT JOIN") ? "role" : "other";
             const failure = failures[table];
             if (failure === "throw") return Promise.reject(new Error("connection terminated"));
-            if (failure === "hang") return new Promise(() => {});
+            // A query that timed out, deterministically: the very error the resolver's timeout raises, so no short
+            // real-time timer races the real PGlite queries of the same request.
+            if (failure === "timeout") return Promise.reject(new ResolverTimeoutError());
             if (typeof failure === "function") return Promise.resolve(failure());
             return target().$queryRawUnsafe(sql, ...params);
         },
@@ -190,7 +193,7 @@ async function start(runtime) {
 }
 
 async function enforcing(groups, { db = prisma, notify = async () => ({ created: 0 }), resolverOptions = {}, logger = recorder(), preflight = true } = {}) {
-    const runtime = createPermissionRuntime({ env: { PERMISSIONS_ENFORCE: "enforce", PERMISSIONS_ENFORCE_GROUPS: groups }, db, logger, notify, startPreflight: false, resolverOptions: { queryTimeoutMs: 50, ...resolverOptions } });
+    const runtime = createPermissionRuntime({ env: { PERMISSIONS_ENFORCE: "enforce", PERMISSIONS_ENFORCE_GROUPS: groups }, db, logger, notify, startPreflight: false, resolverOptions });
     if (preflight) assert.equal((await runtime.preflight.run()).status, PREFLIGHT_STATUS.PASSED, "preflight passes on the clean seed");
     return runtime;
 }
@@ -278,6 +281,34 @@ describe("the stacked gate", () => {
     });
 });
 
+describe("4f: queries per enforced request", () => {
+    test("2 on a role-cache miss, 1 on a hit (version + overrides in one statement); the shadow adds none; OWNER none", async () => {
+        const calls = [];
+        const counting = {
+            $queryRawUnsafe(sql, ...params) {
+                calls.push(sql.includes("to_regclass") || sql.includes('FROM "user"') ? "preflight" : sql.includes("user_permission_override") && sql.includes("access_settings_version") ? "combined" : sql.includes('"access_role" r') ? "role" : "other");
+                return prisma.$queryRawUnsafe(sql, ...params);
+            },
+            $transaction: (...args) => prisma.$transaction(...args),
+        };
+        const runtime = await enforcing(ALL_GROUPS, { db: counting });
+        const { call } = await start(runtime);
+        const resolverCalls = () => calls.filter((c) => c === "combined" || c === "role" || c === "other");
+        calls.length = 0;
+        assert.equal((await call("ANALYST", "GET", CALL_LOGS)).status, 200);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.deepEqual(resolverCalls(), ["combined", "role"], "miss: the single round trip, then the role rows");
+        calls.length = 0;
+        assert.equal((await call("ANALYST", "GET", CALL_LOGS)).status, 200);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.deepEqual(resolverCalls(), ["combined"], "hit: one round trip, the shadow reuses the gate's resolution");
+        calls.length = 0;
+        assert.equal((await call("OWNER", "GET", CALL_LOGS)).status, 200);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.deepEqual(resolverCalls(), [], "OWNER: no query");
+    });
+});
+
 describe("preflight (read only): until it passes every group behaves as shadow", () => {
     const runPreflight = async (db, logger = recorder()) => {
         const alerts = [];
@@ -302,6 +333,8 @@ describe("preflight (read only): until it passes every group behaves as shadow",
             assert.deepEqual(missing.alerts, [ALERT_ISSUE.PREFLIGHT_FAILED]);
             assert.deepEqual(missing.logger.lines.find((l) => l.message === "Permission enforcement preflight failed").fields, { check: PREFLIGHT_CHECK.TABLES });
         } finally {
+            // Wait until this database's connection has processed everything sent to it, then close it.
+            await fresh.prisma.$queryRawUnsafe("SELECT 1");
             await fresh.close();
         }
         await prisma.$executeRawUnsafe(`DELETE FROM "access_settings_version"`);
@@ -327,8 +360,9 @@ describe("preflight (read only): until it passes every group behaves as shadow",
 
     test("tables missing (production today): every request keeps the legacy answer, never a 503", async () => {
         const fresh = await createTestDatabase({ upTo: migrationNames().at(-2) });
+        let runtime;
         try {
-            const runtime = createPermissionRuntime({ env: { PERMISSIONS_ENFORCE: "enforce", PERMISSIONS_ENFORCE_GROUPS: ALL_GROUPS }, db: fresh.prisma, logger: recorder(), startPreflight: false, notify: async () => ({}) });
+            runtime = createPermissionRuntime({ env: { PERMISSIONS_ENFORCE: "enforce", PERMISSIONS_ENFORCE_GROUPS: ALL_GROUPS }, db: fresh.prisma, logger: recorder(), startPreflight: false, notify: async () => ({}) });
             assert.equal((await runtime.preflight.run()).status, "failed");
             const { call } = await start(runtime);
             for (const role of ALL_ROLES) {
@@ -338,6 +372,11 @@ describe("preflight (read only): until it passes every group behaves as shadow",
             assert.ok(runtime.statsSnapshot().gate.preflightNotPassed > 0);
             assert.deepEqual(runtime.statsSnapshot().gate.unavailable503, {});
         } finally {
+            // The shadow evaluates each response afterwards and queries this database (the statements fail on
+            // purpose: no tables). Wait for those evaluations, then for the connection to process everything
+            // sent to it, before closing it.
+            for (let i = 0; i < 2000 && runtime?.shadow && runtime.shadow.stats().done < ALL_ROLES.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+            await fresh.prisma.$queryRawUnsafe("SELECT 1");
             await fresh.close();
         }
     });
@@ -354,13 +393,13 @@ describe("preflight (read only): until it passes every group behaves as shadow",
         assert.equal(runtime.preflight.state().runs, 1, "not due yet");
         clock += 5 * 60_000;
         await call("ANALYST", "GET", CALL_LOGS);
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await runtime.preflight.whenIdle();
         assert.equal(runtime.preflight.state().runs, 2, "re-run on the first request after 5 minutes");
         assert.equal(runtime.preflight.state().check, PREFLIGHT_CHECK.CHECKSUM, "now the revoked pair fails the baseline checksum");
         await setPair("ANALYST", "call_logs.view", true);
         clock += 5 * 60_000;
         await call("ANALYST", "GET", CALL_LOGS);
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await runtime.preflight.whenIdle();
         assert.equal(runtime.preflight.state().status, "passed");
         clock += 29 * 60_000;
         await call("ANALYST", "GET", CALL_LOGS);
@@ -373,7 +412,7 @@ describe("503 ACCESS_UNAVAILABLE under enforcement (7.4, the 8.2 undetermined-st
     // read: 503, never an allow from the code baseline.
     const VERSION_FAILURES = {
         "version read throws": "throw",
-        "version read times out": "hang",
+        "version read times out": "timeout",
         "version row missing": () => [],
         "version empty": () => [{ version: null }],
         "version unparseable": () => [{ version: "x" }],
@@ -458,12 +497,14 @@ describe("503 ACCESS_UNAVAILABLE under enforcement (7.4, the 8.2 undetermined-st
 describe("F2 alert", () => {
     test("deduplicated per business day through notifySystemAlert (one notification row for the OWNER), fire-and-forget and failure-safe", async () => {
         const db = switchableDb();
-        const runtime = await enforcing(ALL_GROUPS, { db, notify: notifySystemAlert });
+        // Every alert write is awaited below (fire-and-forget for the request, never for the assertion).
+        const writes = [];
+        const runtime = await enforcing(ALL_GROUPS, { db, notify: (client, args) => { const write = notifySystemAlert(client, args); writes.push(write); return write; } });
         const { call } = await start(runtime);
         db.failures.version = "throw";
         db.failures.role = "throw";
         for (let i = 0; i < 3; i += 1) assert.equal((await call("ANALYST", "GET", CALL_LOGS)).status, 503);
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        await Promise.allSettled(writes);
         const rows = await prisma.notification.findMany({ where: { dedupeKey: systemAlertDedupeKey(ALERT_ISSUE.UNAVAILABLE) } });
         assert.equal(rows.length, 1, "one alert for the one OWNER");
         assert.equal(rows[0].recipientId, USERS.OWNER.adminId);

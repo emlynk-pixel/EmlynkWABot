@@ -168,6 +168,8 @@ export function createPreflight({ db = null, logger = console, alert = () => {},
         maybeRun,
         passed: () => state.status === PREFLIGHT_STATUS.PASSED,
         state: () => ({ ...state }),
+        // Resolves when no run is in progress (tests await a run a request started in the background).
+        whenIdle: () => (running ?? Promise.resolve()).then(() => undefined, () => undefined),
     };
 }
 

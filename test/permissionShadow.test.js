@@ -284,7 +284,9 @@ describe("a deliberately wrong permission is logged; reverted, it is clean again
     test("ANALYST call_logs.view, TEAM_LEAD visa.submit and TEAM_LEAD overview.view_full flipped in access_role_permission", async () => {
         const logger = recorder();
         const results = [];
-        const shadow = createPermissionShadow({ mode: "shadow", resolver: createPermissionResolver({ db: prisma, logger: recorder() }), logger, logIntervalMs: 0, onResult: (r) => results.push(r) });
+        // Pairs are edited directly in the database without a version bump, so the role cache (4f, up to 60 s)
+        // is turned off here to see each flip and the revert at once.
+        const shadow = createPermissionShadow({ mode: "shadow", resolver: createPermissionResolver({ db: prisma, logger: recorder(), roleCacheTtlMs: 0 }), logger, logIntervalMs: 0, onResult: (r) => results.push(r) });
         const base = await startApp({ permissionShadow: shadow });
         const probes = [
             ["ANALYST", "GET", `/api/admin/candidates/${ALLOCATED.ANALYST}/call-logs`, "call_logs.view", "route"],

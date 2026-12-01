@@ -4,8 +4,15 @@
 //                   : (role pairs granted) ∪ user GRANT overrides − user REVOKE overrides
 //
 // Sources: access_settings_version (state), access_role + access_role_permission (role attributes and
-// pairs), user_permission_override (per user). Three small indexed queries per resolve, none for OWNER
-// or a retired role.
+// pairs), user_permission_override (per user). None for OWNER or a retired role.
+// Phase 4f (D10), per resolve:
+//   1 round trip   ONE statement reads the version (fresh, every time) and this user's overrides
+//   + 1 on a miss  the role's attributes and pairs, from a cache keyed by (role, version) with a TTL of at
+//                  most 60 s otherwise. An entry is used only when its version equals the version just read;
+//                  an unreadable version never uses or fills the cache. The cache holds role rows only (never
+//                  overrides, never a state). Failed loads are never cached.
+//   fallback       if the combined statement fails or answers an unexpected shape, the Phase 3 path runs
+//                  (version, role, overrides separately), so every failure is classified exactly as before.
 //
 // State (7.4), decided on EVERY resolve, never cached:
 //   baseline      access_settings_version was read and equals ACCESS_SETTINGS_BASELINE_VERSION (0)
@@ -97,10 +104,14 @@ export function createPermissionResolver({
     lastGoodMaxEntries = 1000,
     logIntervalMs = 60_000,
     reseedMissingPairs = null,
+    // Role-pair cache TTL (D10: at most 60 s; 0 disables the cache).
+    roleCacheTtlMs = 60_000,
     now = Date.now,
     logger = console,
 } = {}) {
     const lastGood = new Map(); // userId -> { role, permissions, attributes, at }
+    const roleCache = new Map(); // role -> { version, rows, at }: role rows only
+    const cacheTtl = Math.max(0, Math.min(Number(roleCacheTtlMs) || 0, 60_000));
     const log = createThrottledLog(logger, logIntervalMs, now);
 
     const query = async (sql, ...params) => {
@@ -108,16 +119,56 @@ export function createPermissionResolver({
         return withTimeout(Promise.resolve().then(() => client.$queryRawUnsafe(sql, ...params)), queryTimeoutMs);
     };
 
+    const stateOf = (value) => {
+        const version = parseSettingsVersion(value);
+        if (version === null) return { state: ACCESS_STATE.UNDETERMINED, reason: "version_unparseable" };
+        return { state: version === ACCESS_SETTINGS_BASELINE_VERSION ? ACCESS_STATE.BASELINE : ACCESS_STATE.CHANGED, version };
+    };
+
     async function readState() {
         try {
             const rows = await query(`SELECT "version" FROM "access_settings_version" WHERE "id" = $1::smallint`, ACCESS_SETTINGS_ROW_ID);
             if (!Array.isArray(rows) || rows.length !== 1) return { state: ACCESS_STATE.UNDETERMINED, reason: "version_row_missing" };
-            const version = parseSettingsVersion(rows[0]?.version);
-            if (version === null) return { state: ACCESS_STATE.UNDETERMINED, reason: "version_unparseable" };
-            return { state: version === ACCESS_SETTINGS_BASELINE_VERSION ? ACCESS_STATE.BASELINE : ACCESS_STATE.CHANGED, version };
+            return stateOf(rows[0]?.version);
         } catch (error) {
             return { state: ACCESS_STATE.UNDETERMINED, reason: error instanceof ResolverTimeoutError ? "version_timeout" : "version_unreadable", error };
         }
+    }
+
+    // The single round trip: the version (fresh) and this user's overrides. Always one row at least.
+    // { stateRead, overrideRows } or null (failed or an unexpected shape: the caller falls back).
+    async function readStateAndOverrides(userId) {
+        let rows;
+        try {
+            rows = await query(
+                `SELECT v."present", v."version", o."permission_key", o."effect"
+                 FROM (SELECT EXISTS (SELECT 1 FROM "access_settings_version" WHERE "id" = $1::smallint) AS "present",
+                              (SELECT "version" FROM "access_settings_version" WHERE "id" = $1::smallint) AS "version") v
+                 LEFT JOIN "user_permission_override" o ON o."user_id" = $2`,
+                ACCESS_SETTINGS_ROW_ID,
+                userId
+            );
+        } catch {
+            return null;
+        }
+        if (!Array.isArray(rows) || !rows.length || typeof rows[0]?.present !== "boolean") return null;
+        const stateRead = rows[0].present ? stateOf(rows[0].version) : { state: ACCESS_STATE.UNDETERMINED, reason: "version_row_missing" };
+        const overrideRows = rows.filter((row) => row.permission_key !== null && row.permission_key !== undefined).map((row) => ({ permission_key: row.permission_key, effect: row.effect }));
+        return { stateRead, overrideRows };
+    }
+
+    // Role rows from the (role, version) cache when it holds this exact version and is fresh; otherwise one
+    // query, stored only when it succeeded and the version is known.
+    async function roleRowsFor(role, stateRead, { fresh = false } = {}) {
+        const known = stateRead.state !== ACCESS_STATE.UNDETERMINED;
+        const cached = roleCache.get(role);
+        if (!fresh && known && cacheTtl > 0 && cached && cached.version === stateRead.version && now() - cached.at <= cacheTtl) return cached.rows;
+        const rows = await readRole(role);
+        if (known && cacheTtl > 0) {
+            roleCache.set(role, { version: stateRead.version, rows, at: now() });
+            if (roleCache.size > 100) roleCache.delete(roleCache.keys().next().value);
+        }
+        return rows;
     }
 
     const readRole = (role) => query(
@@ -197,15 +248,17 @@ export function createPermissionResolver({
             return { status: RESOLVE_STATUS.OK, source: SOURCE.RETIRED, state: null, permissions: new Set(), attributes: null, missing: [] };
         }
 
-        const stateRead = await readState();
+        // One round trip; the Phase 3 path only when it fails (failures then classified exactly as before).
+        const combined = await readStateAndOverrides(userId);
+        const stateRead = combined?.stateRead ?? await readState();
         const { state } = stateRead;
         if (state === ACCESS_STATE.UNDETERMINED) log("Access settings version unreadable; treated as changed", { role, reason: stateRead.reason, ...(stateRead.error ? { errorType: safeErrorInfo(stateRead.error).errorType } : {}) });
 
         let roleRows;
-        let overrideRows;
+        let overrideRows = combined?.overrideRows ?? null;
         try {
-            roleRows = await readRole(role);
-            overrideRows = await readOverrides(userId);
+            roleRows = await roleRowsFor(role, stateRead);
+            overrideRows ??= await readOverrides(userId);
         } catch (error) {
             if (state === ACCESS_STATE.BASELINE) {
                 const builtIn = isBuiltIn(role);
@@ -227,7 +280,7 @@ export function createPermissionResolver({
         if (result.missing.length && state !== ACCESS_STATE.BASELINE && reseedMissingPairs && isBuiltIn(role)) {
             try {
                 await reseedMissingPairs(role, [...result.missing]);
-                result = effectiveFrom(role, state, parseRoleRows(await readRole(role)), overrideRows);
+                result = effectiveFrom(role, state, parseRoleRows(await roleRowsFor(role, stateRead, { fresh: true })), overrideRows);
             } catch (error) {
                 log("Missing permission pairs not re-seeded", { role, errorType: safeErrorInfo(error).errorType });
             }
@@ -242,5 +295,6 @@ export function createPermissionResolver({
         resolve,
         // Tests only: what is held in memory (never a state).
         lastGoodSize: () => lastGood.size,
+        roleCacheSize: () => roleCache.size,
     };
 }
