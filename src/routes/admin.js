@@ -697,7 +697,14 @@ export function createAdminRouter({
         return { ...legacy, permissions: rules.narrowPageFlags(legacy.permissions) };
     };
     const narrowedAllocatedTo = (req, view) => permissionRules(req.res)?.narrowAllocatedTo(view) ?? view;
-    const candidateView = async (req, client, details) => narrowedAllocatedTo(req, await withAllocatedTo({ db: client, viewerRole: req.user.role, passportId: details?.candidate?.passportId, details: narrowedCandidateFor(req, details) }));
+    // The registration view served because of the permission side carries no "Allocated To" (the legacy
+    // registration view never does).
+    const registrationViewByPermission = (req) => !registrationOnly(req) && permissionRules(req.res)?.servesRegistrationView() === true;
+    const candidateView = async (req, client, details) => {
+        const view = narrowedCandidateFor(req, details);
+        if (view && registrationViewByPermission(req)) return view;
+        return narrowedAllocatedTo(req, await withAllocatedTo({ db: client, viewerRole: req.user.role, passportId: details?.candidate?.passportId, details: view }));
+    };
     const forbidden = (res) => res.status(403).json({ message: "Insufficient permissions" });
     // The VISA_SUBMISSION document is uploaded and removed by VISA_SUBMISSION_ROLES only (removal:
     // removeCandidateDocument checks the stored record); every other type keeps its route's tier.
