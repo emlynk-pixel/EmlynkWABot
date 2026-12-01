@@ -33,6 +33,9 @@
 // notifySystemAlert (approved in 11g, D5). Logs carry role, permission key, route pattern and group id only.
 
 import { meetsRequirements } from "./routePermissions.js";
+import {
+    allocatedToRolesFor, candidatePagePermissionsFor, candidateViewFor, documentRemoveFor, documentUploadFor, filterAccessFor, mayEnterPoliceDate, mayUpdateStage, mayVerify, overviewViewFor,
+} from "./permissionRules.js";
 import { ROUTE_GROUP_IDS, groupOfRoute } from "./routeGroups.js";
 import { ENFORCE_MODE, TIER_MESSAGE, createPermissionShadow, matchAdminRoute, permissionsEnforceMode } from "./permissionShadow.js";
 import { RESOLVE_STATUS, createPermissionResolver, parseSettingsVersion } from "./permissionResolver.js";
@@ -173,6 +176,73 @@ export function createPreflight({ db = null, logger = console, alert = () => {},
     };
 }
 
+// ---------------------------------------------------------------- the stacked in-handler rules (Phase 4d)
+
+// Deny-only checks a handler runs AFTER its own legacy check passed (D2: stacked, never replacing). Each answers
+// what permissionRules.js says for these permissions; the handler refuses only on a refusal and answers its own
+// legacy error. Placed on res.locals.permissionRules by the gate, only for a route of an ENFORCED group, after
+// the preflight passed and the resolution succeeded (an unavailable resolution has already been answered 503).
+export function bindPermissionRules(permissions) {
+    return Object.freeze({
+        mayVerify: (kind) => mayVerify(permissions, kind),
+        mayUpdateStage: (stage) => mayUpdateStage(permissions, stage),
+        documentUploadFor: (documentType) => documentUploadFor(permissions, documentType),
+        documentRemoveFor: (documentType) => documentRemoveFor(permissions, documentType),
+        mayEnterPoliceDate: () => mayEnterPoliceDate(permissions),
+        // Phase 4e, narrowest of both (D2): each takes the legacy value and returns it or something narrower.
+        ...narrowingRules(permissions),
+    });
+}
+
+const OVERVIEW_RANK = Object.freeze({ mine: 1, full: 2, system: 3 });
+
+// The value rules of section 4.4, applied on top of the legacy value; never wider than it.
+function narrowingRules(permissions) {
+    return {
+        // The candidate page: the registration view unless the permission side gives the full view.
+        servesRegistrationView: () => candidateViewFor(permissions) !== "full",
+        // The candidate-page flags: true only where both sides say true.
+        narrowPageFlags: (legacyFlags) => {
+            const allowed = candidatePagePermissionsFor(permissions);
+            return Object.fromEntries(Object.entries(legacyFlags).map(([flag, value]) => [flag, value === true && allowed[flag] === true]));
+        },
+        // "Allocated To": hidden if the permission side hides it, else only the holders both sides may see.
+        narrowAllocatedTo: (view) => {
+            if (!view || typeof view !== "object" || !Object.hasOwn(view, "allocatedTo")) return view;
+            const roles = allocatedToRolesFor(permissions);
+            if (roles === undefined) {
+                const { allocatedTo: _hidden, ...rest } = view;
+                return rest;
+            }
+            if (roles === null || !Array.isArray(view.allocatedTo)) return view;
+            return { ...view, allocatedTo: view.allocatedTo.filter((holder) => roles.includes(holder?.role)) };
+        },
+        // Overview: forbidden if the permission side forbids; else the lower of both views, the picker only if both offer it.
+        narrowOverview: (legacy, requested) => {
+            const side = overviewViewFor(permissions, requested ?? null);
+            if (side.forbidden) return { forbidden: true };
+            const view = OVERVIEW_RANK[side.view] < OVERVIEW_RANK[legacy.view] ? side.view : legacy.view;
+            return { view, canChooseView: legacy.canChooseView === true && side.canChooseView === true };
+        },
+        // List filters: each one only if both sides allow it.
+        narrowFilterAccess: (legacy) => {
+            const side = filterAccessFor(permissions);
+            return { allocation: legacy.allocation === true && side.allocation, jobRelations: legacy.jobRelations === true && side.jobRelations };
+        },
+        // The filter choices: the choices of a filter the permission side refuses are left out (as legacy does).
+        narrowFilterOptions: (options) => {
+            const side = filterAccessFor(permissions);
+            const { officers, clients, agents, ...rest } = options;
+            return {
+                ...rest,
+                ...(side.allocation && officers ? { officers } : {}),
+                ...(side.jobRelations && clients ? { clients } : {}),
+                ...(side.jobRelations && agents ? { agents } : {}),
+            };
+        },
+    };
+}
+
 // ---------------------------------------------------------------- the gate
 
 const pathOf = (req) => {
@@ -220,7 +290,7 @@ export function createPermissionGate({ config, resolveFor, preflight, stats, log
             stats.denied[group] = (stats.denied[group] ?? 0) + 1;
             return { status: 403, body: INSUFFICIENT, group };
         }
-        return { pass: true };
+        return { pass: true, permissions: resolved.permissions };
     }
 
     return async function permissionGate(req, res, next) {
@@ -238,7 +308,12 @@ export function createPermissionGate({ config, resolveFor, preflight, stats, log
         } catch {
             // the stats line is best effort
         }
-        if (decision.pass) return next();
+        if (decision.pass) {
+            // Phase 4d: the stacked in-handler rules of this enforced group, bound to the permissions already
+            // resolved for this request (no query). Absent for any other request: no extra restriction.
+            if (decision.permissions) res.locals.permissionRules = bindPermissionRules(decision.permissions);
+            return next();
+        }
         res.locals.denySource = decision.unavailable ? "gate_unavailable" : "gate";
         if (decision.unavailable) res.set("Retry-After", RETRY_AFTER_SECONDS);
         res.set("Cache-Control", "no-store");

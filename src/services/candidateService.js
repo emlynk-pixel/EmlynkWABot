@@ -1873,7 +1873,9 @@ export function parseRemoveDocumentBody(body) {
 }
 
 // POST /api/admin/candidates/:passportId/documents/:documentId/remove
-export async function removeCandidateDocument({ db, bucket, admin, passportId, documentId, reason }) {
+// permissionRemoval (Phase 4d, optional): documentType -> permissionRules.js documentRemoveFor result, passed by the
+// route only for an ENFORCED group; a stacked, deny-only check after the stored-type role check below.
+export async function removeCandidateDocument({ db, bucket, admin, passportId, documentId, reason, permissionRemoval = null }) {
     await requireCandidate(db, passportId);
     const notFound = () => new CandidateError(404, "DOCUMENT_NOT_FOUND", "This document is no longer on record for this candidate. Refresh the page.");
 
@@ -1891,6 +1893,9 @@ export async function removeCandidateDocument({ db, bucket, admin, passportId, d
         if (!row) throw notFound();
         // Checked here, on the record itself: the route can't tell the document's type from the request.
         if (row.documentType === VISA_SUBMISSION_DOCUMENT_TYPE && !hasRole(admin?.role, VISA_SUBMISSION_ROLES)) {
+            throw new CandidateError(403, "VISA_SUBMISSION_FORBIDDEN", "Insufficient permissions");
+        }
+        if (row.documentType === VISA_SUBMISSION_DOCUMENT_TYPE && permissionRemoval?.(row.documentType) === "visa_forbidden") {
             throw new CandidateError(403, "VISA_SUBMISSION_FORBIDDEN", "Insufficient permissions");
         }
 

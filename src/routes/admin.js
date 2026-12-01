@@ -293,6 +293,16 @@ export function createAdminRouter({
     router.use(requireAdmin);
     // After the ACTIVE user is loaded, before every route's requireRole: can only refuse (403/503), never admit.
     if (permissionGate) router.use(permissionGate);
+    // Phase 4d, stacked and deny-only: the permission rules the gate leaves on res.locals for a route of an ENFORCED
+    // group (absent otherwise: nothing changes). Each use below runs after its legacy check passed and answers
+    // that check's own error; res.locals.denySource is internal and never sent.
+    const permissionRules = (res) => res.locals?.permissionRules ?? null;
+    const handlerDenied = (res, send) => {
+        res.locals.denySource = "handler";
+        return send(res);
+    };
+    // Phase 4e: list filters AND-ed with the permission side (a refused filter gets the legacy 400).
+    const narrowedFilterAccess = (res, legacy) => permissionRules(res)?.narrowFilterAccess(legacy) ?? legacy;
 
     // ---------------------------------------------------------------- notifications (every role)
     // The signed-in user's own in-app notifications (notificationService.js). Always scoped to
@@ -339,8 +349,11 @@ export function createAdminRouter({
         if (resolved.forbidden) {
             return res.status(403).json({ message: "Forbidden" });
         }
+        // Phase 4e: the lower of both views; refused (as legacy) if the permission side refuses. Enforced group only.
+        const narrowed = permissionRules(res)?.narrowOverview(resolved, parsed.params.view) ?? resolved;
+        if (narrowed.forbidden) return handlerDenied(res, (r) => r.status(403).json({ message: "Forbidden" }));
         const client = await resolveDb(db);
-        return res.json(await getOverview({ db: client, ...resolved, adminId: req.user.adminId ?? null }));
+        return res.json(await getOverview({ db: client, ...narrowed, adminId: req.user.adminId ?? null }));
     });
 
     // Incomplete clients and their missing required documents. Registered
@@ -533,6 +546,7 @@ export function createAdminRouter({
     const reviewAction = (action, { reasonRequired, needsBucket, acceptsPoliceDate = false, policeDateAdminOnly = acceptsPoliceDate, parse }) => async (req, res) => {
         if (!parseReviewId(req.params.reviewId)) return invalidReviewId(res);
         if (policeDateAdminOnly && sendsPoliceDate(req.body) && !hasRole(req.user.role, ADMINS_ONLY)) return res.status(403).json(POLICE_DATE_ADMIN_ONLY);
+        if (policeDateAdminOnly && sendsPoliceDate(req.body) && permissionRules(res)?.mayEnterPoliceDate() === false) return handlerDenied(res, (r) => r.status(403).json(POLICE_DATE_ADMIN_ONLY));
         const parsed = parse ? parse(req.body) : parseReviewActionBody(req.body, { reasonRequired, acceptsPoliceDate });
         return runAction(res, parsed, needsBucket, ({ client, storage }) => {
             const { errors, ...values } = parsed;
@@ -673,7 +687,17 @@ export function createAdminRouter({
     };
     // Every response that carries the candidate page's details: candidateFor (with `permissions`), plus "Allocated
     // To" for the roles that may see it, limited to the allocated users that role may see (candidateAllocationVisibility.js).
-    const candidateView = (req, client, details) => withAllocatedTo({ db: client, viewerRole: req.user.role, passportId: details?.candidate?.passportId, details: candidateFor(req, details) });
+    // Phase 4e, narrowest of both (only for a route of an ENFORCED group; otherwise exactly the legacy value): the
+    // registration view if either side says so, the flags only where both agree, "Allocated To" only where both show it.
+    const narrowedCandidateFor = (req, details) => {
+        const legacy = candidateFor(req, details);
+        const rules = permissionRules(req.res);
+        if (!rules || !legacy || registrationOnly(req)) return legacy;
+        if (rules.servesRegistrationView()) return registrationView(details);
+        return { ...legacy, permissions: rules.narrowPageFlags(legacy.permissions) };
+    };
+    const narrowedAllocatedTo = (req, view) => permissionRules(req.res)?.narrowAllocatedTo(view) ?? view;
+    const candidateView = async (req, client, details) => narrowedAllocatedTo(req, await withAllocatedTo({ db: client, viewerRole: req.user.role, passportId: details?.candidate?.passportId, details: narrowedCandidateFor(req, details) }));
     const forbidden = (res) => res.status(403).json({ message: "Insufficient permissions" });
     // The VISA_SUBMISSION document is uploaded and removed by VISA_SUBMISSION_ROLES only (removal:
     // removeCandidateDocument checks the stored record); every other type keeps its route's tier.
@@ -694,7 +718,7 @@ export function createAdminRouter({
     // The advanced filters (candidateListFilters.js) only ever narrow the user's own candidates: the
     // scope is AND-ed with them in the database. A filter the role may not use is refused (400).
     router.get("/candidates", requireRole(CANDIDATE_READERS), async (req, res) => {
-        const parsed = parseCandidateListQuery(req.query, { filterAccess: filterAccess(req.user) });
+        const parsed = parseCandidateListQuery(req.query, { filterAccess: narrowedFilterAccess(res, filterAccess(req.user)) });
         if (parsed.errors) {
             return res.status(400).json({ message: "Invalid query parameters", errors: parsed.errors });
         }
@@ -711,14 +735,15 @@ export function createAdminRouter({
     // The choices of the advanced filters' dropdowns, limited to the filters the role may use.
     router.get("/candidate-filter-options", requireRole(CANDIDATE_READERS), async (req, res) => {
         const client = await resolveDb(db);
-        return res.json(await listCandidateFilterOptions({ db: client, user: req.user }));
+        const options = await listCandidateFilterOptions({ db: client, user: req.user });
+        return res.json(permissionRules(res)?.narrowFilterOptions(options) ?? options);
     });
 
     // Search-box suggestions: the list's own roles, search and scope (never a wider set), at most a
     // few rows with only the name, passport number and NIC the list already shows. allocation
     // (Work Allocation's view) only for the roles that may filter by it.
     router.get("/candidate-suggestions", requireRole(CANDIDATE_READERS), async (req, res) => {
-        const parsed = parseSuggestionQuery(req.query, { filterAccess: filterAccess(req.user) });
+        const parsed = parseSuggestionQuery(req.query, { filterAccess: narrowedFilterAccess(res, filterAccess(req.user)) });
         if (parsed.errors) {
             return res.status(400).json({ message: "Invalid query parameters", errors: parsed.errors });
         }
@@ -779,6 +804,7 @@ export function createAdminRouter({
         if (!isValidCandidateIdParam(req.params.passportId)) return invalidCandidateId(res);
         if (!isCandidateStage(req.params.stage)) return res.status(404).json({ message: "Stage not found" });
         if (registrationOnly(req) && req.params.stage !== REGISTRATION_STAGE) return forbidden(res);
+        if (permissionRules(res)?.mayUpdateStage(req.params.stage) === false) return handlerDenied(res, forbidden);
         const parsed = parseStageBody(req.body, req.params.stage);
         if (parsed.errors) {
             return res.status(400).json({ message: "Invalid request body", errors: parsed.errors });
@@ -798,6 +824,7 @@ export function createAdminRouter({
         const parsed = parseVerificationBody(req.body);
         if (parsed.errors) return res.status(400).json({ message: "Invalid request body", errors: parsed.errors });
         if (!mayVerify(req.user, parsed.values.kind)) return forbidden(res);
+        if (permissionRules(res)?.mayVerify(parsed.values.kind) === false) return handlerDenied(res, forbidden);
         const client = await resolveDb(db);
         return candidateAction(res, async () => res.json(await candidateView(req, client, await setCandidateVerification({
             db: client, actor: req.user, passportId: await storedCandidateId(client, req.params.passportId, req.user), ...parsed.values,
@@ -828,6 +855,9 @@ export function createAdminRouter({
         }
         if (registrationOnly(req) && !REGISTRATION_DOCUMENTS.includes(parsed.values.documentType)) return forbidden(res);
         if (!mayManageDocumentType(req, parsed.values.documentType)) return visaSubmissionForbidden(res);
+        const permissionUpload = permissionRules(res)?.documentUploadFor(parsed.values.documentType);
+        if (permissionUpload === "forbidden") return handlerDenied(res, forbidden);
+        if (permissionUpload === "visa_forbidden") return handlerDenied(res, visaSubmissionForbidden);
         const [client, storage] = await Promise.all([resolveDb(db), resolveBucket(bucket)]);
         return candidateAction(res, async () => res.json(await createUploadTarget({
             db: client,
@@ -847,6 +877,9 @@ export function createAdminRouter({
         }
         if (registrationOnly(req) && !REGISTRATION_DOCUMENTS.includes(parsed.values.documentType)) return forbidden(res);
         if (!mayManageDocumentType(req, parsed.values.documentType)) return visaSubmissionForbidden(res);
+        const permissionUpload = permissionRules(res)?.documentUploadFor(parsed.values.documentType);
+        if (permissionUpload === "forbidden") return handlerDenied(res, forbidden);
+        if (permissionUpload === "visa_forbidden") return handlerDenied(res, visaSubmissionForbidden);
         const [client, storage] = await Promise.all([resolveDb(db), resolveBucket(bucket)]);
         // A VISA_SUBMISSION upload also answers stageCompletion (candidateService.js storeCandidateDocument).
         return candidateAction(res, async () => res.json(await candidateView(req, client, await finalizeUpload({
@@ -877,6 +910,8 @@ export function createAdminRouter({
             passportId: await storedCandidateId(client, req.params.passportId, req.user),
             documentId: req.params.documentId,
             reason: parsed.values.reason,
+            // Phase 4d: stacked on the stored-type check (VISA_SUBMISSION needs visa.submit), enforced group only.
+            permissionRemoval: permissionRules(res) ? (documentType) => permissionRules(res).documentRemoveFor(documentType) : null,
         }))));
     });
 
