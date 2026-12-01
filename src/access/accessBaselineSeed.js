@@ -14,7 +14,8 @@
 // never overwritten, and a missing pair is re-inserted on its own. Rows that differ from the
 // baseline are only counted and reported.
 //
-// Not imported by the running application.
+// The running application imports only its constants (the baseline settings version, through
+// permissionResolver.js); it never runs the seed or insertMissingRolePairs. Nothing enforces permissions yet.
 
 import { PERMISSION_KEYS, isPermissionKey } from "./permissionCatalog.js";
 import { BASELINE_ROLES, BASELINE_ROLE_ATTRIBUTES, BASELINE_ROLE_PERMISSIONS, BASELINE_UNALLOCATING_ROLES } from "./permissionBaseline.js";
@@ -179,6 +180,41 @@ async function insertMissing(tx, seed) {
         pairsInsertedByRole,
         versionInserted: insertedVersion.length > 0,
     };
+}
+
+// The 7.4 "insert-only re-seed of the missing pair" for ONE built-in role (changed state). Inserts the
+// baseline value of each named pair that has no row (and the role row if it is missing), ON CONFLICT DO
+// NOTHING: a pair an admin set to false is a row and is never touched. Returns the keys inserted.
+// Phase 3: NOT called by the running application (no database writes); only the resolver's injectable
+// `reseedMissingPairs` hook uses it, in tests on PGlite.
+export async function insertMissingRolePairs(db, roleKey, permissionKeys) {
+    const seed = buildBaselineSeed();
+    const role = seed.roles.find((candidate) => candidate.key === roleKey);
+    if (!role) throw new AccessSeedError("NOT_A_SYSTEM_ROLE", "Only a built-in role is re-seeded from the baseline");
+    const wanted = new Set(permissionKeys);
+    const pairs = seed.pairs.filter((pair) => pair.roleKey === roleKey && wanted.has(pair.permissionKey));
+    if (!pairs.length) return [];
+    return db.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(
+            `INSERT INTO "access_role" ("key", "label", "is_system", "is_protected", "candidate_scope", "allocation_target", "unallocates_on_role_change")
+             VALUES ($1, $2, $3::boolean, $4::boolean, $5, $6::boolean, $7::boolean)
+             ON CONFLICT ("key") DO NOTHING`,
+            role.key, role.label, role.isSystem, role.isProtected, role.candidateScope, role.allocationTarget, role.unallocatesOnRoleChange
+        );
+        const params = [];
+        const values = pairs.map((pair) => {
+            const base = params.length;
+            params.push(pair.roleKey, pair.permissionKey, pair.granted);
+            return `($${base + 1}, $${base + 2}, $${base + 3}::boolean)`;
+        });
+        const inserted = await tx.$queryRawUnsafe(
+            `INSERT INTO "access_role_permission" ("role_key", "permission_key", "granted") VALUES ${values.join(", ")}
+             ON CONFLICT ("role_key", "permission_key") DO NOTHING
+             RETURNING "permission_key"`,
+            ...params
+        );
+        return inserted.map((row) => row.permission_key);
+    });
 }
 
 // db: a Prisma client (raw queries only; no generated model is used). apply=false is a dry run in a

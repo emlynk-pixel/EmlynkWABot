@@ -1,7 +1,9 @@
 // Permission catalog (access-notification-audit.md sections 2a, 4.1, 4.4, 4.5).
 //
-// Phase 1: data only. Nothing in the running application imports this module; the role checks in
-// middleware/requireRole.js, routes/*.js and the services stay the only enforcement. The parity
+// Data only. Used by the running application only through src/access/permissionResolver.js, which
+// src/createApp.js (shadow mode) and src/routes/auth.js (/auth/me `permissions`) use; nothing enforces
+// permissions yet: the role checks in middleware/requireRole.js, routes/*.js and the services stay the
+// only enforcement. The parity
 // tests (test/permissionParity*.test.js) prove that the baseline in permissionBaseline.js gives
 // every role exactly what the code gives it today.
 //

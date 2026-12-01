@@ -8,6 +8,12 @@ import { trustProxyHops } from "./config/env.js";
 import { createAdminFrontendRouter, DEFAULT_ADMIN_DIST_DIR } from "./adminFrontend.js";
 import { createPublicCandidateDetailsRouter, PUBLIC_CANDIDATE_DETAILS_PATH } from "./routes/publicCandidateDetails.js";
 import { createTaskRouter } from "./routes/tasks.js";
+import { createPermissionShadow, permissionsEnforceMode } from "./access/permissionShadow.js";
+import { createPermissionResolver } from "./access/permissionResolver.js";
+
+// Permission shadow mode (src/access/permissionShadow.js): PERMISSIONS_ENFORCE=shadow only; null (nothing
+// mounted, no per-request work) when it is unset, off, unknown or "enforce" (not available yet).
+export const createDefaultPermissionShadow = () => createPermissionShadow({ mode: permissionsEnforceMode(), resolver: createPermissionResolver() });
 
 // Candidate documents are uploaded from the admin's browser straight to
 // Supabase Storage, to a signed URL the API issues, so the admin page may
@@ -28,7 +34,9 @@ export const FORM_BRANDING_API_PATH = "/api/admin/settings/form-branding";
 // Candidate Extra Details router.
 // onServerError: told about every 500 (the Owner's System Alert); the process entries
 // (app.js, httpHandler.js) pass createSystemAlertReporter, the tests leave it unset.
-export function createApp({ adminDistDir = DEFAULT_ADMIN_DIST_DIR, authRouter = authRoutes, adminApiRouter = createAdminRouter(), adminFrontendLimiter, publicCandidateRouter = createPublicCandidateDetailsRouter(), taskRouter = createTaskRouter(), onServerError = null } = {}) {
+// permissionShadow: the shadow-mode middleware or null (tests pass their own; the default reads
+// PERMISSIONS_ENFORCE). It only observes: the admin router's role checks keep deciding.
+export function createApp({ adminDistDir = DEFAULT_ADMIN_DIST_DIR, authRouter = authRoutes, adminApiRouter = createAdminRouter(), adminFrontendLimiter, publicCandidateRouter = createPublicCandidateDetailsRouter(), taskRouter = createTaskRouter(), onServerError = null, permissionShadow = createDefaultPermissionShadow() } = {}) {
     const app = express();
 
     // Don't advertise the framework (SEC-015).
@@ -85,7 +93,8 @@ export function createApp({ adminDistDir = DEFAULT_ADMIN_DIST_DIR, authRouter = 
     app.use("/api/tasks", taskRouter);
 
     // Admin dashboard API (a Supabase session of an ACTIVE application user required).
-    app.use("/api/admin", adminApiRouter);
+    // Shadow mode only (permissionShadow first): observes each response after it is sent; changes nothing.
+    app.use("/api/admin", ...(permissionShadow ? [permissionShadow] : []), adminApiRouter);
 
     // Admin dashboard (built React app from admin/), same origin as /auth.
     app.use("/admin", createAdminFrontendRouter({ distDir: adminDistDir, ...(adminFrontendLimiter ? { apiLimiter: adminFrontendLimiter } : {}) }));

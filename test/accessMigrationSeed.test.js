@@ -390,23 +390,28 @@ describe("access baseline seed (insert-only)", () => {
     });
 });
 
-describe("isolation: the running application does not use the new tables, the seed or src/access", () => {
+describe("isolation: only createApp.js and routes/auth.js use src/access; nothing outside src/access names the new tables or the seed", () => {
     const sourceFiles = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) return sourceFiles(full);
         return /\.(m?js|ts)$/.test(entry.name) ? [full] : [];
     });
 
-    test("no file under src/ (outside src/access) or api/ imports src/access or names a new table", () => {
+    // Phase 3: exactly these two files import src/access (shadow mode and /auth/me `permissions`); a third
+    // importer fails. No file outside src/access names a new table or model (the SQL stays in src/access).
+    const ALLOWED_ACCESS_IMPORTERS = ["src/createApp.js", "src/routes/auth.js"];
+    test("only src/createApp.js and src/routes/auth.js import src/access; no file under src/ (outside src/access) or api/ names a new table", () => {
         const files = [...sourceFiles(path.join(ROOT, "src")), ...sourceFiles(path.join(ROOT, "api"))]
             .filter((file) => !file.startsWith(path.join(ROOT, "src", "access") + path.sep));
-        const offenders = files.filter((file) => {
+        const relative = (file) => path.relative(ROOT, file).split(path.sep).join("/");
+        const importers = files.filter((file) => /from\s+["'][^"']*\/access\/|import\(\s*["'][^"']*\/access\//.test(fs.readFileSync(file, "utf8")));
+        assert.deepEqual(importers.map(relative).sort(), ALLOWED_ACCESS_IMPORTERS);
+        const naming = files.filter((file) => {
             const text = fs.readFileSync(file, "utf8");
-            return /from\s+["'][^"']*\/access\/|import\(\s*["'][^"']*\/access\//.test(text)
-                || NEW_TABLES.some((table) => text.includes(`"${table}"`) || text.includes(`'${table}'`))
+            return NEW_TABLES.some((table) => text.includes(`"${table}"`) || text.includes(`'${table}'`))
                 || /\b(accessRole|accessRolePermission|userPermissionOverride|notificationTypeSetting|notificationRecipientRule|accessConfigRevision|accessSettingsVersion)\b/.test(text);
         });
-        assert.deepEqual(offenders.map((file) => path.relative(ROOT, file)), []);
+        assert.deepEqual(naming.map(relative), []);
     });
 
     test("no npm script, Prisma config or deploy file runs the seed", () => {

@@ -4,6 +4,8 @@ import { createApiRateLimiter } from "../middleware/apiRateLimiter.js";
 import { createAuthenticateIdentity, createRequireActiveUser } from "../middleware/requireActiveUser.js";
 import { activateOnPasswordSignIn, completeInvitation, invitationStatus, parseNameBody, updateOwnName, UserAccountError } from "../services/userAccountService.js";
 import { resolveDb } from "../utils/resolveClients.js";
+import { RESOLVE_STATUS, createPermissionResolver } from "../access/permissionResolver.js";
+import { settleWithin } from "../utils/storageTimeout.js";
 
 // Session endpoints. Sign-in, sign-out, password recovery and the invitation
 // email itself are Supabase Auth's (the admin app calls it directly with the
@@ -14,8 +16,23 @@ import { resolveDb } from "../utils/resolveClients.js";
 // The profile the admin app gets: no Supabase identity, credential or token.
 const toProfile = (user) => ({ userId: user.adminId, email: user.email, name: user.name, role: user.role, status: user.status });
 
-// verifyAccessToken and apiLimiter can be replaced in tests.
-export function createAuthRouter({ db, verifyAccessToken, apiLimiter = createApiRateLimiter() } = {}) {
+// GET /auth/me also answers `permissions`: the user's effective permission keys (src/access/
+// permissionResolver.js, read only), computed on every call whatever PERMISSIONS_ENFORCE is. Additive
+// and informational in Phase 3 (the role checks still decide). When they cannot be determined in time
+// (database error, timeout, unavailable) the field is left out; the request never fails because of it.
+const PERMISSIONS_TIMEOUT_MS = 1500;
+async function permissionsOf(resolver, user, timeoutMs) {
+    try {
+        // A bounded wait (utils/storageTimeout.js settleWithin): on timeout it answers { data, error }, no status.
+        const resolved = await settleWithin(Promise.resolve().then(() => resolver.resolve({ adminId: user.adminId, role: user.role })), timeoutMs, "permissions");
+        return resolved?.status === RESOLVE_STATUS.OK && resolved.permissions instanceof Set ? [...resolved.permissions].sort() : null;
+    } catch {
+        return null;
+    }
+}
+
+// verifyAccessToken, apiLimiter and permissionResolver can be replaced in tests.
+export function createAuthRouter({ db, verifyAccessToken, apiLimiter = createApiRateLimiter(), permissionResolver = createPermissionResolver({ db }), permissionsTimeoutMs = PERMISSIONS_TIMEOUT_MS } = {}) {
     const router = express.Router();
 
     router.use((req, res, next) => {
@@ -36,8 +53,9 @@ export function createAuthRouter({ db, verifyAccessToken, apiLimiter = createApi
         }
         return next();
     };
-    router.get("/me", apiLimiter, authenticate, completeOnPasswordSignIn, loadActiveUser, (req, res) => {
-        res.json({ user: toProfile(req.user) });
+    router.get("/me", apiLimiter, authenticate, completeOnPasswordSignIn, loadActiveUser, async (req, res) => {
+        const permissions = await permissionsOf(permissionResolver, req.user, permissionsTimeoutMs);
+        res.json({ user: toProfile(req.user), ...(permissions ? { permissions } : {}) });
     });
 
     // The signed-in user changes their own name (every role; only the name). Answers the new profile.

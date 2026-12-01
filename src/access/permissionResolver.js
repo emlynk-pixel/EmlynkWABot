@@ -1,0 +1,246 @@
+// Permission resolver (access-notification-audit.md sections 4.1 and 7.4). READ ONLY: it never writes.
+//
+//   effective(user) = role is OWNER ? every catalog key
+//                   : (role pairs granted) ∪ user GRANT overrides − user REVOKE overrides
+//
+// Sources: access_settings_version (state), access_role + access_role_permission (role attributes and
+// pairs), user_permission_override (per user). Three small indexed queries per resolve, none for OWNER
+// or a retired role.
+//
+// State (7.4), decided on EVERY resolve, never cached:
+//   baseline      access_settings_version was read and equals ACCESS_SETTINGS_BASELINE_VERSION (0)
+//   changed       it was read and differs
+//   undetermined  it could not be read (error, timeout, missing row, unparseable value, missing table):
+//                 handled exactly like changed
+// Fallback per (role, permission) pair:
+//   pair present                 use the row
+//   pair missing, baseline       the code baseline for that pair (permissionBaseline.js)
+//   pair missing, changed/undet. deny that one permission and log it (role + key only). The 7.4
+//                                insert-only re-seed is NOT run by the application in Phase 3 (no
+//                                database writes): `reseedMissingPairs` is an injectable hook for tests
+//                                (accessBaselineSeed.js insertMissingRolePairs); when given, it runs and
+//                                the pairs are read once more.
+// Load failure (role or override rows unreadable):
+//   baseline     the code baseline for the role (identical to the seeded rows by definition)
+//   changed/und. never the code baseline: the last successfully LOADED set for this user and role if it
+//                is younger than lastGoodTtlMs, else { status: "unavailable" }. Failed loads are never
+//                stored. (Phase 4 turns "unavailable" into 503 ACCESS_UNAVAILABLE; Phase 3 only reports it.)
+// OWNER: every key, independent of database rows. A retired role (MANAGER): nothing, no query. An
+// unknown role with no rows: nothing.
+// Overrides on a non-grantable key (access.manage, users.manage) and keys outside the catalog are
+// ignored and logged (they can only come from a manual database edit).
+
+import { PERMISSIONS, PERMISSION_KEYS, isPermissionKey } from "./permissionCatalog.js";
+import { BASELINE_ROLE_ATTRIBUTES, BASELINE_UNALLOCATING_ROLES, baselineAttributes, baselinePermissions } from "./permissionBaseline.js";
+import { ACCESS_SETTINGS_BASELINE_VERSION, ACCESS_SETTINGS_ROW_ID } from "./accessBaselineSeed.js";
+import { RETIRED_ROLES } from "../middleware/requireRole.js";
+import { resolveDb } from "../utils/resolveClients.js";
+import { safeErrorInfo } from "../utils/safeLog.js";
+import { settleWithin } from "../utils/storageTimeout.js";
+
+export const ACCESS_STATE = Object.freeze({ BASELINE: "baseline", CHANGED: "changed", UNDETERMINED: "undetermined" });
+export const RESOLVE_STATUS = Object.freeze({ OK: "ok", UNAVAILABLE: "unavailable" });
+// Where the effective set came from.
+export const SOURCE = Object.freeze({
+    OWNER: "owner",                 // implicit, no database
+    RETIRED: "retired",             // nothing, no database
+    DATABASE: "database",           // rows (missing pairs: baseline state -> code, changed -> denied)
+    CODE_BASELINE: "code_baseline", // baseline state, rows unreadable
+    LAST_GOOD: "last_good",         // changed/undetermined state, rows unreadable, recent copy
+});
+
+const OWNER = "OWNER";
+const RETIRED = new Set(Object.values(RETIRED_ROLES));
+const isBuiltIn = (role) => Object.hasOwn(BASELINE_ROLE_ATTRIBUTES, role);
+
+export class ResolverTimeoutError extends Error {
+    constructor() {
+        super("permission query timed out");
+        this.name = "ResolverTimeoutError";
+    }
+}
+
+// A bounded wait (the existing helper, utils/storageTimeout.js settleWithin; it touches no data).
+// Rejects with ResolverTimeoutError when the query does not answer in time.
+async function withTimeout(promise, ms) {
+    const settled = await settleWithin(Promise.resolve(promise).then((value) => ({ answered: true, value })), ms, "permission query");
+    if (settled?.answered) return settled.value;
+    throw new ResolverTimeoutError();
+}
+
+// A non-negative integer from a BIGINT column (BigInt, number or digit string); null when unparseable.
+export function parseSettingsVersion(value) {
+    if (typeof value === "bigint") return value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
+    if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? value : null;
+    if (typeof value === "string" && /^\d{1,15}$/.test(value.trim())) return Number(value.trim());
+    return null;
+}
+
+// Logs one line per distinct (kind, role, key) at most once per interval: role and permission key only.
+function createThrottledLog(logger, intervalMs, now) {
+    const last = new Map();
+    return (message, fields) => {
+        const id = `${message}|${fields.role ?? ""}|${fields.permission ?? ""}|${fields.reason ?? ""}`;
+        const at = now();
+        if (last.has(id) && at - last.get(id) < intervalMs) return;
+        if (last.size > 5000) last.clear();
+        last.set(id, at);
+        logger.warn(message, fields);
+    };
+}
+
+// db: a Prisma client (raw queries only) or null for the application's (lazily imported).
+export function createPermissionResolver({
+    db = null,
+    queryTimeoutMs = 1500,
+    lastGoodTtlMs = 60_000,
+    lastGoodMaxEntries = 1000,
+    logIntervalMs = 60_000,
+    reseedMissingPairs = null,
+    now = Date.now,
+    logger = console,
+} = {}) {
+    const lastGood = new Map(); // userId -> { role, permissions, attributes, at }
+    const log = createThrottledLog(logger, logIntervalMs, now);
+
+    const query = async (sql, ...params) => {
+        const client = await resolveDb(db);
+        return withTimeout(Promise.resolve().then(() => client.$queryRawUnsafe(sql, ...params)), queryTimeoutMs);
+    };
+
+    async function readState() {
+        try {
+            const rows = await query(`SELECT "version" FROM "access_settings_version" WHERE "id" = $1::smallint`, ACCESS_SETTINGS_ROW_ID);
+            if (!Array.isArray(rows) || rows.length !== 1) return { state: ACCESS_STATE.UNDETERMINED, reason: "version_row_missing" };
+            const version = parseSettingsVersion(rows[0]?.version);
+            if (version === null) return { state: ACCESS_STATE.UNDETERMINED, reason: "version_unparseable" };
+            return { state: version === ACCESS_SETTINGS_BASELINE_VERSION ? ACCESS_STATE.BASELINE : ACCESS_STATE.CHANGED, version };
+        } catch (error) {
+            return { state: ACCESS_STATE.UNDETERMINED, reason: error instanceof ResolverTimeoutError ? "version_timeout" : "version_unreadable", error };
+        }
+    }
+
+    const readRole = (role) => query(
+        `SELECT r."candidate_scope", r."allocation_target", r."unallocates_on_role_change", p."permission_key", p."granted"
+         FROM "access_role" r LEFT JOIN "access_role_permission" p ON p."role_key" = r."key"
+         WHERE r."key" = $1`,
+        role
+    );
+    const readOverrides = (userId) => query(`SELECT "permission_key", "effect" FROM "user_permission_override" WHERE "user_id" = $1`, userId);
+
+    function rememberGood(userId, entry) {
+        if (!userId) return;
+        lastGood.delete(userId);
+        lastGood.set(userId, { ...entry, at: now() });
+        while (lastGood.size > lastGoodMaxEntries) lastGood.delete(lastGood.keys().next().value);
+    }
+
+    function recentGood(userId, role) {
+        const entry = userId ? lastGood.get(userId) : null;
+        if (!entry || entry.role !== role || now() - entry.at > lastGoodTtlMs) return null;
+        return entry;
+    }
+
+    // Role rows -> { attributes, pairs: Map(key -> granted) }; attributes null when the role has no row.
+    function parseRoleRows(rows) {
+        const pairs = new Map();
+        let attributes = null;
+        for (const row of rows ?? []) {
+            attributes ??= {
+                candidateScope: row.candidate_scope,
+                allocationTarget: Boolean(row.allocation_target),
+                unallocatesOnRoleChange: Boolean(row.unallocates_on_role_change),
+            };
+            if (row.permission_key === null || row.permission_key === undefined) continue;
+            if (!isPermissionKey(row.permission_key)) continue;
+            pairs.set(row.permission_key, row.granted === true);
+        }
+        return { attributes, pairs };
+    }
+
+    function effectiveFrom(role, state, { attributes, pairs }, overrideRows) {
+        const baseline = state === ACCESS_STATE.BASELINE;
+        const builtIn = isBuiltIn(role);
+        const code = builtIn ? baselinePermissions(role) : new Set();
+        const permissions = new Set();
+        const missing = [];
+        for (const key of PERMISSION_KEYS) {
+            if (pairs.has(key)) {
+                if (pairs.get(key)) permissions.add(key);
+            } else if (baseline && builtIn) {
+                if (code.has(key)) permissions.add(key);
+            } else if (builtIn || pairs.size > 0) {
+                missing.push(key);
+            }
+        }
+        for (const row of overrideRows ?? []) {
+            const key = row.permission_key;
+            if (!isPermissionKey(key) || !PERMISSIONS[key].grantable || (row.effect !== "GRANT" && row.effect !== "REVOKE")) {
+                log("Permission override ignored", { role, permission: isPermissionKey(key) ? key : "(not in catalog)", reason: "not_grantable_or_unknown" });
+                continue;
+            }
+            if (row.effect === "GRANT") permissions.add(key);
+            else permissions.delete(key);
+        }
+        const resolvedAttributes = attributes ?? (baseline && builtIn ? { ...baselineAttributes(role), unallocatesOnRoleChange: BASELINE_UNALLOCATING_ROLES.includes(role) } : null);
+        return { permissions, missing, attributes: resolvedAttributes };
+    }
+
+    // user: { adminId, role }. Never throws.
+    async function resolve(user) {
+        const role = user?.role;
+        const userId = user?.adminId ?? null;
+        if (role === OWNER) {
+            return { status: RESOLVE_STATUS.OK, source: SOURCE.OWNER, state: null, permissions: new Set(PERMISSION_KEYS), attributes: { ...baselineAttributes(OWNER), unallocatesOnRoleChange: false }, missing: [] };
+        }
+        if (typeof role !== "string" || !role || RETIRED.has(role)) {
+            return { status: RESOLVE_STATUS.OK, source: SOURCE.RETIRED, state: null, permissions: new Set(), attributes: null, missing: [] };
+        }
+
+        const stateRead = await readState();
+        const { state } = stateRead;
+        if (state === ACCESS_STATE.UNDETERMINED) log("Access settings version unreadable; treated as changed", { role, reason: stateRead.reason, ...(stateRead.error ? { errorType: safeErrorInfo(stateRead.error).errorType } : {}) });
+
+        let roleRows;
+        let overrideRows;
+        try {
+            roleRows = await readRole(role);
+            overrideRows = await readOverrides(userId);
+        } catch (error) {
+            if (state === ACCESS_STATE.BASELINE) {
+                const builtIn = isBuiltIn(role);
+                log("Permission rows unreadable; code baseline used (baseline state)", { role, errorType: safeErrorInfo(error).errorType });
+                return {
+                    status: RESOLVE_STATUS.OK, source: SOURCE.CODE_BASELINE, state,
+                    permissions: builtIn ? baselinePermissions(role) : new Set(),
+                    attributes: builtIn ? { ...baselineAttributes(role), unallocatesOnRoleChange: BASELINE_UNALLOCATING_ROLES.includes(role) } : null,
+                    missing: [],
+                };
+            }
+            const good = recentGood(userId, role);
+            log("Permission rows unreadable", { role, reason: good ? "last_good_used" : "unavailable", errorType: safeErrorInfo(error).errorType });
+            if (good) return { status: RESOLVE_STATUS.OK, source: SOURCE.LAST_GOOD, state, permissions: new Set(good.permissions), attributes: good.attributes, missing: [] };
+            return { status: RESOLVE_STATUS.UNAVAILABLE, state };
+        }
+
+        let result = effectiveFrom(role, state, parseRoleRows(roleRows), overrideRows);
+        if (result.missing.length && state !== ACCESS_STATE.BASELINE && reseedMissingPairs && isBuiltIn(role)) {
+            try {
+                await reseedMissingPairs(role, [...result.missing]);
+                result = effectiveFrom(role, state, parseRoleRows(await readRole(role)), overrideRows);
+            } catch (error) {
+                log("Missing permission pairs not re-seeded", { role, errorType: safeErrorInfo(error).errorType });
+            }
+        }
+        for (const key of result.missing) log("Permission pair missing; denied", { role, permission: key });
+
+        rememberGood(userId, { role, permissions: new Set(result.permissions), attributes: result.attributes });
+        return { status: RESOLVE_STATUS.OK, source: SOURCE.DATABASE, state, permissions: result.permissions, attributes: result.attributes, missing: result.missing };
+    }
+
+    return {
+        resolve,
+        // Tests only: what is held in memory (never a state).
+        lastGoodSize: () => lastGood.size,
+    };
+}

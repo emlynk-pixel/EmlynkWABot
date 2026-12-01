@@ -5,7 +5,8 @@
 //   #2 TEAM_LEAD cannot edit an imported job's suffix (importJobGroups.js SUFFIX_EDITOR_ROLES).
 //   #3 TEAM_LEAD and JOB_HANDLER may add a candidate to a job through the API (jobs.manage).
 //
-// Phase 1: data only; nothing in the running application imports this module.
+// Data only. In the running application only src/createApp.js (shadow mode) and src/routes/auth.js
+// (/auth/me `permissions`) use src/access, through the resolver; nothing enforces permissions yet.
 
 import { CANDIDATE_SCOPE, PERMISSION_KEYS } from "./permissionCatalog.js";
 
