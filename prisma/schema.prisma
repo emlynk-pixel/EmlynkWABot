@@ -1276,3 +1276,114 @@ model ImportJobGroup {
   @@unique([interviewDate, suffix], map: "import_job_group_date_suffix_key")
   @@map("import_job_group")
 }
+
+// Access & Notification Management (access-notification-audit.md section 5). Additive only:
+// migration 20261201120000_access_management_tables. NOT used by the running application yet:
+// nothing imports these models until the resolver phase. The permission catalog lives in code
+// (src/access/permissionCatalog.js); these tables store only who holds which key.
+// No foreign key to "user" or auth.users: user ids are plain TEXT (public."user".admin_id), so
+// nothing here locks, references or constrains an existing table. user.role stays TEXT.
+
+// One row per role. key equals public."user".role (built-ins: OWNER, ADMIN, TEAM_LEAD, ANALYST,
+// REGISTRATION_DESK, JOB_HANDLER; seeded by scripts/seedAccessBaseline.js).
+// candidate_scope: all | allocated. unallocates_on_role_change is explicit (section 4.4).
+model AccessRole {
+  key                     String   @id
+  label                   String
+  isSystem                Boolean  @default(false) @map("is_system")
+  isProtected             Boolean  @default(false) @map("is_protected")
+  candidateScope          String   @default("allocated") @map("candidate_scope")
+  allocationTarget        Boolean  @default(false) @map("allocation_target")
+  unallocatesOnRoleChange Boolean  @map("unallocates_on_role_change")
+  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt               DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  permissions AccessRolePermission[]
+
+  @@map("access_role")
+}
+
+// (role, permission) with an explicit granted flag: both granted and denied pairs are stored, so a
+// pair an admin set to false is a row and an insert-only seed never re-grants it.
+model AccessRolePermission {
+  roleKey       String   @map("role_key")
+  permissionKey String   @map("permission_key")
+  granted       Boolean
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  role AccessRole @relation(fields: [roleKey], references: [key], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([roleKey, permissionKey])
+  @@index([permissionKey], map: "access_role_permission_permission_key_idx")
+  @@map("access_role_permission")
+}
+
+// Per-user GRANT or REVOKE of one permission key. user_id / set_by = public."user".admin_id
+// (no foreign key, see above).
+model UserPermissionOverride {
+  userId        String   @map("user_id")
+  permissionKey String   @map("permission_key")
+  effect        String
+  setBy         String   @map("set_by")
+  setAt         DateTime @default(now()) @map("set_at") @db.Timestamptz(3)
+
+  @@id([userId, permissionKey])
+  @@map("user_permission_override")
+}
+
+// Per notification type (notificationEvents.js codes, e.g. A1_NEW_CANDIDATES_ALLOCATED). Not seeded
+// until the notification engine phase.
+model NotificationTypeSetting {
+  typeCode  String   @id @map("type_code")
+  enabled   Boolean  @default(true)
+  mandatory Boolean  @default(false)
+  updatedBy String?  @map("updated_by")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  rules NotificationRecipientRule[]
+
+  @@map("notification_type_setting")
+}
+
+// kind: ROLE (subject = role key) | USER (subject = admin_id) | DYNAMIC (subject = e.g. ASSIGNEE).
+// effect: INCLUDE | EXCLUDE.
+model NotificationRecipientRule {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  typeCode  String   @map("type_code")
+  kind      String
+  subject   String
+  effect    String
+  createdBy String?  @map("created_by")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  type NotificationTypeSetting @relation(fields: [typeCode], references: [typeCode], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([typeCode, kind, subject], map: "notification_recipient_rule_type_kind_subject_key")
+  @@map("notification_recipient_rule")
+}
+
+// Full JSON snapshot of roles, permissions, overrides and notification settings, written before
+// every save (rollback by restore, section 7.3). settings_version = the version it replaced.
+model AccessConfigRevision {
+  id              BigInt   @id @default(autoincrement())
+  settingsVersion BigInt   @map("settings_version")
+  snapshot        Json
+  reason          String?
+  createdBy       String   @map("created_by")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([settingsVersion], map: "access_config_revision_settings_version_idx")
+  @@map("access_config_revision")
+}
+
+// Single row (id = 1): bumped on every access or notification change. The seed baseline value means
+// "no change ever saved" (section 7.4).
+model AccessSettingsVersion {
+  id        Int      @id @default(1) @db.SmallInt
+  version   BigInt
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("access_settings_version")
+}
