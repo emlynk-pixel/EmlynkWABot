@@ -1,5 +1,5 @@
 import type { IconName } from "../components/Icon";
-import { ADMIN_ONLY, CANDIDATE_LIST_ROLES, DASHBOARD_ROLES, FOLLOW_UP_VIEW_ROLES, OVERVIEW_ROLES, JOB_VIEW_ROLES, MASTER_DATA_ROLES, REGISTRATION_ENTRY_ROLES, REPORT_VIEW_ROLES, ALLOCATION_ROLES, VISA_SUBMISSION_ROLES, type Role } from "../auth/roles";
+import { ADMIN_ONLY, CANDIDATE_LIST_ROLES, OVERVIEW_KEYS, DASHBOARD_ROLES, FOLLOW_UP_VIEW_ROLES, OVERVIEW_ROLES, JOB_VIEW_ROLES, MASTER_DATA_ROLES, REGISTRATION_ENTRY_ROLES, REPORT_VIEW_ROLES, ALLOCATION_ROLES, VISA_SUBMISSION_ROLES, type Role } from "../auth/roles";
 
 // Sidebar entries, plus Missing Documents
 // and Daily Report (Phase 10 scope, same design language), Audit Logs
@@ -11,43 +11,48 @@ import { ADMIN_ONLY, CANDIDATE_LIST_ROLES, DASHBOARD_ROLES, FOLLOW_UP_VIEW_ROLES
 // (src/routes/admin.js); the backend remains the authoritative check. The
 // route guards (App.tsx) open each section's pages to exactly these roles.
 // `group`: the sidebar section; everything else is Workspace.
-export type NavItem = { to: string; label: string; icon: IconName; end?: boolean; roles: readonly Role[]; group?: "Configuration" };
+// `permissions` (Phase 5): the keys any one of which the user must also hold when GET /auth/me sent
+// permissions (auth/roles.ts hasRole); without them only `roles` decides, as before.
+export type NavItem = { to: string; label: string; icon: IconName; end?: boolean; roles: readonly Role[]; permissions: readonly string[]; group?: "Configuration" };
+
+// Settings opens for an administrator who holds the key of at least one of its tabs.
+export const SETTINGS_ENTRY_KEYS: readonly string[] = ["users.manage", "sheet_sync.manage", "job_types.manage", "form_branding.manage"];
 
 export const NAV_ITEMS: NavItem[] = [
     // ADMIN, TEAM_LEAD and ANALYST (the server scopes the figures to the user).
-    { to: "/", label: "Overview", icon: "dashboard", end: true, roles: OVERVIEW_ROLES },
+    { to: "/", label: "Overview", icon: "dashboard", end: true, roles: OVERVIEW_ROLES, permissions: OVERVIEW_KEYS },
     // The Candidates list: ADMIN, TEAM_LEAD, ANALYST (their own candidates) and JOB_HANDLER (read only).
-    { to: "/candidates", label: "Candidates", icon: "group", roles: CANDIDATE_LIST_ROLES },
+    { to: "/candidates", label: "Candidates", icon: "group", roles: CANDIDATE_LIST_ROLES, permissions: ["candidates.list"] },
     // The Registration Desk's only page: the registration workflow.
-    { to: "/candidates/new", label: "Add Candidate", icon: "person_add", roles: REGISTRATION_ENTRY_ROLES },
+    { to: "/candidates/new", label: "Add Candidate", icon: "person_add", roles: REGISTRATION_ENTRY_ROLES, permissions: ["candidates.register"] },
     // Call logs marked as needing attention (ADMIN, TEAM_LEAD, ANALYST).
-    { to: "/follow-ups", label: "Need Attention", icon: "flag", roles: FOLLOW_UP_VIEW_ROLES },
+    { to: "/follow-ups", label: "Need Attention", icon: "flag", roles: FOLLOW_UP_VIEW_ROLES, permissions: ["need_attention.view"] },
     // Assigning candidates to Analysts (ADMIN and TEAM_LEAD).
-    { to: "/work-allocation", label: "Work Allocation", icon: "assignment_ind", roles: ALLOCATION_ROLES },
+    { to: "/work-allocation", label: "Work Allocation", icon: "assignment_ind", roles: ALLOCATION_ROLES, permissions: ["work_allocation.manage"] },
     // Jobs and the candidates assigned to them (ADMIN, TEAM_LEAD and JOB_HANDLER).
-    { to: "/jobs", label: "Jobs", icon: "work", roles: JOB_VIEW_ROLES },
+    { to: "/jobs", label: "Jobs", icon: "work", roles: JOB_VIEW_ROLES, permissions: ["jobs.view"] },
     // A Job's signed visa submissions extracted to storage, and the VISA SUBMISSION/ folder browser (ADMIN and TEAM_LEAD).
-    { to: "/visa-submission", label: "Visa Submission", icon: "visa_submission", roles: VISA_SUBMISSION_ROLES },
+    { to: "/visa-submission", label: "Visa Submission", icon: "visa_submission", roles: VISA_SUBMISSION_ROLES, permissions: ["visa.extract"] },
     // The recruiting partners and the employer clients they manage (ADMIN, TEAM_LEAD, JOB_HANDLER). The
     // technical route is /client-management: /clients is the candidate-documents area.
-    { to: "/agents", label: "Agents", icon: "support_agent", roles: MASTER_DATA_ROLES },
-    { to: "/client-management", label: "Client Management", icon: "apartment", roles: MASTER_DATA_ROLES },
-    { to: "/documents", label: "Documents", icon: "description", roles: DASHBOARD_ROLES },
-    { to: "/missing-documents", label: "Missing Documents", icon: "assignment_late", roles: DASHBOARD_ROLES },
-    { to: "/review", label: "Review Queue", icon: "fact_check", roles: DASHBOARD_ROLES },
-    { to: "/police", label: "Police Workflow", icon: "local_police", roles: DASHBOARD_ROLES },
+    { to: "/agents", label: "Agents", icon: "support_agent", roles: MASTER_DATA_ROLES, permissions: ["agents.manage"] },
+    { to: "/client-management", label: "Client Management", icon: "apartment", roles: MASTER_DATA_ROLES, permissions: ["clients.manage"] },
+    { to: "/documents", label: "Documents", icon: "description", roles: DASHBOARD_ROLES, permissions: ["documents.view"] },
+    { to: "/missing-documents", label: "Missing Documents", icon: "assignment_late", roles: DASHBOARD_ROLES, permissions: ["documents.view"] },
+    { to: "/review", label: "Review Queue", icon: "fact_check", roles: DASHBOARD_ROLES, permissions: ["review.view"] },
+    { to: "/police", label: "Police Workflow", icon: "local_police", roles: DASHBOARD_ROLES, permissions: ["review.view"] },
     // ADMIN and TEAM_LEAD.
-    { to: "/reports/daily", label: "Daily Report", icon: "summarize", roles: REPORT_VIEW_ROLES },
-    { to: "/audit-logs", label: "Audit Logs", icon: "history", roles: ADMIN_ONLY, group: "Configuration" },
-    { to: "/settings", label: "Settings", icon: "settings", roles: ADMIN_ONLY, group: "Configuration" },
+    { to: "/reports/daily", label: "Daily Report", icon: "summarize", roles: REPORT_VIEW_ROLES, permissions: ["reports.daily"] },
+    { to: "/audit-logs", label: "Audit Logs", icon: "history", roles: ADMIN_ONLY, permissions: ["audit_logs.view"], group: "Configuration" },
+    { to: "/settings", label: "Settings", icon: "settings", roles: ADMIN_ONLY, permissions: SETTINGS_ENTRY_KEYS, group: "Configuration" },
 ];
 
 // Settings' tabs, one URL each (SettingsPage.tsx); the breadcrumb names them too.
 // `roles`: who sees and opens the tab (the backend enforces the same per API route).
-export const SETTINGS_TABS: readonly { to: string; label: string; roles: readonly Role[] }[] = [
-    { to: "/settings/roles", label: "Change Roles", roles: ADMIN_ONLY },
-    { to: "/settings/invite", label: "Invite User", roles: ADMIN_ONLY },
-    { to: "/settings/sheet-sync", label: "Google Sheet Sync", roles: ADMIN_ONLY },
-    { to: "/settings/job-types", label: "Job Types", roles: ADMIN_ONLY },
-    { to: "/settings/candidate-form", label: "Candidate Form", roles: ADMIN_ONLY },
+export const SETTINGS_TABS: readonly { to: string; label: string; roles: readonly Role[]; permissions: readonly string[] }[] = [
+    { to: "/settings/roles", label: "Change Roles", roles: ADMIN_ONLY, permissions: ["users.manage"] },
+    { to: "/settings/invite", label: "Invite User", roles: ADMIN_ONLY, permissions: ["users.manage"] },
+    { to: "/settings/sheet-sync", label: "Google Sheet Sync", roles: ADMIN_ONLY, permissions: ["sheet_sync.manage"] },
+    { to: "/settings/job-types", label: "Job Types", roles: ADMIN_ONLY, permissions: ["job_types.manage"] },
+    { to: "/settings/candidate-form", label: "Candidate Form", roles: ADMIN_ONLY, permissions: ["form_branding.manage"] },
 ];

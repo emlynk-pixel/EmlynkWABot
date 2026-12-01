@@ -15,10 +15,10 @@ import { NAV_ITEMS, SETTINGS_TABS } from "../layout/navigation";
 
 export type Crumb = { label: string; to?: string };
 
-type Section = { to: string; label: string; end?: boolean; roles: readonly Role[] };
+type Section = { to: string; label: string; end?: boolean; roles: readonly Role[]; permissions?: readonly string[] };
 
 // Sections that are not sidebar entries but have pages under them.
-const EXTRA_SECTIONS: Section[] = [{ to: "/clients", label: "Clients", roles: DASHBOARD_ROLES }];
+const EXTRA_SECTIONS: Section[] = [{ to: "/clients", label: "Clients", roles: DASHBOARD_ROLES, permissions: ["legacy_clients.view"] }];
 
 // Fixed pages inside a section (anything else under a section is a record).
 const SUB_PAGES: Record<string, string> = {
@@ -38,7 +38,7 @@ export function breadcrumbTrail(pathname: string, recordLabel: string | null, us
     const section = SECTIONS.find((item) => inSection(pathname, item));
     if (!section) return [home, { label: "Page not found" }];
     if (pathname === section.to) return [home, { label: section.label }];
-    const linked = user === undefined || hasRole(user, section.roles);
+    const linked = user === undefined || hasRole(user, section.roles, section.permissions);
     return [home, linked ? { label: section.label, to: section.to } : { label: section.label }, { label: SUB_PAGES[pathname] ?? recordLabel ?? "Details" }];
 }
 

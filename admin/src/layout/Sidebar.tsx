@@ -53,7 +53,7 @@ export function Sidebar({ collapsed, mobileOpen, onNavigate }: SidebarProps) {
     const railOnly = collapsed && !mobileOpen;
     const { user } = useAuth();
     // Only the entries this role can use; the backend remains the authoritative gate.
-    const visibleItems = NAV_ITEMS.filter((item) => hasRole(user, item.roles));
+    const visibleItems = NAV_ITEMS.filter((item) => hasRole(user, item.roles, item.permissions));
 
     return (
         <aside

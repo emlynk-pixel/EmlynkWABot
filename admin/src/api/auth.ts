@@ -8,13 +8,17 @@ export type AppUser = {
     name: string;
     role: string;
     status: string;
+    // The user's effective permission keys (GET /auth/me `permissions`, Phase 5). Absent when the server
+    // could not determine them or sent none: the role lists in auth/roles.ts then decide alone.
+    permissions?: readonly string[];
 };
 
 // GET /auth/me — 401 without a valid session, 403 when the session has no
 // ACTIVE application user.
 export async function fetchCurrentUser(token: string, signal?: AbortSignal): Promise<AppUser> {
-    const { user } = await apiRequest<{ user: AppUser }>("/auth/me", { token, signal });
-    return user;
+    const { user, permissions } = await apiRequest<{ user: AppUser; permissions?: unknown }>("/auth/me", { token, signal });
+    const keys = Array.isArray(permissions) ? permissions.filter((key): key is string => typeof key === "string") : null;
+    return keys ? { ...user, permissions: keys } : user;
 }
 
 // PUT /auth/me/name: the signed-in user's own name (every role; only the name). Answers the new profile.

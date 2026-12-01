@@ -4,6 +4,7 @@ import {
     ADMIN_ONLY, ALLOCATION_ROLES, CANDIDATE_LIST_ROLES, CANDIDATE_VIEW_ROLES, DASHBOARD_ROLES, FOLLOW_UP_VIEW_ROLES, JOB_VIEW_ROLES, MASTER_DATA_ROLES,
     REGISTRATION_ROLES, REPORT_VIEW_ROLES, VISA_SUBMISSION_ROLES, hasRole, landingPath, type Role,
 } from "./auth/roles";
+import { SETTINGS_ENTRY_KEYS } from "./layout/navigation";
 import { RequireAuth } from "./auth/RequireAuth";
 import { AdminLayout } from "./layout/AdminLayout";
 import { CandidateDeploymentPage } from "./pages/CandidateDeploymentPage";
@@ -54,10 +55,10 @@ function HomePage() {
 // nothing of the page is rendered or requested (the API refuses them either way). An
 // allow-list: a role not named, a new one included, is refused by default. A role with
 // no page at all (an unsupported one) sees "Access Restricted" on its home page.
-function AllowRoles({ roles }: { roles: readonly Role[] }) {
+function AllowRoles({ roles, permissions }: { roles: readonly Role[]; permissions?: readonly string[] }) {
     const { user } = useAuth();
     const { pathname } = useLocation();
-    if (hasRole(user, roles)) return <Outlet />;
+    if (hasRole(user, roles, permissions)) return <Outlet />;
     const home = landingPath(user) ?? "/";
     if (pathname !== home) return <Navigate to={home} replace />;
     return (
@@ -88,64 +89,74 @@ export function AppRoutes() {
                 }
             >
                 <Route index element={<HomePage />} />
-                <Route element={<AllowRoles roles={DASHBOARD_ROLES} />}>
+                {/* Each group opens to the listed roles AND, when GET /auth/me sent permissions, to a user who holds the
+                    group's key (the same rule as the sidebar; roles.ts hasRole). */}
+                <Route element={<AllowRoles roles={DASHBOARD_ROLES} permissions={["documents.view"]} />}>
                     <Route path="documents" element={<DocumentsPage />} />
+                    <Route path="missing-documents" element={<MissingDocumentsPage />} />
+                </Route>
+                <Route element={<AllowRoles roles={DASHBOARD_ROLES} permissions={["review.view"]} />}>
                     <Route path="review" element={<ReviewQueuePage />} />
                     <Route path="review/:id" element={<ReviewDetailPage />} />
-                    {/* No longer in the sidebar (Candidates replaces it); kept for links
-                        from other pages and the client-details breadcrumb. */}
-                    <Route path="clients" element={<ClientsPage />} />
-                    <Route path="clients/:passportId" element={<ClientDetailsPage />} />
-                    <Route path="missing-documents" element={<MissingDocumentsPage />} />
                     <Route path="police" element={<PoliceWorkflowPage />} />
                 </Route>
-                <Route element={<AllowRoles roles={REPORT_VIEW_ROLES} />}>
+                {/* No longer in the sidebar (Candidates replaces it); kept for links
+                    from other pages and the client-details breadcrumb. */}
+                <Route element={<AllowRoles roles={DASHBOARD_ROLES} permissions={["legacy_clients.view"]} />}>
+                    <Route path="clients" element={<ClientsPage />} />
+                    <Route path="clients/:passportId" element={<ClientDetailsPage />} />
+                </Route>
+                <Route element={<AllowRoles roles={REPORT_VIEW_ROLES} permissions={["reports.daily"]} />}>
                     <Route path="reports/daily" element={<DailyReportPage />} />
                 </Route>
-                <Route element={<AllowRoles roles={CANDIDATE_LIST_ROLES} />}>
+                <Route element={<AllowRoles roles={CANDIDATE_LIST_ROLES} permissions={["candidates.list"]} />}>
                     <Route path="candidates" element={<CandidatesPage />} />
                 </Route>
-                <Route element={<AllowRoles roles={REGISTRATION_ROLES} />}>
+                <Route element={<AllowRoles roles={REGISTRATION_ROLES} permissions={["candidates.register"]} />}>
                     <Route path="candidates/new" element={<CandidateRegistrationPage />} />
                 </Route>
                 {/* JOB_HANDLER opens it read only (canManageCandidates decides every change); not REGISTRATION_DESK. */}
-                <Route element={<AllowRoles roles={CANDIDATE_VIEW_ROLES} />}>
+                <Route element={<AllowRoles roles={CANDIDATE_VIEW_ROLES} permissions={["candidates.view"]} />}>
                     <Route path="candidates/:passportId" element={<CandidateDeploymentPage />} />
                 </Route>
-                <Route element={<AllowRoles roles={FOLLOW_UP_VIEW_ROLES} />}>
+                <Route element={<AllowRoles roles={FOLLOW_UP_VIEW_ROLES} permissions={["need_attention.view"]} />}>
                     <Route path="follow-ups" element={<PriorityFollowUpsPage />} />
                 </Route>
                 {/* These pages also check their own roles (the same lists), as a second line. */}
-                <Route element={<AllowRoles roles={JOB_VIEW_ROLES} />}>
+                <Route element={<AllowRoles roles={JOB_VIEW_ROLES} permissions={["jobs.view"]} />}>
                     <Route path="jobs" element={<JobsPage />} />
                     <Route path="jobs/:jobId" element={<JobDetailsPage />} />
                 </Route>
-                <Route element={<AllowRoles roles={VISA_SUBMISSION_ROLES} />}>
+                <Route element={<AllowRoles roles={VISA_SUBMISSION_ROLES} permissions={["visa.extract"]} />}>
                     <Route path="visa-submission" element={<VisaSubmissionPage />} />
                 </Route>
-                <Route element={<AllowRoles roles={MASTER_DATA_ROLES} />}>
+                <Route element={<AllowRoles roles={MASTER_DATA_ROLES} permissions={["agents.manage"]} />}>
                     <Route path="agents" element={<AgentsPage />} />
                     <Route path="agents/:agentId" element={<AgentDetailsPage />} />
+                </Route>
+                <Route element={<AllowRoles roles={MASTER_DATA_ROLES} permissions={["clients.manage"]} />}>
                     <Route path="client-management" element={<ClientManagementPage />} />
                     <Route path="client-management/:clientId" element={<ClientManagementDetailsPage />} />
                 </Route>
-                <Route element={<AllowRoles roles={ALLOCATION_ROLES} />}>
+                <Route element={<AllowRoles roles={ALLOCATION_ROLES} permissions={["work_allocation.manage"]} />}>
                     <Route path="work-allocation" element={<WorkAllocationPage />} />
                 </Route>
-                <Route element={<AllowRoles roles={ADMIN_ONLY} />}>
+                <Route element={<AllowRoles roles={ADMIN_ONLY} permissions={["audit_logs.view"]} />}>
+                    <Route path="audit-logs" element={<AuditLogsPage />} />
+                </Route>
+                <Route element={<AllowRoles roles={ADMIN_ONLY} permissions={SETTINGS_ENTRY_KEYS} />}>
                     {/* Invite User and Change Roles are Settings tabs; the old URLs
                         (bookmarks, links) open the matching tab (ADMIN only, like Settings). */}
                     <Route path="invitations" element={<Navigate to="/settings/invite" replace />} />
                     <Route path="roles" element={<Navigate to="/settings/roles" replace />} />
-                    <Route path="audit-logs" element={<AuditLogsPage />} />
                     <Route path="settings" element={<SettingsPage />}>
                     {/* Settings opens the first tab the user may open (layout/navigation.ts SETTINGS_TABS). */}
                     <Route index element={<SettingsIndex />} />
-                    <Route path="roles" element={<SettingsTab roles={ADMIN_ONLY}><AdminRolesPage embedded /></SettingsTab>} />
-                    <Route path="invite" element={<SettingsTab roles={ADMIN_ONLY}><InvitationsPage embedded /></SettingsTab>} />
+                    <Route path="roles" element={<SettingsTab roles={ADMIN_ONLY} permissions={["users.manage"]}><AdminRolesPage embedded /></SettingsTab>} />
+                    <Route path="invite" element={<SettingsTab roles={ADMIN_ONLY} permissions={["users.manage"]}><InvitationsPage embedded /></SettingsTab>} />
                     <Route path="sheet-sync" element={<SheetSyncSettings />} />
-                    <Route path="job-types" element={<SettingsTab roles={ADMIN_ONLY}><JobTypesSettings /></SettingsTab>} />
-                    <Route path="candidate-form" element={<SettingsTab roles={ADMIN_ONLY}><FormBrandingSettings /></SettingsTab>} />
+                    <Route path="job-types" element={<SettingsTab roles={ADMIN_ONLY} permissions={["job_types.manage"]}><JobTypesSettings /></SettingsTab>} />
+                    <Route path="candidate-form" element={<SettingsTab roles={ADMIN_ONLY} permissions={["form_branding.manage"]}><FormBrandingSettings /></SettingsTab>} />
                     </Route>
                 </Route>
                 <Route path="*" element={<NotFoundPage />} />

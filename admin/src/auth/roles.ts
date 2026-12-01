@@ -45,6 +45,10 @@ export const DASHBOARD_ROLES: readonly Role[] = [ROLES.ADMIN];
 // The Overview tab ("/", GET /api/admin/overview): ADMIN (the whole system), TEAM_LEAD (their own
 // candidates, or the full view) and ANALYST (the candidates allocated to them). Not
 // REGISTRATION_DESK or JOB_HANDLER.
+// Any one of the three Overview keys (ADMIN holds the system one, TEAM_LEAD the full one, ANALYST their own).
+export const OVERVIEW_KEYS: readonly string[] = ["overview.view_system", "overview.view_full", "overview.view_own"];
+// Agents and Client Management carry the same role list; the same roles hold each of their keys.
+export const MASTER_DATA_KEYS: readonly string[] = ["agents.manage", "clients.manage"];
 export const OVERVIEW_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD, ROLES.ANALYST];
 // The Daily Report (src/routes/admin.js REPORT_READERS): ADMIN and TEAM_LEAD.
 export const REPORT_VIEW_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD];
@@ -72,82 +76,91 @@ export const ALLOCATION_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD];
 // candidates allocated to them, and a new candidate is unallocated.
 export const REGISTRATION_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD, ROLES.REGISTRATION_DESK];
 
-type WithRole = { role: string } | null | undefined;
+// `permissions`: the effective permission keys from GET /auth/me (Phase 5). Absent when the server could
+// not determine them: every check then falls back to the role lists alone, exactly as before.
+type WithRole = { role: string; permissions?: readonly string[] } | null | undefined;
+
+// Stacked with the role (the backend's gate is stacked beside requireRole, so a permission can only narrow
+// what the role allows, never widen it): true when there are no keys to check, when the server sent no
+// `permissions` (fallback to the role logic), or when the user holds at least one of the keys.
+export const hasAnyPermission = (user: WithRole, keys?: readonly string[]): boolean =>
+    !keys || keys.length === 0 || !user || user.permissions === undefined || keys.some((key) => user.permissions!.includes(key));
 
 // OWNER holds every ADMIN permission: a list that admits ADMIN admits OWNER too (the backend's
 // requireRole.js hasRole), so the lists here name ADMIN only. TEAM_LEAD inherits nothing: it is
 // in a list only where the list names it.
-export const hasRole = (user: WithRole, roles: readonly Role[]): boolean =>
-    Boolean(user && ((roles as readonly string[]).includes(user.role) || (user.role === ROLES.OWNER && roles.includes(ROLES.ADMIN))));
+// `keys` (optional): permission keys any one of which the user must also hold (see hasAnyPermission).
+export const hasRole = (user: WithRole, roles: readonly Role[], keys?: readonly string[]): boolean =>
+    Boolean(user && ((roles as readonly string[]).includes(user.role) || (user.role === ROLES.OWNER && roles.includes(ROLES.ADMIN))) && hasAnyPermission(user, keys));
 
 // Documents, review queue, clients, police workflow.
-export const canViewDashboard = (user: WithRole) => hasRole(user, DASHBOARD_ROLES);
+export const canViewDashboard = (user: WithRole) => hasRole(user, DASHBOARD_ROLES, ["documents.view"]);
 // The Overview tab (its figures are scoped to the user by the server).
-export const canViewOverview = (user: WithRole) => hasRole(user, OVERVIEW_ROLES);
+export const canViewOverview = (user: WithRole) => hasRole(user, OVERVIEW_ROLES, OVERVIEW_KEYS);
 // A candidate's page and its changes: details, stages, candidate documents
 // and call logs (not JOB_HANDLER, not REGISTRATION_DESK).
-export const canManageCandidates = (user: WithRole) => hasRole(user, CANDIDATE_ROLES);
+export const canManageCandidates = (user: WithRole) => hasRole(user, CANDIDATE_ROLES, ["candidates.stage_all"]);
 // Opening a candidate's page (JOB_HANDLER: read only; a link to one is shown only to these roles).
-export const canViewCandidates = (user: WithRole) => hasRole(user, CANDIDATE_VIEW_ROLES);
+export const canViewCandidates = (user: WithRole) => hasRole(user, CANDIDATE_VIEW_ROLES, ["candidates.view"]);
 // The Candidates list.
-export const canListCandidates = (user: WithRole) => hasRole(user, CANDIDATE_LIST_ROLES);
+export const canListCandidates = (user: WithRole) => hasRole(user, CANDIDATE_LIST_ROLES, ["candidates.list"]);
 // Need Attention: opening it, and flagging / completing.
-export const canViewFollowUps = (user: WithRole) => hasRole(user, FOLLOW_UP_VIEW_ROLES);
-export const canWorkFollowUps = (user: WithRole) => hasRole(user, FOLLOW_UP_ROLES);
+export const canViewFollowUps = (user: WithRole) => hasRole(user, FOLLOW_UP_VIEW_ROLES, ["need_attention.view"]);
+export const canWorkFollowUps = (user: WithRole) => hasRole(user, FOLLOW_UP_ROLES, ["need_attention.complete"]);
 // Review actions and corrections.
-export const canReview = (user: WithRole) => hasRole(user, REVIEW_ROLES);
+export const canReview = (user: WithRole) => hasRole(user, REVIEW_ROLES, ["review.act"]);
 // Setting or correcting a police slip's submitted date: ADMIN only.
-export const canCorrectPoliceDates = (user: WithRole) => hasRole(user, ADMIN_ONLY);
+export const canCorrectPoliceDates = (user: WithRole) => hasRole(user, ADMIN_ONLY, ["review.police_date"]);
 // Deleting a Priority Follow-Up (flagging and completing: every Candidates role): ADMIN only.
-export const canDeleteFollowUps = (user: WithRole) => hasRole(user, ADMIN_ONLY);
+export const canDeleteFollowUps = (user: WithRole) => hasRole(user, ADMIN_ONLY, ["need_attention.delete"]);
 // Verifying a candidate's documents (Document submission): ADMIN (an OWNER too), TEAM_LEAD and ANALYST
 // (src/services/candidateVerificationService.js DOCUMENTS_VERIFIER_ROLES; an Analyst only on allocated candidates).
 // The candidate's `permissions.verifyDocuments` from the server is what the page follows; this is the fallback.
 export const DOCUMENTS_VERIFIER_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD, ROLES.ANALYST];
-export const canVerifyDocuments = (user: WithRole) => hasRole(user, DOCUMENTS_VERIFIER_ROLES);
+export const canVerifyDocuments = (user: WithRole) => hasRole(user, DOCUMENTS_VERIFIER_ROLES, ["candidates.verify_documents"]);
 // Verifying a candidate's details (Candidate details): ADMIN only.
-export const canVerifyCandidate = (user: WithRole) => hasRole(user, ADMIN_ONLY);
+export const canVerifyCandidate = (user: WithRole) => hasRole(user, ADMIN_ONLY, ["candidates.verify_details"]);
 // Recording a candidate's final status (Departed, Visa Not Going, Cancelled, Rejected) on the candidate page: ADMIN only.
-export const canSetFinalStatus = (user: WithRole) => hasRole(user, ADMIN_ONLY);
+export const canSetFinalStatus = (user: WithRole) => hasRole(user, ADMIN_ONLY, ["candidates.final_status"]);
 // Work Allocation (the page and its API): ADMIN and TEAM_LEAD.
-export const canManageAllocations = (user: WithRole) => hasRole(user, ALLOCATION_ROLES);
+export const canManageAllocations = (user: WithRole) => hasRole(user, ALLOCATION_ROLES, ["work_allocation.manage"]);
 // "My allocated" on the Candidates list: a Team Lead sees every candidate, and an ADMIN may allocate
 // candidates to them; this narrows the list to their own (the Officer filter, analystId = themselves).
 export const canFilterOwnAllocations = (user: WithRole) => hasRole(user, [ROLES.TEAM_LEAD]);
 // The standard Daily Report (ADMIN, TEAM_LEAD), and its Summary by Roles view (ADMIN only).
-export const canViewDailyReport = (user: WithRole) => hasRole(user, REPORT_VIEW_ROLES);
-export const canViewRoleReport = (user: WithRole) => hasRole(user, ADMIN_ONLY);
+export const canViewDailyReport = (user: WithRole) => hasRole(user, REPORT_VIEW_ROLES, ["reports.daily"]);
+export const canViewRoleReport = (user: WithRole) => hasRole(user, ADMIN_ONLY, ["reports.daily_roles"]);
 // Jobs: ADMIN, TEAM_LEAD and JOB_HANDLER. No Jobs area for ANALYST or REGISTRATION_DESK.
 export const JOB_VIEW_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD, ROLES.JOB_HANDLER];
 export const JOB_MANAGE_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD, ROLES.JOB_HANDLER];
 // Creating a job type (the New job dialog's "Add job type"): ADMIN only, not JOB_HANDLER.
-export const canCreateJobTypes = (user: WithRole) => hasRole(user, ADMIN_ONLY);
-export const canViewJobs = (user: WithRole) => hasRole(user, JOB_VIEW_ROLES);
+export const canCreateJobTypes = (user: WithRole) => hasRole(user, ADMIN_ONLY, ["job_types.manage"]);
+export const canViewJobs = (user: WithRole) => hasRole(user, JOB_VIEW_ROLES, ["jobs.view"]);
 // The last two digits of a Job created by the sheet upload (the server also limits an Analyst to a Job
 // holding one of their candidates).
-export const canEditImportJobSuffix = (user: WithRole) => hasRole(user, [ROLES.ADMIN, ROLES.JOB_HANDLER, ROLES.ANALYST]);
-export const canManageJobs = (user: WithRole) => hasRole(user, JOB_MANAGE_ROLES);
+export const canEditImportJobSuffix = (user: WithRole) => hasRole(user, [ROLES.ADMIN, ROLES.JOB_HANDLER, ROLES.ANALYST], ["jobs.edit_import_suffix"]);
+export const canManageJobs = (user: WithRole) => hasRole(user, JOB_MANAGE_ROLES, ["jobs.manage"]);
 // Confirming / rejecting a candidate-submitted Candidate Form value into the candidate's record
 // (src/routes/admin.js FORM_REVIEWERS): ADMIN, TEAM_LEAD and ANALYST (an Analyst only on the candidates
 // allocated to them, which is all their candidate pages show). JOB_HANDLER sees the change but cannot apply it.
 export const FORM_REVIEW_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD, ROLES.ANALYST];
-export const canConfirmSubmittedChanges = (user: WithRole) => hasRole(user, FORM_REVIEW_ROLES);
+export const canConfirmSubmittedChanges = (user: WithRole) => hasRole(user, FORM_REVIEW_ROLES, ["form_submission.review"]);
 // The job-group Candidate Form link (Share Form > job group): ADMIN only.
-export const canShareJobGroupForm = (user: WithRole) => hasRole(user, ADMIN_ONLY);
+export const canShareJobGroupForm = (user: WithRole) => hasRole(user, ADMIN_ONLY, ["jobs.group_form_share"]);
 // "Assign to Job" on the candidate's page: an ADMIN workflow (ADMIN only). Job managers (TEAM_LEAD and
 // JOB_HANDLER) assign candidates from the Job's own page, which is the Jobs feature.
 export const canAssignJobFromCandidatePage = (user: WithRole) => hasRole(user, ADMIN_ONLY);
 // Agents and Client Management (the employer clients): ADMIN, TEAM_LEAD and JOB_HANDLER,
 // for reading and writing. The other roles get no entry and the API answers 403.
 export const MASTER_DATA_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD, ROLES.JOB_HANDLER];
-export const canManageMasterData = (user: WithRole) => hasRole(user, MASTER_DATA_ROLES);
+export const canManageMasterData = (user: WithRole) => hasRole(user, MASTER_DATA_ROLES, MASTER_DATA_KEYS);
 // Visa Submission (src/config/visaSubmission.js VISA_SUBMISSION_ROLES): downloading the merged unsigned
 // submission file, and uploading / removing the signed VISA_SUBMISSION document. ADMIN (an OWNER too)
 // and TEAM_LEAD; not ANALYST, REGISTRATION_DESK or JOB_HANDLER.
 export const VISA_SUBMISSION_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD];
-export const canUseVisaSubmission = (user: WithRole) => hasRole(user, VISA_SUBMISSION_ROLES);
+export const canUseVisaSubmission = (user: WithRole) => hasRole(user, VISA_SUBMISSION_ROLES, ["visa.submit"]);
 // Registering a new candidate.
-export const canRegisterCandidates = (user: WithRole) => hasRole(user, REGISTRATION_ROLES);
+export const canRegisterCandidates = (user: WithRole) => hasRole(user, REGISTRATION_ROLES, ["candidates.register"]);
 // Where a signed-in role lands ("/"), and where a page it can't open sends it: the Overview for
 // the Overview roles (null: ADMIN, TEAM_LEAD, ANALYST), otherwise its own first area.
 export const landingPath = (user: WithRole): string | null =>
@@ -157,7 +170,7 @@ export const isAdmin = (user: WithRole) => hasRole(user, ADMIN_ONLY);
 export const isOwner = (user: WithRole) => user?.role === ROLES.OWNER;
 // Upload in Settings > Google Sheet Sync (the bulk candidate import, src/routes/candidateImport.js):
 // ADMIN only, like every Settings tab.
-export const canImportCandidates = (user: WithRole) => hasRole(user, ADMIN_ONLY);
+export const canImportCandidates = (user: WithRole) => hasRole(user, ADMIN_ONLY, ["candidate_import.manage"]);
 // User management (src/middleware/requireRole.js ASSIGNABLE_ROLES): an OWNER changes every account
 // and gives, or invites, every role but the Owner's; an ADMIN only the accounts and roles below
 // ADMIN (never another Admin). Nobody gives the Owner role or changes an Owner account in the app:

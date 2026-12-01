@@ -55,7 +55,7 @@ export function SettingsPage() {
     if (!isAdmin(user)) {
         return <AccessRestricted>Only administrators with the <strong>ADMIN</strong> role can open Settings.</AccessRestricted>;
     }
-    const tabs = SETTINGS_TABS.filter((tab) => hasRole(user, tab.roles));
+    const tabs = SETTINGS_TABS.filter((tab) => hasRole(user, tab.roles, tab.permissions));
     return (
         <section aria-labelledby="page-title" className="space-y-5">
             <div>
@@ -77,14 +77,14 @@ export function SettingsPage() {
 // /settings: the first tab this user may open.
 export function SettingsIndex() {
     const { user } = useAuth();
-    const first = SETTINGS_TABS.find((tab) => hasRole(user, tab.roles));
+    const first = SETTINGS_TABS.find((tab) => hasRole(user, tab.roles, tab.permissions));
     return <Navigate to={first?.to ?? "/settings/roles"} replace />;
 }
 
 // A tab opened by URL by a role it is not for: nothing of it is rendered or requested.
-export function SettingsTab({ roles, children }: { roles: readonly Role[]; children: ReactNode }) {
+export function SettingsTab({ roles, permissions, children }: { roles: readonly Role[]; permissions?: readonly string[]; children: ReactNode }) {
     const { user } = useAuth();
-    if (!hasRole(user, roles)) return <AccessRestricted>Only administrators with the <strong>ADMIN</strong> role can open this section.</AccessRestricted>;
+    if (!hasRole(user, roles, permissions)) return <AccessRestricted>Only administrators with the <strong>ADMIN</strong> role can open this section.</AccessRestricted>;
     return <>{children}</>;
 }
 
