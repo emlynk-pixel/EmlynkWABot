@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 
 import { ROLES } from "../middleware/requireRole.js";
+import { resolveAllocationTargetRoles, resolveUnallocatesOnRoleChange } from "../access/roleValidation.js";
 import { USER_STATUS } from "../middleware/requireActiveUser.js";
 import {
     automaticStageMissing,
@@ -180,7 +181,12 @@ export async function listAllocationCandidates({ db, params, scope = {} }) {
 // candidates are listed separately, so those candidates can be found and moved. One grouped query for
 // the counts.
 export async function listAllocationAnalysts({ db }) {
-    const roles = allocationTargetRoles();
+    let roles;
+    try {
+        roles = await resolveAllocationTargetRoles(db);
+    } catch {
+        throw new CandidateError(503, "ACCESS_UNAVAILABLE", "Access temporarily unavailable. Please retry.");
+    }
     const [analysts, groups, unallocated, completed] = await Promise.all([
         db.user.findMany({ where: { role: { in: [...roles] }, status: USER_STATUS.ACTIVE }, select: { adminId: true, name: true, email: true, role: true }, orderBy: [{ name: "asc" }, { adminId: "asc" }] }),
         db.candidateAllocation.groupBy({ by: ["analystId"], _count: { _all: true } }),
@@ -347,7 +353,12 @@ async function lockCandidates(tx, candidateIds) {
 // checked inside the transaction (rows locked FOR SHARE so a role change or deactivation can't slip in
 // between the check and the write).
 async function lockAllocationTargets(tx, analystIds) {
-    const roles = allocationTargetRoles();
+    let roles;
+    try {
+        roles = await resolveAllocationTargetRoles(tx);
+    } catch {
+        throw new CandidateError(503, "ACCESS_UNAVAILABLE", "Access temporarily unavailable. Please retry.");
+    }
     const rows = await tx.$queryRaw`
         SELECT "admin_id" AS "adminId", "name", "role", "status" FROM "user"
         WHERE "admin_id" = ANY(${analystIds}) FOR SHARE`;
@@ -498,8 +509,11 @@ export const UNALLOCATING_ROLES = Object.freeze([ROLES.REGISTRATION_DESK, ROLES.
 // `unallocates` (optional) is the new role's unallocates_on_role_change attribute, given only by the
 // access-management role delete (src/access/accessRoles.js), which moves users to a role that may be a
 // custom role; every other caller omits it and gets exactly UNALLOCATING_ROLES.
-export async function unallocateForRoleChange(tx, { actor, holder, newRole, unallocates = UNALLOCATING_ROLES.includes(newRole) }) {
-    if (unallocates !== true) return 0;
+export async function unallocateForRoleChange(tx, { actor, holder, newRole, unallocates }) {
+    const shouldUnallocate = typeof unallocates === "boolean"
+        ? unallocates
+        : await resolveUnallocatesOnRoleChange(tx, newRole);
+    if (shouldUnallocate !== true) return 0;
     // The holder's allocation rows, locked: a concurrent reassignment or unassignment of one of them
     // runs before or after this one, and the read below sees its result. (Test fakes skip the lock.)
     if (typeof tx.$queryRaw === "function") {

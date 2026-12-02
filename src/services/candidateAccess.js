@@ -1,4 +1,7 @@
-import { ROLES, hasRole } from "../middleware/requireRole.js";
+import { ALL_ROLES } from "../middleware/requireRole.js";
+import { CANDIDATE_SCOPE } from "../access/permissionCatalog.js";
+import { BASELINE_ROLE_ATTRIBUTES } from "../access/permissionBaseline.js";
+import { validateRole } from "../access/roleValidation.js";
 
 // Which candidates a signed-in user may see and change (Work Allocation).
 // The one place the rule lives; every candidate route and every list that
@@ -13,22 +16,42 @@ import { ROLES, hasRole } from "../middleware/requireRole.js";
 //                                       Candidates route), to staff its jobs
 //   ANALYST                             only the candidates allocated to them
 //                                       (candidate_allocation.analyst_id)
+//   custom roles                        driven by access_role.candidate_scope (default allocated)
 //   anything else                       none (fails closed; a retired MANAGER too)
-
-const UNRESTRICTED_ROLES = Object.freeze([ROLES.ADMIN, ROLES.TEAM_LEAD, ROLES.REGISTRATION_DESK, ROLES.JOB_HANDLER]);
 
 // Matches no candidate: a passport ID is never empty.
 const NO_CANDIDATE = Object.freeze({ passportId: { in: [] } });
 
-export const isCandidateScoped = (user) => !hasRole(user?.role, UNRESTRICTED_ROLES);
+const VALID_SCOPES = new Set([CANDIDATE_SCOPE.ALL, CANDIDATE_SCOPE.ALLOCATED, "none"]);
+
+function scopeOfUser(user) {
+    if (!user) return "none";
+    if (VALID_SCOPES.has(user.candidateScope)) return user.candidateScope;
+    return BASELINE_ROLE_ATTRIBUTES[user.role]?.candidateScope ?? "none";
+}
+
+export const isCandidateScoped = (user) => scopeOfUser(user) !== CANDIDATE_SCOPE.ALL;
 
 // A Prisma `where` for public.candidate: {} for unrestricted roles, the
-// Analyst's own allocations otherwise. Combine with other conditions under
-// AND, never by spreading, so it can't be overridden.
+// user's own allocations when scoped to allocated, or NO_CANDIDATE (fail closed).
+// Combine with other conditions under AND, never by spreading, so it can't be overridden.
 export function candidateScope(user) {
-    if (!isCandidateScoped(user)) return {};
-    if (user?.role === ROLES.ANALYST && user.adminId) return { allocation: { is: { analystId: user.adminId } } };
+    const scope = scopeOfUser(user);
+    if (scope === CANDIDATE_SCOPE.ALL) return {};
+    if (scope === CANDIDATE_SCOPE.ALLOCATED && user?.adminId) return { allocation: { is: { analystId: user.adminId } } };
     return NO_CANDIDATE;
+}
+
+// Resolves `candidateScope` from access_role for custom-role callers that were not loaded
+// through requireActiveUser (direct service calls or test harnesses). Built-in roles never
+// depend on database rows; unknown or unavailable roles fail closed ("none").
+export async function resolveUserCandidateScope(db, user) {
+    if (!user || VALID_SCOPES.has(user.candidateScope) || ALL_ROLES.includes(user.role)) return user;
+    const check = await validateRole(db, user.role);
+    const scope = check.valid && check.roleRow && VALID_SCOPES.has(check.roleRow.candidate_scope)
+        ? check.roleRow.candidate_scope
+        : "none";
+    return { ...user, candidateScope: scope };
 }
 
 // `where` AND the user's scope (or `where` alone when unrestricted).
@@ -76,14 +99,16 @@ export const whereOnly = (fragment) => (isUnrestricted(fragment) ? {} : { where:
 // For lists computed in memory (the Police Workflow). An Analyst's set is
 // their allocations: one indexed query.
 export async function accessiblePassportIds(db, user) {
-    if (!isCandidateScoped(user)) return null;
-    const rows = await db.candidate.findMany({ where: candidateScope(user), select: { passportId: true } });
+    const scopedUser = await resolveUserCandidateScope(db, user);
+    if (!isCandidateScoped(scopedUser)) return null;
+    const rows = await db.candidate.findMany({ where: candidateScope(scopedUser), select: { passportId: true } });
     return new Set(rows.map((row) => row.passportId));
 }
 
 // True when the user may open the stored candidate `passportId`.
 export async function canAccessCandidate(db, user, passportId) {
-    if (!isCandidateScoped(user)) return true;
-    const row = await db.candidate.findFirst({ where: { AND: [{ passportId }, candidateScope(user)] }, select: { passportId: true } });
+    const scopedUser = await resolveUserCandidateScope(db, user);
+    if (!isCandidateScoped(scopedUser)) return true;
+    const row = await db.candidate.findFirst({ where: { AND: [{ passportId }, candidateScope(scopedUser)] }, select: { passportId: true } });
     return Boolean(row);
 }

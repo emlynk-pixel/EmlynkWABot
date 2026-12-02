@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 
 import { ROLES, hasRole } from "../middleware/requireRole.js";
 import { CandidateError, DOCUMENT_SUBMISSION_REQUIREMENTS, getCandidate, missingSubmissionRequirements } from "./candidateService.js";
-import { candidateScope, isCandidateScoped } from "./candidateAccess.js";
+import { candidateScope, isCandidateScoped, resolveUserCandidateScope } from "./candidateAccess.js";
 
 // Explicit, manual verification of a candidate's details and documents (candidate_verification).
 // Completing or saving data, an OCR-accepted document, or an upload never verifies anything.
@@ -70,8 +70,9 @@ export async function setCandidateVerification({ db, actor, passportId, kind, ve
     if (!mayVerify(actor, kind)) throw new CandidateError(403, "VERIFICATION_FORBIDDEN", "Insufficient permissions");
     await db.$transaction(async (tx) => {
         // Within the user's scope (an Analyst: allocated to them), exactly like the route: otherwise 404.
-        const inScope = isCandidateScoped(actor)
-            ? await tx.candidate.findFirst({ where: { AND: [{ passportId }, candidateScope(actor)] }, select: { passportId: true } })
+        const scopedActor = await resolveUserCandidateScope(tx, actor);
+        const inScope = isCandidateScoped(scopedActor)
+            ? await tx.candidate.findFirst({ where: { AND: [{ passportId }, candidateScope(scopedActor)] }, select: { passportId: true } })
             : true;
         if (!inScope) throw new CandidateError(404, "NOT_FOUND", "Candidate not found");
         const locked = await tx.$queryRaw`SELECT "passport_id" FROM "candidate" WHERE "passport_id" = ${passportId} FOR UPDATE`;

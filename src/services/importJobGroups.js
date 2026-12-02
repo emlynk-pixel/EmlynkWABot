@@ -24,7 +24,7 @@
 import crypto from "node:crypto";
 
 import { CandidateError } from "./candidateService.js";
-import { candidateScope, isCandidateScoped } from "./candidateAccess.js";
+import { candidateScope, isCandidateScoped, resolveUserCandidateScope } from "./candidateAccess.js";
 import { findAgentsByKeys, findClientsByKeys } from "./candidateImportClassifier.js";
 import { orgKey } from "./candidateImportNormalizers.js";
 import { LEDGER_ENTITY, LEDGER_OP, changesOf } from "./candidateImportLedger.js";
@@ -387,7 +387,8 @@ export const SUFFIX_EDITOR_ROLES = Object.freeze(["ADMIN", "JOB_HANDLER", "ANALY
 export async function updateImportJobSuffix({ db, actor, jobId, suffix }) {
     if (!isValidSuffix(suffix)) throw new CandidateError(400, "INVALID_SUFFIX", "Enter exactly two digits, 01 to 99.");
     return db.$transaction(async (tx) => {
-        const scope = isCandidateScoped(actor) ? { candidates: { some: { releasedAt: null, candidate: candidateScope(actor) } } } : {};
+        const scopedActor = await resolveUserCandidateScope(tx, actor);
+        const scope = isCandidateScoped(scopedActor) ? { candidates: { some: { releasedAt: null, candidate: candidateScope(scopedActor) } } } : {};
         const job = await tx.job.findFirst({ where: { id: jobId, ...scope }, select: { id: true, jobCode: true, importGroup: { select: { id: true, interviewDate: true, suffix: true } } } });
         if (!job) throw new CandidateError(404, "JOB_NOT_FOUND", "Job not found");
         if (!job.importGroup) throw new CandidateError(409, "NOT_AN_IMPORT_JOB", "Only a Job created by the sheet upload has editable last two digits.");

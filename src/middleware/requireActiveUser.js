@@ -61,7 +61,7 @@ export function createRequireActiveUser({ db, verifyAccessToken } = {}) {
             return res.status(503).json(ACCESS_UNAVAILABLE);
         }
         if (!roleCheck.valid) return res.status(403).json(ROLE_NOT_SUPPORTED);
-        req.user = user;
+        req.user = roleCheck.roleRow ? { ...user, candidateScope: roleCheck.roleRow.candidate_scope } : user;
         return next();
     };
     return [authenticate, loadActiveUser];

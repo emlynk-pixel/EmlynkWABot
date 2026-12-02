@@ -3,7 +3,7 @@ import express from "express";
 import { pipeline } from "node:stream/promises";
 
 import { createRequireActiveUser } from "../middleware/requireActiveUser.js";
-import { ALL_ROLES, hasRole, requireRole, ROLES } from "../middleware/requireRole.js";
+import { ALL_ROLES, hasRole, isValidRole, requireRole, ROLES } from "../middleware/requireRole.js";
 import { createApiRateLimiter } from "../middleware/apiRateLimiter.js";
 import { defaultPermissionGate } from "../middleware/permissionGateRegistry.js";
 import {
@@ -73,7 +73,7 @@ import {
     listFollowUps,
     parseFollowUpListQuery,
 } from "../services/callLogFollowUpService.js";
-import { accessiblePassportIds, canAccessCandidate, candidateScope, isCandidateScoped } from "../services/candidateAccess.js";
+import { accessiblePassportIds, canAccessCandidate, candidateScope, isCandidateScoped, resolveUserCandidateScope } from "../services/candidateAccess.js";
 import { withAllocatedTo } from "../services/candidateAllocationVisibility.js";
 import { filterAccess, listCandidateFilterOptions } from "../services/candidateListFilters.js";
 import {
@@ -292,6 +292,12 @@ export function createAdminRouter({
         next();
     });
     router.use(requireAdmin);
+    router.use(async (req, res, next) => {
+        if (req.user && req.user.candidateScope === undefined && !isValidRole(req.user.role)) {
+            req.user = await resolveUserCandidateScope(await resolveDb(db), req.user);
+        }
+        return next();
+    });
     // After the ACTIVE user is loaded, before every route's requireRole: can only refuse (403/503), never admit.
     if (permissionGate) router.use(permissionGate);
     // Phase 4d, stacked and deny-only: the permission rules the gate leaves on res.locals for a route of an ENFORCED

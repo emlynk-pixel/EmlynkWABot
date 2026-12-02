@@ -429,7 +429,7 @@ export function createPermissionGate({ config, control = null, latch = null, res
             stats.denied[group] = (stats.denied[group] ?? 0) + 1;
             return { status: 403, body: INSUFFICIENT, group };
         }
-        return { pass: true, permissions: resolved.permissions };
+        return { pass: true, permissions: resolved.permissions, attributes: resolved.attributes };
     }
 
     // A fault inside the gate: as before (the existing checks still decide) when this request resolved in the
@@ -476,6 +476,9 @@ export function createPermissionGate({ config, control = null, latch = null, res
             // Phase 4d: the stacked in-handler rules of this enforced group, bound to the permissions already
             // resolved for this request (no query). Absent for any other request: no extra restriction.
             if (decision.permissions) res.locals.permissionRules = bindPermissionRules(decision.permissions);
+            if (req.user && req.user.candidateScope === undefined && decision.attributes?.candidateScope) {
+                req.user.candidateScope = decision.attributes.candidateScope;
+            }
             return next();
         }
         res.locals.denySource = decision.unavailable ? "gate_unavailable" : "gate";

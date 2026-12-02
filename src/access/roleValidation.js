@@ -4,6 +4,7 @@
 
 import { ALL_ROLES, RETIRED_ROLES, ROLES, USER_MANAGER_ROLES, canManageAccount } from "../middleware/requireRole.js";
 import { PERMISSION_KEYS, canGrant } from "./permissionCatalog.js";
+import { BASELINE_ROLES, BASELINE_ROLE_ATTRIBUTES, BASELINE_UNALLOCATING_ROLES } from "./permissionBaseline.js";
 import { ACCESS_SETTINGS_BASELINE_VERSION, ACCESS_SETTINGS_ROW_ID } from "./accessBaselineSeed.js";
 import { ACCESS_STATE, effectiveFromRows, parseRoleRows, parseSettingsVersion } from "./permissionResolver.js";
 import { resolveDb } from "../utils/resolveClients.js";
@@ -174,5 +175,46 @@ export async function checkRoleGrantCeiling(db, actor, targetRole, { builtIn = A
 
     const refusedKeys = targetKeys.filter((key) => !canGrant(actorHeld, key));
     return refusedKeys.length ? { allowed: false, refusedKeys, unavailable: false } : { allowed: true };
+}
+
+const BASELINE_ALLOCATION_TARGETS = Object.freeze(
+    BASELINE_ROLES.filter((role) => BASELINE_ROLE_ATTRIBUTES[role]?.allocationTarget)
+);
+
+// Phase 8 step 3: roles that can be allocated candidates (allocation_target = true).
+// Built-in values come from the baseline (ANALYST and TEAM_LEAD); custom roles come from access_role.
+export async function resolveAllocationTargetRoles(db, { queryTimeoutMs = QUERY_TIMEOUT_MS } = {}) {
+    let client;
+    try {
+        client = await resolveDb(db);
+    } catch {
+        return [...BASELINE_ALLOCATION_TARGETS];
+    }
+    if (typeof client?.$queryRawUnsafe !== "function") return [...BASELINE_ALLOCATION_TARGETS];
+    try {
+        const rows = await withTimeout(
+            Promise.resolve().then(() => client.$queryRawUnsafe(
+                `SELECT "key" FROM "access_role" WHERE "is_system" = false AND "allocation_target" = true ORDER BY "key"`
+            )),
+            queryTimeoutMs
+        );
+        const custom = (Array.isArray(rows) ? rows : [])
+            .map((row) => row?.key)
+            .filter((key) => typeof key === "string" && key && !ALL_ROLES.includes(key) && !RETIRED.has(key));
+        return [...BASELINE_ALLOCATION_TARGETS, ...custom];
+    } catch (error) {
+        if (isMissingTableError(error)) return [...BASELINE_ALLOCATION_TARGETS];
+        throw error;
+    }
+}
+
+// Phase 8 step 3: whether changing to `newRole` unallocates candidates (unallocates_on_role_change).
+// Built-in roles reproduce today exactly (REGISTRATION_DESK and JOB_HANDLER only); custom roles read access_role.
+export async function resolveUnallocatesOnRoleChange(tx, newRole, { queryTimeoutMs = QUERY_TIMEOUT_MS } = {}) {
+    if (typeof newRole !== "string" || !newRole || RETIRED.has(newRole)) return false;
+    if (ALL_ROLES.includes(newRole)) return BASELINE_UNALLOCATING_ROLES.includes(newRole);
+    const check = await validateRole(tx, newRole, { queryTimeoutMs });
+    if (check.unavailable) throw new Error("Access temporarily unavailable");
+    return check.roleRow?.unallocates_on_role_change === true;
 }
 

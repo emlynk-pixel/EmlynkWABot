@@ -1,4 +1,5 @@
 import { ROLES, hasRole } from "../middleware/requireRole.js";
+import { resolveAllocationTargetRoles } from "../access/roleValidation.js";
 import { USER_STATUS } from "../middleware/requireActiveUser.js";
 import { businessDayRange, isValidBusinessDate } from "../utils/businessDay.js";
 import { searchTokens } from "../utils/searchText.js";
@@ -270,15 +271,15 @@ export function derivedFilterMatch({ jobTypes, status, currentStage }, filters =
 // candidates) and anyone still holding candidates (the bulk import's officers, deactivated users), so
 // those candidates can be found. Clients and Agents: those named on a job. Three small queries at
 // most, never per candidate.
-const OFFICER_ROLES = Object.freeze([ROLES.ANALYST, ROLES.TEAM_LEAD]);
 export async function listCandidateFilterOptions({ db, user }) {
     const access = filterAccess(user);
+    const officerRoles = access.allocation ? await resolveAllocationTargetRoles(db) : [];
     const byName = [{ name: "asc" }, { id: "asc" }];
     const [jobTypes, officers, clients, agents] = await Promise.all([
         activeJobTypeNames(db),
         access.allocation
             ? db.user.findMany({
-                where: { OR: [{ role: { in: [...OFFICER_ROLES] }, status: USER_STATUS.ACTIVE }, { allocatedCandidates: { some: {} } }] },
+                where: { OR: [{ role: { in: officerRoles }, status: USER_STATUS.ACTIVE }, { allocatedCandidates: { some: {} } }] },
                 select: { adminId: true, name: true, role: true, status: true },
                 orderBy: [{ name: "asc" }, { adminId: "asc" }],
             })

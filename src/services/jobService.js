@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 
 import { CandidateError, TEST_RESULT_PASS, WORKFLOW_STATUS_SELECT, candidateWorkflowStatuses, listCandidates, listPagination, resolveCandidatePassportId } from "./candidateService.js";
-import { candidateScope, isCandidateScoped } from "./candidateAccess.js";
+import { candidateScope, isCandidateScoped, resolveUserCandidateScope } from "./candidateAccess.js";
 import { onJobAssigned } from "./stageCompletion.js";
 import { JOB_SELECT, JOB_STATUS, jobSummaryView } from "./jobAssignmentReader.js";
 import { candidateMatchesJobTypes } from "./jobTypeCatalog.js";
@@ -508,24 +508,25 @@ function searchWhere(search) {
 
 // GET /api/admin/jobs
 export async function listJobs({ db, params, user }) {
+    const scopedUser = await resolveUserCandidateScope(db, user);
     const parts = JOB_VIEWS[params.view] ? [{ status: JOB_VIEWS[params.view] }] : [];
-    if (isCandidateScoped(user)) parts.push({ candidates: { some: memberWhere(user) } });
+    if (isCandidateScoped(scopedUser)) parts.push({ candidates: { some: memberWhere(scopedUser) } });
     if (params.search) parts.push(searchWhere(params.search));
     const where = { AND: parts };
     const [total, rows, counts] = await Promise.all([
         db.job.count({ where }),
         db.job.findMany({
             where,
-            select: { ...JOB_SELECT, _count: { select: { candidates: { where: memberWhere(user) } } } },
+            select: { ...JOB_SELECT, _count: { select: { candidates: { where: memberWhere(scopedUser) } } } },
             orderBy: [{ createdAt: "desc" }, { jobCode: "desc" }],
             skip: (params.page - 1) * params.pageSize,
             take: params.pageSize,
         }),
         // The three tab badges (only what the user may see).
-        db.job.groupBy({ by: ["status"], where: isCandidateScoped(user) ? { candidates: { some: memberWhere(user) } } : {}, _count: { _all: true } }),
+        db.job.groupBy({ by: ["status"], where: isCandidateScoped(scopedUser) ? { candidates: { some: memberWhere(scopedUser) } } : {}, _count: { _all: true } }),
     ]);
     const countOf = (status) => counts.find((group) => group.status === status)?._count._all ?? 0;
-    const scoped = isCandidateScoped(user) ? await assignedCounts(db, rows.map((row) => row.id)) : null;
+    const scoped = isCandidateScoped(scopedUser) ? await assignedCounts(db, rows.map((row) => row.id)) : null;
     return {
         items: rows.map((row) => listRow(row, scoped ? scoped.get(row.id) ?? 0 : row._count.candidates)),
         pagination: listPagination(params, total),
@@ -537,13 +538,14 @@ export async function listJobs({ db, params, user }) {
 // GET /api/admin/jobs/:jobId. An Analyst gets only their own candidates of the
 // job (and 404 when it holds none of theirs).
 export async function getJob({ db, jobId, user }) {
+    const scopedUser = await resolveUserCandidateScope(db, user);
     const row = await db.job.findFirst({
-        where: isCandidateScoped(user) ? { AND: [{ id: jobId }, { candidates: { some: memberWhere(user) } }] } : { id: jobId },
+        where: isCandidateScoped(scopedUser) ? { AND: [{ id: jobId }, { candidates: { some: memberWhere(scopedUser) } }] } : { id: jobId },
         select: {
             ...JOB_SELECT,
             createdBy: { select: { name: true } },
             candidates: {
-                where: memberWhere(user),
+                where: memberWhere(scopedUser),
                 // The workflow signals too: each candidate's Status is the Candidates list's own (candidateService.js).
                 select: { assignedAt: true, candidate: { select: WORKFLOW_STATUS_SELECT } },
                 orderBy: [{ assignedAt: "asc" }, { passportId: "asc" }],
@@ -552,7 +554,7 @@ export async function getJob({ db, jobId, user }) {
     });
     if (!row) throw new CandidateError(404, "JOB_NOT_FOUND", "Job not found");
     const statuses = await candidateWorkflowStatuses(db, row.candidates.map((member) => member.candidate));
-    const assigned = isCandidateScoped(user) ? (await assignedCounts(db, [row.id])).get(row.id) ?? 0 : row.candidates.length;
+    const assigned = isCandidateScoped(scopedUser) ? (await assignedCounts(db, [row.id])).get(row.id) ?? 0 : row.candidates.length;
     return {
         ...jobSummaryView(row),
         createdBy: row.createdBy?.name ?? null,
