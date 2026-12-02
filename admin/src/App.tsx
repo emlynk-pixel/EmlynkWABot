@@ -34,6 +34,7 @@ import { ResetPasswordPage } from "./pages/ResetPasswordPage";
 import { ReviewDetailPage } from "./pages/ReviewDetailPage";
 import { ReviewQueuePage } from "./pages/ReviewQueuePage";
 import { SettingsIndex, SettingsPage, SettingsTab, SheetSyncSettings } from "./pages/SettingsPage";
+import { AccessManagementSettings } from "./pages/AccessManagementSettings";
 import { FormBrandingSettings } from "./pages/FormBrandingSettings";
 import { JobTypesSettings } from "./pages/JobTypesSettings";
 import { SetupPasswordPage } from "./pages/SetupPasswordPage";
@@ -157,6 +158,7 @@ export function AppRoutes() {
                     <Route path="sheet-sync" element={<SheetSyncSettings />} />
                     <Route path="job-types" element={<SettingsTab roles={ADMIN_ONLY} permissions={["job_types.manage"]}><JobTypesSettings /></SettingsTab>} />
                     <Route path="candidate-form" element={<SettingsTab roles={ADMIN_ONLY} permissions={["form_branding.manage"]}><FormBrandingSettings /></SettingsTab>} />
+                    <Route path="access" element={<SettingsTab roles={ADMIN_ONLY} permissions={["access.manage"]}><AccessManagementSettings /></SettingsTab>} />
                     </Route>
                 </Route>
                 <Route path="*" element={<NotFoundPage />} />

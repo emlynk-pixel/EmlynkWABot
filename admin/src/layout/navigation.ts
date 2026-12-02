@@ -16,7 +16,7 @@ import { ADMIN_ONLY, CANDIDATE_LIST_ROLES, OVERVIEW_KEYS, DASHBOARD_ROLES, FOLLO
 export type NavItem = { to: string; label: string; icon: IconName; end?: boolean; roles: readonly Role[]; permissions: readonly string[]; group?: "Configuration" };
 
 // Settings opens for an administrator who holds the key of at least one of its tabs.
-export const SETTINGS_ENTRY_KEYS: readonly string[] = ["users.manage", "sheet_sync.manage", "job_types.manage", "form_branding.manage"];
+export const SETTINGS_ENTRY_KEYS: readonly string[] = ["users.manage", "sheet_sync.manage", "job_types.manage", "form_branding.manage", "access.manage"];
 
 export const NAV_ITEMS: NavItem[] = [
     // ADMIN, TEAM_LEAD and ANALYST (the server scopes the figures to the user).
@@ -55,4 +55,6 @@ export const SETTINGS_TABS: readonly { to: string; label: string; roles: readonl
     { to: "/settings/sheet-sync", label: "Google Sheet Sync", roles: ADMIN_ONLY, permissions: ["sheet_sync.manage"] },
     { to: "/settings/job-types", label: "Job Types", roles: ADMIN_ONLY, permissions: ["job_types.manage"] },
     { to: "/settings/candidate-form", label: "Candidate Form", roles: ADMIN_ONLY, permissions: ["form_branding.manage"] },
+    // Roles and user access (Phase 7; Notifications follow in Phase 10). access.manage is held only by OWNER and ADMIN.
+    { to: "/settings/access", label: "Access & Notifications", roles: ADMIN_ONLY, permissions: ["access.manage"] },
 ];

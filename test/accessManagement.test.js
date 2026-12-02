@@ -348,6 +348,10 @@ describe("grant ceiling (no escalation)", () => {
         assert.equal((await as("u-admin", rolePatch("TEAM_LEAD", [{ key: "reports.daily", granted: true }], 1))).status, 200);
         assert.equal((await as("u-admin", userPatch("u-team_lead", [{ key: "reports.daily", effect: "GRANT" }], 2))).status, 200);
         assert.equal((await as("u-admin", userPatch("u-team_lead", [{ key: "audit_logs.view", effect: "REVOKE" }], 3))).status, 200, "a REVOKE is always allowed");
+        // GET reports each role's code baseline, so the UI can block the same grants before sending them.
+        const roles = (await call("u-admin", "GET", A)).body.roles;
+        const teamLead = roles.find((role) => role.key === "TEAM_LEAD").baseline;
+        assert.deepEqual([teamLead.includes("reports.daily"), teamLead.includes("audit_logs.view")], [true, false]);
     });
 });
 

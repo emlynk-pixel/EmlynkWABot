@@ -38,7 +38,7 @@ describe("Settings tabs", () => {
         expect(sidebar().queryByRole("link", { name: "Invite User" })).toBeNull();
         expect(sidebar().queryByRole("link", { name: "Change Roles" })).toBeNull();
         expect(sidebar().getByRole("link", { name: "Audit Logs" })).toBeInTheDocument();
-        expect(tabLabels()).toEqual(["Change Roles", "Invite User", "Google Sheet Sync", "Job Types", "Candidate Form"]);
+        expect(tabLabels()).toEqual(["Change Roles", "Invite User", "Google Sheet Sync", "Job Types", "Candidate Form", "Access & Notifications"]);
         expect(screen.queryByRole("link", { name: "Configurations" })).toBeNull();
         expect(screen.queryByText(/configuration options/i)).toBeNull();
         expect(activeTab()).toBe("Change Roles");

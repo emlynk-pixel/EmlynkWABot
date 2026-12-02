@@ -197,6 +197,9 @@ export async function getAccessOverview(db) {
                 allocationTarget: row.allocation_target,
                 unallocatesOnRoleChange: row.unallocates_on_role_change,
                 pairs: pairs.filter((pair) => pair.role_key === row.key && isPermissionKey(pair.permission_key)).map((pair) => ({ key: pair.permission_key, granted: pair.granted })),
+                // The role's code baseline (catalog order): a GRANT outside it is refused as GRANT_NOT_EFFECTIVE
+                // (constraint A), so the admin UI can disable such grants instead of offering them.
+                baseline: PERMISSION_KEYS.filter((key) => baselinePermissions(row.key).has(key)),
             })),
             settingsVersion,
         };

@@ -86,7 +86,7 @@ describe("OWNER in the admin app", () => {
         for (const name of ["Overview", "Candidates", "Jobs", "Work Allocation", "Audit Logs", "Settings"]) expect(nav.getByRole("link", { name })).toBeInTheDocument();
         expect(nav.queryByRole("link", { name: "Invite User" })).toBeNull();
         const tabs = within(screen.getByRole("navigation", { name: "Settings sections" })).getAllByRole("link").map((l) => l.textContent);
-        expect(tabs).toEqual(["Change Roles", "Invite User", "Google Sheet Sync", "Job Types", "Candidate Form"]);
+        expect(tabs).toEqual(["Change Roles", "Invite User", "Google Sheet Sync", "Job Types", "Candidate Form", "Access & Notifications"]);
     });
 
     test("Change Roles: Admin and below for an Admin account, never Owner; Owner and own account locked; the Owner marked", async () => {

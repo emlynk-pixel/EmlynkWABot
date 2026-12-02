@@ -32,6 +32,15 @@ describe("permissions in the admin app (Phase 5)", () => {
         expect(hasRole(withKeys, roles.ADMIN_ONLY, SETTINGS_ENTRY_KEYS)).toBe(hasRole(roleOnly, roles.ADMIN_ONLY));
     });
 
+    test("Phase 7: baseline permissions give the Access & Notifications tab to ADMIN and OWNER and nobody else", () => {
+        const tab = SETTINGS_TABS.find((t) => t.to === "/settings/access");
+        expect(tab?.permissions).toEqual(["access.manage"]);
+        const holders = ALL_ROLES.filter((role) => hasRole(user(role, baseline(role)), tab!.roles, tab!.permissions));
+        expect(holders).toEqual(["OWNER", "ADMIN"]);
+        // Without access.manage an ADMIN loses the tab (the server refuses the API on the tier anyway).
+        expect(hasRole(user("ADMIN", baseline("ADMIN").filter((key) => key !== "access.manage")), tab!.roles, tab!.permissions)).toBe(false);
+    });
+
     test("every nav entry and settings tab names permission keys (none is left to the role alone)", () => {
         for (const item of NAV_ITEMS) expect(item.permissions.length, item.to).toBeGreaterThan(0);
         for (const tab of SETTINGS_TABS) expect(tab.permissions.length, tab.to).toBeGreaterThan(0);

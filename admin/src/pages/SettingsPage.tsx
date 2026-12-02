@@ -28,6 +28,7 @@ export const ACTIVE_RUN_POLL_MS = 5_000;
 //   /settings/sheet-sync  Google Sheet Sync                              ADMIN
 //   /settings/job-types   Job Types     (JobTypesSettings)               ADMIN
 //   /settings/candidate-form  Candidate Form (FormBrandingSettings)      ADMIN
+//   /settings/access      Access & Notifications (AccessManagementSettings)  ADMIN (access.manage)
 // /settings opens the first tab the user may open (App.tsx, SettingsIndex).
 // The old /roles and /invitations URLs redirect here.
 // The tabs themselves are listed in layout/navigation.ts (the breadcrumb names them too).
