@@ -37,7 +37,8 @@
 
 import crypto from "node:crypto";
 
-import { ALL_ROLES, ROLES, USER_MANAGER_ROLES, canAssignRole, canManageAccount, isValidRole } from "../middleware/requireRole.js";
+import { ALL_ROLES, ROLES, USER_MANAGER_ROLES, canAssignRole, isValidRole } from "../middleware/requireRole.js";
+import { canManageTargetRole, checkRoleGrantCeiling, listValidRoles, validateRole } from "../access/roleValidation.js";
 import { USER_STATUS } from "../middleware/requireActiveUser.js";
 import { AuthAdminError } from "../auth/supabaseAuthAdmin.js";
 import { unallocateForRoleChange } from "./workAllocationService.js";
@@ -74,31 +75,36 @@ export const toUserSummary = (user) => ({
 const forbidden = () => new UserAccountError(403, "FORBIDDEN", "Insufficient permissions");
 const ownerRequired = () => new UserAccountError(403, "OWNER_REQUIRED", "Only an Owner can change an Admin account, or give the Admin role.");
 const ownerLocked = () => new UserAccountError(403, "OWNER_LOCKED", "The Owner account and role can't be changed here.");
+const unavailable = () => new UserAccountError(503, "ACCESS_UNAVAILABLE", "Access temporarily unavailable. Please retry.");
+const grantCeiling = () => new UserAccountError(403, "GRANT_CEILING", "You can only assign roles whose permissions you hold.");
 
 const assertUserManager = (actor) => {
     if (actor?.status !== USER_STATUS.ACTIVE || !USER_MANAGER_ROLES.includes(actor.role)) throw forbidden();
 };
 
-// Changing `target` (its status, or its role to `newRole`): never an OWNER account or the OWNER
-// role; otherwise the target's current role, and the role it gets, must both be the actor's to
-// give (an ADMIN: below ADMIN only).
-const assertCanChange = (actor, target, newRole = null) => {
-    assertUserManager(actor);
-    if (target.role === ROLES.OWNER || newRole === ROLES.OWNER) throw ownerLocked();
-    if (!canManageAccount(actor.role, target.role)) throw ownerRequired();
-    if (newRole !== null && !canAssignRole(actor.role, newRole)) throw ownerRequired();
+const invalidRoleError = async (db) => {
+    const roles = await listValidRoles(db);
+    return new UserAccountError(400, "INVALID_ROLE", `Role must be one of: ${roles.join(", ")}`);
 };
 
-// Inviting (requireRole.js ASSIGNABLE_ROLES): OWNER may invite ADMIN and below, ADMIN the
-// roles below ADMIN. Inviting an existing email updates its role and may reactivate it, so it
-// is a change of that account: an OWNER may do it to any account but an OWNER's, an ADMIN to
-// an account below ADMIN only.
-const assertCanInvite = (actor, role, existing) => {
-    assertUserManager(actor);
-    if (!canAssignRole(actor.role, role)) throw forbidden();
-    if (!existing || canManageAccount(actor.role, existing.role)) return;
-    throw existing.role === ROLES.OWNER ? ownerLocked() : ownerRequired();
-};
+async function assertCanManageTarget(db, actor, target) {
+    if (!target) return;
+    if (target.role === ROLES.OWNER) throw ownerLocked();
+    const manage = await canManageTargetRole(db, actor.role, target.role);
+    if (manage.unavailable) throw unavailable();
+    if (!manage.allowed) throw ownerRequired();
+}
+
+async function assertCanAssignTargetRole(db, actor, role, roleCheck, { forInvite = false } = {}) {
+    if (roleCheck.unavailable) throw unavailable();
+    if (!roleCheck.valid) throw await invalidRoleError(db);
+    if (role === ROLES.OWNER) throw forInvite ? forbidden() : ownerLocked();
+    if (roleCheck.builtIn && !canAssignRole(actor.role, role)) throw forInvite ? forbidden() : ownerRequired();
+    if (!USER_MANAGER_ROLES.includes(actor.role)) throw forbidden();
+    const ceiling = await checkRoleGrantCeiling(db, actor, role, { builtIn: roleCheck.builtIn });
+    if (ceiling.unavailable) throw unavailable();
+    if (!ceiling.allowed) throw grantCeiling();
+}
 
 // Locks (SELECT ... FOR UPDATE) the actor's and the target's rows, in admin_id order (two
 // changes never deadlock), then reads them again: the request's copy of the actor may be stale.
@@ -125,7 +131,7 @@ const audit = (client, { actor, action, previousStatus, newStatus, reason, previ
 const runInTransaction = (db, fn) => (typeof db.$transaction === "function" ? db.$transaction(fn) : fn(db));
 
 // POST /api/admin/users/invite body: { email, name, role }.
-export function parseInviteBody(body) {
+export function parseInviteBody(body, { roleValid = isValidRole, validRoles = ALL_ROLES } = {}) {
     if (!body || typeof body !== "object" || Array.isArray(body)) return { errors: [{ field: "body", message: "must be a JSON object" }] };
     const errors = [];
     const email = normalizeEmail(body.email);
@@ -133,8 +139,18 @@ export function parseInviteBody(body) {
     const name = typeof body.name === "string" ? body.name.trim() : "";
     if (!name || name.length > MAX_NAME_LENGTH) errors.push({ field: "name", message: `is required (at most ${MAX_NAME_LENGTH} characters)` });
     const role = typeof body.role === "string" ? body.role.trim().toUpperCase() : "";
-    if (!isValidRole(role)) errors.push({ field: "role", message: `must be one of: ${ALL_ROLES.join(", ")}` });
+    if (!roleValid(role)) errors.push({ field: "role", message: `must be one of: ${validRoles.join(", ")}` });
     return errors.length ? { errors } : { values: { email, name, role } };
+}
+
+export async function validateInviteBody(db, body) {
+    const rawRole = body && typeof body === "object" && !Array.isArray(body) && typeof body.role === "string"
+        ? body.role.trim().toUpperCase()
+        : "";
+    const roleCheck = await validateRole(db, rawRole);
+    if (roleCheck.unavailable) throw unavailable();
+    const validRoles = roleCheck.valid ? ALL_ROLES : await listValidRoles(db);
+    return parseInviteBody(body, { roleValid: () => roleCheck.valid, validRoles });
 }
 
 export async function listUsers({ db }) {
@@ -147,15 +163,16 @@ export async function listUsers({ db }) {
 
 export async function inviteUser({ db, authAdmin, actor, values, redirectTo }) {
     const { email, name, role } = values;
-    // Which role this actor may give, before anything else (nothing is read or sent for a refusal).
-    if (actor?.status !== USER_STATUS.ACTIVE || !canAssignRole(actor.role, role)) throw forbidden();
+    assertUserManager(actor);
+    const roleCheck = await validateRole(db, role);
+    await assertCanAssignTargetRole(db, actor, role, roleCheck, { forInvite: true });
     // Never let Supabase fall back to its Site URL for the invitation link.
     if (typeof redirectTo !== "string" || redirectTo === "") {
         throw new UserAccountError(503, "INVITE_NOT_CONFIGURED", "Invitations are not configured: no redirect address.");
     }
 
     const existing = await db.user.findUnique({ where: { email } });
-    assertCanInvite(actor, role, existing);
+    await assertCanManageTarget(db, actor, existing);
     if (existing?.status === USER_STATUS.ACTIVE) {
         throw new UserAccountError(409, "USER_ALREADY_ACTIVE", "An active user with this email already exists.");
     }
@@ -216,7 +233,10 @@ async function upsertInvitedUser(db, { email, name, role, authUserId, status, ac
                 // The same rules again on the locked rows: the account may have changed (been
                 // activated, promoted) since it was first read, and so may the actor.
                 const current = await lockUserRows(tx, { actorId: actor.adminId, email });
-                assertCanInvite(current.actor, role, current.target);
+                assertUserManager(current.actor);
+                const txRoleCheck = await validateRole(tx, role);
+                await assertCanAssignTargetRole(tx, current.actor, role, txRoleCheck, { forInvite: true });
+                await assertCanManageTarget(tx, current.actor, current.target);
                 if (current.target?.status === USER_STATUS.ACTIVE) throw new UserAccountError(409, "USER_ALREADY_ACTIVE", "An active user with this email already exists.");
                 // Reactivation only for an account that completed setup (re-checked on the locked row).
                 if (status === USER_STATUS.ACTIVE && !current.target?.activatedAt) {
@@ -239,7 +259,14 @@ async function upsertInvitedUser(db, { email, name, role, authUserId, status, ac
                     newValue: email,
                 });
                 // A re-invite can give an existing (INVITED / INACTIVE) account a new role.
-                if (current.target) await unallocateForRoleChange(tx, { actor: current.actor, holder: current.target, newRole: role });
+                if (current.target) {
+                    await unallocateForRoleChange(tx, {
+                        actor: current.actor,
+                        holder: current.target,
+                        newRole: role,
+                        ...(txRoleCheck.roleRow ? { unallocates: txRoleCheck.roleRow.unallocates_on_role_change === true } : {}),
+                    });
+                }
                 return { user, previousRole: current.target?.role ?? null };
             });
         } catch (error) {
@@ -308,14 +335,24 @@ async function changeUser(db, actor, userId, change) {
 
 export async function updateUserRole({ db, actor, userId, role }) {
     assertUserManager(actor);
-    if (!isValidRole(role)) throw new UserAccountError(400, "INVALID_ROLE", `Role must be one of: ${ALL_ROLES.join(", ")}`);
+    const roleCheck = await validateRole(db, role);
+    if (roleCheck.unavailable) throw unavailable();
+    if (!roleCheck.valid) throw await invalidRoleError(db);
     let previousRole = null;
     const summary = await changeUser(db, actor, userId, async (tx, current, target) => {
-        assertCanChange(current, target, role);
+        if (target.role === ROLES.OWNER || role === ROLES.OWNER) throw ownerLocked();
+        const txRoleCheck = await validateRole(tx, role);
+        await assertCanManageTarget(tx, current, target);
+        await assertCanAssignTargetRole(tx, current, role, txRoleCheck, { forInvite: false });
         previousRole = target.role;
         const updated = await tx.user.update({ where: { adminId: userId }, data: { role } });
         await audit(tx, { actor: current, action: "UPDATE_USER_ROLE", previousStatus: target.role, newStatus: role, reason: `Role changed for user ${userId}`, previousValue: target.role, newValue: role });
-        await unallocateForRoleChange(tx, { actor: current, holder: target, newRole: role });
+        await unallocateForRoleChange(tx, {
+            actor: current,
+            holder: target,
+            newRole: role,
+            ...(txRoleCheck.roleRow ? { unallocates: txRoleCheck.roleRow.unallocates_on_role_change === true } : {}),
+        });
         return toUserSummary(updated);
     });
     // After the commit, best-effort (B2: a change to or from Registration Desk; ACTIVE accounts only).
@@ -328,7 +365,7 @@ export async function updateUserRole({ db, actor, userId, role }) {
 // kept (audit history references the row); re-inviting reactivates it.
 export async function deactivateUser({ db, actor, userId }) {
     return changeUser(db, actor, userId, async (tx, current, target) => {
-        assertCanChange(current, target);
+        await assertCanManageTarget(tx, current, target);
         if (target.status === USER_STATUS.INACTIVE) return toUserSummary(target);
         const updated = await tx.user.update({ where: { adminId: userId }, data: { status: USER_STATUS.INACTIVE } });
         await audit(tx, { actor: current, action: "DEACTIVATE_USER", previousStatus: target.status, newStatus: USER_STATUS.INACTIVE, reason: `User ${userId} deactivated`, newValue: target.email });

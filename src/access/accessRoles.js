@@ -44,6 +44,7 @@
 import { randomUUID } from "node:crypto";
 
 import { withAccessConfigWrite, AccessConfigWriteError } from "./accessConfigWriter.js";
+import { checkRoleGrantCeiling } from "./roleValidation.js";
 import { PERMISSIONS, PERMISSION_KEYS, canGrant, isPermissionKey } from "./permissionCatalog.js";
 import {
     AccessManagementError, MAX_CHANGES, effectiveIn, fail, forbidden, grantTakesEffect, invalidBody, isPlainObject, lockUsers, noActiveOwner, notEffective,
@@ -310,6 +311,9 @@ export async function deleteRole(db, { actor, roleKey, values, assertWritable })
             targetRow = await readRole(tx, values.reassignTo);
             if (!targetRow) throw fail(400, "UNKNOWN_ROLE", "Unknown role.", { roles: [values.reassignTo] });
             if (!canAssignRoleRow(current.role, targetRow)) throw fail(403, "ROLE_NOT_ASSIGNABLE", "You can't move users to this role.");
+            const ceiling = await checkRoleGrantCeiling(tx, current, targetRow.key, { builtIn: isSystemRole(targetRow) });
+            if (ceiling.unavailable) throw unavailable();
+            if (!ceiling.allowed) throw fail(403, "GRANT_CEILING", "You can only move users to roles whose permissions you hold.", { keys: ceiling.refusedKeys });
         }
 
         let unallocated = 0;

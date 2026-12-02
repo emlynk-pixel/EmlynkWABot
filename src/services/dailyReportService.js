@@ -31,6 +31,7 @@
 import { businessDayRange } from "../utils/businessDay.js";
 import { clientName } from "../utils/clientName.js";
 import { ALL_ROLES } from "../middleware/requireRole.js";
+import { listValidRoles, validateRole } from "../access/roleValidation.js";
 import { getDailyReport } from "./adminReportService.js";
 import { andWhere, auditScope, linkedScope } from "./candidateAccess.js";
 import { DOCUMENT_TYPES } from "./documentClassificationService.js";
@@ -66,6 +67,17 @@ export function parseRoleQuery(query = {}) {
     const value = query.role;
     if (typeof value !== "string" || !ALL_ROLES.includes(value)) {
         return { errors: [{ field: "role", message: `must be one of ${ALL_ROLES.join(", ")}` }] };
+    }
+    return { params: { role: value } };
+}
+
+export async function validateRoleQuery(db, query = {}) {
+    const value = query.role;
+    const roleCheck = await validateRole(db, value);
+    if (roleCheck.unavailable) return { unavailable: true };
+    if (!roleCheck.valid) {
+        const roles = await listValidRoles(db);
+        return { errors: [{ field: "role", message: `must be one of ${roles.join(", ")}` }] };
     }
     return { params: { role: value } };
 }

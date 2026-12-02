@@ -40,7 +40,7 @@ import { ACCESS_STATE, effectiveFromRows, parseRoleRows, parseSettingsVersion } 
 import { ACCESS_SETTINGS_BASELINE_VERSION, ACCESS_SETTINGS_ROW_ID } from "./accessBaselineSeed.js";
 import { NOTIFICATION_TYPES, notificationTypeOf, sortRoles } from "./notificationCatalog.js";
 import { NOTIFICATION_RULES_SQL, parseRuleRows, rolesOfConfigured } from "./notificationRecipientRules.js";
-import { ROLES, RETIRED_ROLES, canManageAccount, isValidRole } from "../middleware/requireRole.js";
+import { ALL_ROLES, ROLES, RETIRED_ROLES, canManageAccount } from "../middleware/requireRole.js";
 
 export const MAX_REASON_LENGTH = 500;
 export const MAX_CHANGES = 200;
@@ -256,8 +256,6 @@ export async function lockUsers(tx, ids) {
     );
 }
 
-const supportedTargetRole = (role) => isValidRole(role) && role !== ROLES.OWNER;
-
 // The shared transaction: steps 5a-5h of the header, then apply(tx, context) -> { changes, orphansRemoved }.
 // target: { kind: "ROLE", roleKey } | { kind: "USER", userId }.
 async function runWrite(db, { actor, kind, target, values, assertWritable, ceilingKeys, grantKeys, apply }) {
@@ -286,8 +284,11 @@ async function runWrite(db, { actor, kind, target, values, assertWritable, ceili
                 if (!targetUser) throw fail(404, "USER_NOT_FOUND", "User not found");
                 if (targetUser.admin_id === current.admin_id) throw selfChange();
                 if (targetUser.role === ROLES.OWNER) throw ownerLocked();
-                if (!canManageAccount(current.role, targetUser.role)) throw ownerRequired();
-                const [roleRow] = supportedTargetRole(targetUser.role) ? await tx.$queryRawUnsafe(`SELECT "key" FROM "access_role" WHERE "key" = $1`, targetUser.role) : [];
+                const [roleRow] = targetUser.role === ROLES.OWNER || RETIRED.has(targetUser.role)
+                    ? []
+                    : await tx.$queryRawUnsafe(`SELECT "key", "is_system", "is_protected" FROM "access_role" WHERE "key" = $1`, targetUser.role);
+                const isCustomRole = Boolean(roleRow) && !ALL_ROLES.includes(roleRow.key) && !roleRow.is_protected;
+                if (!isCustomRole && !canManageAccount(current.role, targetUser.role)) throw ownerRequired();
                 if (!roleRow) throw fail(409, "TARGET_ROLE_NOT_SUPPORTED", "This user's role can't be given overrides.");
                 baseRole = targetUser.role;
             }

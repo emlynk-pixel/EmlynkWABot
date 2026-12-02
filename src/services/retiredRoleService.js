@@ -14,7 +14,8 @@
 
 import crypto from "node:crypto";
 
-import { RETIRED_ROLES, ROLES, isValidRole } from "../middleware/requireRole.js";
+import { RETIRED_ROLES, ROLES } from "../middleware/requireRole.js";
+import { validateRole } from "../access/roleValidation.js";
 import { USER_STATUS } from "../middleware/requireActiveUser.js";
 import { unallocateForRoleChange } from "./workAllocationService.js";
 import { notifyRoleUpdated } from "./notificationEvents.js";
@@ -42,7 +43,11 @@ export async function findRetiredRoleAccounts({ db, retiredRole }) {
 export async function convertRetiredRole({ db, retiredRole, replacementRole, actorId }) {
     if (!isRetiredRole(retiredRole)) throw new RetiredRoleError("NOT_RETIRED", "Not a retired role");
     // Never the OWNER role (set in the database only, Docs/OWNER_ROLE.md), never another retired one.
-    if (!isValidRole(replacementRole) || replacementRole === ROLES.OWNER) {
+    const roleCheck = await validateRole(db, replacementRole);
+    if (roleCheck.unavailable) {
+        throw new RetiredRoleError("ACCESS_UNAVAILABLE", "Access temporarily unavailable. Please retry.");
+    }
+    if (!roleCheck.valid || replacementRole === ROLES.OWNER) {
         throw new RetiredRoleError("INVALID_ROLE", "The replacement must be a supported role other than OWNER");
     }
     const converted = await db.$transaction(async (tx) => {
@@ -68,7 +73,12 @@ export async function convertRetiredRole({ db, retiredRole, replacementRole, act
                     newValue: replacementRole,
                 },
             });
-            await unallocateForRoleChange(tx, { actor, holder: account, newRole: replacementRole });
+            await unallocateForRoleChange(tx, {
+                actor,
+                holder: account,
+                newRole: replacementRole,
+                ...(roleCheck.roleRow ? { unallocates: roleCheck.roleRow.unallocates_on_role_change === true } : {}),
+            });
         }
         return accounts.map(({ adminId, status }) => ({ adminId, status }));
     });

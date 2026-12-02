@@ -19,16 +19,17 @@ import {
     deactivateUser,
     inviteUser,
     listUsers,
-    parseInviteBody,
     parseNameBody,
     updateUserName,
     updateUserRole,
     UserAccountError,
+    validateInviteBody,
 } from "../services/userAccountService.js";
 import { InviteConfigError, inviteRedirectUrl } from "../config/appBaseUrl.js";
 import { resolveDb } from "../utils/resolveClients.js";
 
 const USER_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const RETRY_AFTER_SECONDS = "5";
 
 // The invitation redirect (${APP_BASE_URL}/admin/setup-password) comes only
 // from the server's APP_BASE_URL (config/appBaseUrl.js), never from the
@@ -43,6 +44,10 @@ export function createUsersRouter({ db, authAdmin, env = process.env } = {}) {
             return await work(req, res, await resolveDb(db));
         } catch (error) {
             if (error instanceof UserAccountError) {
+                if (error.code === "ACCESS_UNAVAILABLE") {
+                    res.set("Retry-After", RETRY_AFTER_SECONDS);
+                    res.set("Cache-Control", "no-store");
+                }
                 return res.status(error.status).json({ message: error.message, code: error.code });
             }
             throw error;
@@ -64,7 +69,7 @@ export function createUsersRouter({ db, authAdmin, env = process.env } = {}) {
         // never a lesser role instead). An unsupported role (MANAGER) fails validation: 400.
         const requested = typeof req.body?.role === "string" ? req.body.role.trim().toUpperCase() : "";
         if (isValidRole(requested) && !canAssignRole(req.user.role, requested)) return res.status(403).json({ message: "Insufficient permissions" });
-        const parsed = parseInviteBody(req.body);
+        const parsed = await validateInviteBody(client, req.body);
         if (parsed.errors) return res.status(400).json({ message: "Invalid invitation", errors: parsed.errors });
         // Before anything is sent: a missing or invalid APP_BASE_URL must not
         // produce an email with a link to the wrong place.

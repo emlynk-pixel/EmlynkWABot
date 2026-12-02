@@ -13,7 +13,8 @@
 
 import crypto from "node:crypto";
 
-import { ALL_ROLES, ROLES, isValidRole } from "../middleware/requireRole.js";
+import { ALL_ROLES, RETIRED_ROLES, ROLES, isValidRole } from "../middleware/requireRole.js";
+import { listValidRoles, validateRole } from "../access/roleValidation.js";
 import { USER_STATUS } from "../middleware/requireActiveUser.js";
 import { AuthAdminError } from "../auth/supabaseAuthAdmin.js";
 import { MAX_EMAIL_LENGTH, MAX_NAME_LENGTH, isValidEmail, normalizeEmail } from "./userAccountService.js";
@@ -30,8 +31,10 @@ export class UserProvisioningError extends Error {
     }
 }
 
+const RETIRED = new Set(Object.values(RETIRED_ROLES));
+
 // Messages describe the rule, never the value that broke it.
-export function validateProvisioningInput({ name, email, password, role, link = false }) {
+export function validateProvisioningInput({ name, email, password, role, link = false }, { allowCustomRoleCheck = false } = {}) {
     const cleanEmail = normalizeEmail(email);
     if (!isValidEmail(cleanEmail)) {
         throw new UserProvisioningError("INVALID_EMAIL", `A valid email address is required (at most ${MAX_EMAIL_LENGTH} characters)`);
@@ -40,8 +43,10 @@ export function validateProvisioningInput({ name, email, password, role, link = 
     if (cleanName.length > MAX_NAME_LENGTH || (!link && !cleanName)) {
         throw new UserProvisioningError("INVALID_NAME", `Name is required (at most ${MAX_NAME_LENGTH} characters)`);
     }
-    if (role !== undefined && !isValidRole(role)) {
-        throw new UserProvisioningError("INVALID_ROLE", `Role must be one of: ${ALL_ROLES.join(", ")}`);
+    if (role !== undefined) {
+        if (typeof role !== "string" || !role || RETIRED.has(role) || (!allowCustomRoleCheck && !isValidRole(role))) {
+            throw new UserProvisioningError("INVALID_ROLE", `Role must be one of: ${ALL_ROLES.join(", ")}`);
+        }
     }
     if (!link) {
         if (typeof password !== "string" || password.length < MIN_BOOTSTRAP_PASSWORD_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
@@ -57,7 +62,17 @@ export function validateProvisioningInput({ name, email, password, role, link = 
 // Returns { userId, status, created } (created: a new Supabase identity was
 // made). Only IDs and status: nothing that should not appear in a terminal.
 export async function provisionUser(input, { db, authAdmin, newId = () => crypto.randomUUID() }) {
-    const user = validateProvisioningInput(input);
+    const user = validateProvisioningInput(input, { allowCustomRoleCheck: true });
+    if (user.role !== undefined) {
+        const roleCheck = await validateRole(db, user.role);
+        if (roleCheck.unavailable) {
+            throw new UserProvisioningError("ACCESS_UNAVAILABLE", "Access temporarily unavailable. Please retry.");
+        }
+        if (!roleCheck.valid) {
+            const roles = await listValidRoles(db);
+            throw new UserProvisioningError("INVALID_ROLE", `Role must be one of: ${roles.join(", ")}`);
+        }
+    }
 
     const existing = await db.user.findUnique({ where: { email: user.email } });
     if (existing?.authUserId) {

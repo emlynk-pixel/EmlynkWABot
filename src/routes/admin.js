@@ -49,7 +49,7 @@ import {
     setPoliceSubmittedDate,
 } from "../services/adminCorrectionService.js";
 import { getDailyReport, parseDailyReportQuery } from "../services/adminReportService.js";
-import { getDailyRoleSummary, getDailySummary, getIncompleteCandidates, parseIncompleteQuery, parseRoleQuery } from "../services/dailyReportService.js";
+import { getDailyRoleSummary, getDailySummary, getIncompleteCandidates, parseIncompleteQuery, validateRoleQuery } from "../services/dailyReportService.js";
 import {
     MAX_AUDIT_EXPORT_ROWS,
     NO_AUDIT_EXPORT_MATCHES_MESSAGE,
@@ -418,13 +418,18 @@ export function createAdminRouter({
     });
 
     router.get("/reports/daily/roles", requireRole(ADMINS_ONLY), async (req, res) => {
+        const client = await resolveDb(db);
         const date = parseDailyReportQuery(req.query);
-        const role = parseRoleQuery(req.query);
+        const role = await validateRoleQuery(client, req.query);
+        if (role.unavailable) {
+            res.set("Retry-After", "5");
+            res.set("Cache-Control", "no-store");
+            return res.status(503).json({ message: "Access temporarily unavailable. Please retry.", code: "ACCESS_UNAVAILABLE" });
+        }
         const errors = [...(date.errors ?? []), ...(role.errors ?? [])];
         if (errors.length) {
             return res.status(400).json({ message: "Invalid query parameters", errors });
         }
-        const client = await resolveDb(db);
         return res.json(await getDailyRoleSummary({ db: client, date: date.params.date, role: role.params.role }));
     });
 
