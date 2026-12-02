@@ -311,7 +311,7 @@ export async function deleteRole(db, { actor, roleKey, values, assertWritable })
             targetRow = await readRole(tx, values.reassignTo);
             if (!targetRow) throw fail(400, "UNKNOWN_ROLE", "Unknown role.", { roles: [values.reassignTo] });
             if (!canAssignRoleRow(current.role, targetRow)) throw fail(403, "ROLE_NOT_ASSIGNABLE", "You can't move users to this role.");
-            const ceiling = await checkRoleGrantCeiling(tx, current, targetRow.key, { builtIn: isSystemRole(targetRow) });
+            const ceiling = await checkRoleGrantCeiling(tx, { adminId: current.admin_id, role: current.role }, targetRow.key, { builtIn: isSystemRole(targetRow) });
             if (ceiling.unavailable) throw unavailable();
             if (!ceiling.allowed) throw fail(403, "GRANT_CEILING", "You can only move users to roles whose permissions you hold.", { keys: ceiling.refusedKeys });
         }

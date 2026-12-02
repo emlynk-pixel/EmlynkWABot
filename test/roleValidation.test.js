@@ -18,7 +18,7 @@ import { setPermissionRuntimeProvider } from "../src/middleware/permissionGateRe
 import { seedAccessBaseline } from "../src/access/accessBaselineSeed.js";
 import { establishPermissionRuntime } from "../src/access/permissionEnforcement.js";
 import { ROUTE_GROUP_IDS } from "../src/access/routeGroups.js";
-import { validateRole } from "../src/access/roleValidation.js";
+import { checkRoleGrantCeiling, validateRole } from "../src/access/roleValidation.js";
 import { convertRetiredRole } from "../src/services/retiredRoleService.js";
 import { provisionUser, UserProvisioningError } from "../src/services/userProvisioningService.js";
 
@@ -318,5 +318,142 @@ describe("user management with custom roles (invite, role change, ceiling, hiera
             provisionUser({ name: "Bad", email: "bad@example.invalid", password: "Long-Synthetic-Pass-42", role: "UNKNOWN" }, { db: prisma, authAdmin }),
             (error) => error instanceof UserProvisioningError && error.code === "INVALID_ROLE"
         );
+    });
+});
+
+describe("security invariants before Step 4", () => {
+    test("non-OWNER ADMIN cannot assign the ADMIN role or edit ADMIN users across all user and access endpoints", async () => {
+        await createCustomRole("CLERK");
+        await call(tokenFor("u-owner"), "PUT", "/api/admin/users/u-analyst/role", { role: "CLERK" });
+
+        // Invite ADMIN -> 403, Supabase never called
+        const inv = await call(tokenFor("u-admin"), "POST", "/api/admin/users/invite", { email: "newadmin@example.invalid", name: "New Admin", role: "ADMIN" });
+        assert.equal(inv.status, 403);
+        assert.equal(authAdmin.calls.length, 0);
+
+        // Promote user to ADMIN -> 403 OWNER_REQUIRED
+        const prom = await call(tokenFor("u-admin"), "PUT", "/api/admin/users/u-analyst/role", { role: "ADMIN" });
+        assert.deepEqual([prom.status, prom.body.code], [403, "OWNER_REQUIRED"]);
+
+        // Edit another ADMIN user (role change, deactivate, overrides, reset) -> 403 OWNER_REQUIRED
+        for (const role of ["ANALYST", "CLERK", "ADMIN"]) {
+            const chg = await call(tokenFor("u-admin"), "PUT", "/api/admin/users/u-admin2/role", { role });
+            assert.deepEqual([chg.status, chg.body.code], [403, "OWNER_REQUIRED"]);
+        }
+        const deact = await call(tokenFor("u-admin"), "POST", "/api/admin/users/u-admin2/deactivate");
+        assert.deepEqual([deact.status, deact.body.code], [403, "OWNER_REQUIRED"]);
+
+        const [{ version }] = await prisma.$queryRawUnsafe(`SELECT "version" FROM "access_settings_version"`);
+        const ov = await call(tokenFor("u-admin"), "PATCH", "/api/admin/settings/access/users/u-admin2/overrides", {
+            expectedVersion: Number(version),
+            changes: [{ key: "call_logs.view", effect: "REVOKE" }],
+        });
+        assert.deepEqual([ov.status, ov.body.code], [403, "OWNER_REQUIRED"]);
+        const rst = await call(tokenFor("u-admin"), "POST", "/api/admin/settings/access/users/u-admin2/overrides/reset", { expectedVersion: Number(version) });
+        assert.deepEqual([rst.status, rst.body.code], [403, "OWNER_REQUIRED"]);
+
+        // Delete custom role with reassignTo: "ADMIN" -> 403 ROLE_NOT_ASSIGNABLE
+        const del = await call(tokenFor("u-admin"), "DELETE", "/api/admin/settings/access/roles/CLERK", { expectedVersion: Number(version), reassignTo: "ADMIN" });
+        assert.deepEqual([del.status, del.body.code], [403, "ROLE_NOT_ASSIGNABLE"]);
+
+        // Edit ADMIN role permissions -> 400 SELF_CHANGE (own role) or 403 OWNER_REQUIRED (never editable by ADMIN)
+        const adminRole = await call(tokenFor("u-admin"), "PATCH", "/api/admin/settings/access/roles/ADMIN/permissions", {
+            expectedVersion: Number(version),
+            changes: [{ key: "call_logs.view", granted: false }],
+        });
+        assert.ok(adminRole.status === 400 || adminRole.status === 403);
+    });
+
+    test("access.manage and users.manage can never be granted to a custom role or via override, including through checkRoleGrantCeiling", async () => {
+        for (const fixedKey of ["access.manage", "users.manage"]) {
+            const [{ version }] = await prisma.$queryRawUnsafe(`SELECT "version" FROM "access_settings_version"`);
+            const created = await call(tokenFor("u-owner"), "POST", "/api/admin/settings/access/roles", {
+                expectedVersion: Number(version),
+                key: "BAD_ROLE",
+                label: "Bad Role",
+                permissions: [fixedKey],
+            });
+            assert.deepEqual([created.status, created.body.code], [400, "KEY_NOT_GRANTABLE"]);
+
+            const ovGrant = await call(tokenFor("u-owner"), "PATCH", "/api/admin/settings/access/users/u-analyst/overrides", {
+                expectedVersion: Number(version),
+                changes: [{ key: fixedKey, effect: "GRANT" }],
+            });
+            assert.deepEqual([ovGrant.status, ovGrant.body.code], [400, "KEY_NOT_GRANTABLE"]);
+        }
+
+        // Even if access.manage or users.manage is injected directly into DB for a custom role (or non-ADMIN built-in),
+        // checkRoleGrantCeiling does NOT skip it and refuses even OWNER.
+        await createCustomRole("INJECTED");
+        await createCustomRole("HOLDER_SRC");
+        await call(tokenFor("u-owner"), "PUT", "/api/admin/users/u-analyst/role", { role: "HOLDER_SRC" });
+
+        for (const fixedKey of ["access.manage", "users.manage"]) {
+            await prisma.$executeRawUnsafe(`UPDATE "access_role_permission" SET "granted" = true WHERE "role_key" = 'INJECTED' AND "permission_key" = $1`, fixedKey);
+            await prisma.$executeRawUnsafe(`UPDATE "access_settings_version" SET "version" = "version" + 1`);
+
+            const ceilingOwner = await checkRoleGrantCeiling(prisma, { adminId: "u-owner", role: "OWNER" }, "INJECTED", { builtIn: false });
+            assert.deepEqual(ceilingOwner, { allowed: false, refusedKeys: [fixedKey], unavailable: false });
+
+            const ceilingAdmin = await checkRoleGrantCeiling(prisma, { adminId: "u-admin", role: "ADMIN" }, "INJECTED", { builtIn: false });
+            assert.deepEqual(ceilingAdmin, { allowed: false, refusedKeys: [fixedKey], unavailable: false });
+
+            // Even with builtIn: true forged for a non-ADMIN role, OWNER is refused.
+            await prisma.$executeRawUnsafe(`UPDATE "access_role_permission" SET "granted" = true WHERE "role_key" = 'ANALYST' AND "permission_key" = $1`, fixedKey);
+            const nonAdminBuiltIn = await checkRoleGrantCeiling(prisma, { adminId: "u-owner", role: "OWNER" }, "ANALYST", { builtIn: true });
+            assert.deepEqual(nonAdminBuiltIn, { allowed: false, refusedKeys: [fixedKey], unavailable: false });
+            await prisma.$executeRawUnsafe(`UPDATE "access_role_permission" SET "granted" = false WHERE "role_key" = 'ANALYST' AND "permission_key" = $1`, fixedKey);
+
+            // Invite, role change, and delete-reassign to INJECTED all refuse with 403 GRANT_CEILING, even for OWNER.
+            const invOwner = await call(tokenFor("u-owner"), "POST", "/api/admin/users/invite", { email: "inj@example.invalid", name: "Inj", role: "INJECTED" });
+            assert.deepEqual([invOwner.status, invOwner.body.code], [403, "GRANT_CEILING"]);
+
+            const chgOwner = await call(tokenFor("u-owner"), "PUT", "/api/admin/users/u-desk/role", { role: "INJECTED" });
+            assert.deepEqual([chgOwner.status, chgOwner.body.code], [403, "GRANT_CEILING"]);
+
+            const [{ version }] = await prisma.$queryRawUnsafe(`SELECT "version" FROM "access_settings_version"`);
+            const delOwner = await call(tokenFor("u-owner"), "DELETE", "/api/admin/settings/access/roles/HOLDER_SRC", {
+                expectedVersion: Number(version),
+                reassignTo: "INJECTED",
+            });
+            assert.deepEqual([delOwner.status, delOwner.body.code], [403, "GRANT_CEILING"]);
+
+            await prisma.$executeRawUnsafe(`UPDATE "access_role_permission" SET "granted" = false WHERE "role_key" = 'INJECTED' AND "permission_key" = $1`, fixedKey);
+        }
+    });
+
+    test("a custom role cannot hold or be assigned permissions above the actor's ceiling", async () => {
+        await createCustomRole("SUPERVISOR", { granted: ["review.act"] });
+        await createCustomRole("SOURCE_ROLE");
+        await call(tokenFor("u-owner"), "PUT", "/api/admin/users/u-desk/role", { role: "SOURCE_ROLE" });
+
+        // OWNER revokes review.act from ADMIN (via user override on u-admin)
+        let [{ version }] = await prisma.$queryRawUnsafe(`SELECT "version" FROM "access_settings_version"`);
+        const revoke = await call(tokenFor("u-owner"), "PATCH", "/api/admin/settings/access/users/u-admin/overrides", {
+            expectedVersion: Number(version),
+            changes: [{ key: "review.act", effect: "REVOKE" }],
+        });
+        assert.equal(revoke.status, 200);
+        [{ version }] = await prisma.$queryRawUnsafe(`SELECT "version" FROM "access_settings_version"`);
+
+        // ADMIN cannot create a custom role with review.act
+        const createAbove = await call(tokenFor("u-admin"), "POST", "/api/admin/settings/access/roles", {
+            expectedVersion: Number(version),
+            key: "ABOVE",
+            label: "Above",
+            permissions: ["review.act"],
+        });
+        assert.deepEqual([createAbove.status, createAbove.body.code], [403, "GRANT_CEILING"]);
+
+        // ADMIN cannot invite, change role, or delete-reassign to SUPERVISOR (which holds review.act)
+        const inv = await call(tokenFor("u-admin"), "POST", "/api/admin/users/invite", { email: "above@example.invalid", name: "Above", role: "SUPERVISOR" });
+        assert.deepEqual([inv.status, inv.body.code], [403, "GRANT_CEILING"]);
+        const chg = await call(tokenFor("u-admin"), "PUT", "/api/admin/users/u-analyst/role", { role: "SUPERVISOR" });
+        assert.deepEqual([chg.status, chg.body.code], [403, "GRANT_CEILING"]);
+        const del = await call(tokenFor("u-admin"), "DELETE", "/api/admin/settings/access/roles/SOURCE_ROLE", {
+            expectedVersion: Number(version),
+            reassignTo: "SUPERVISOR",
+        });
+        assert.deepEqual([del.status, del.body.code], [403, "GRANT_CEILING"]);
     });
 });

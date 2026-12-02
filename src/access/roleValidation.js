@@ -146,7 +146,7 @@ export async function checkRoleGrantCeiling(db, actor, targetRole, { builtIn = A
     }
     if (!targetGranted.length) return { allowed: true };
 
-    const targetKeys = builtIn
+    const targetKeys = targetRole === ROLES.ADMIN && actor.role === ROLES.OWNER
         ? targetGranted.filter((key) => key !== "access.manage" && key !== "users.manage")
         : targetGranted;
     if (!targetKeys.length) return { allowed: true };
@@ -155,7 +155,8 @@ export async function checkRoleGrantCeiling(db, actor, targetRole, { builtIn = A
     if (actor.role === ROLES.OWNER) {
         actorHeld = new Set(PERMISSION_KEYS);
     } else {
-        if (version === null) return { allowed: false, unavailable: true };
+        const actorId = actor.adminId ?? actor.admin_id;
+        if (version === null || !actorId) return { allowed: false, unavailable: true };
         try {
             const [actorRoleRows, actorOverrides] = await Promise.all([
                 query(
@@ -164,7 +165,7 @@ export async function checkRoleGrantCeiling(db, actor, targetRole, { builtIn = A
                      WHERE r."key" = $1`,
                     actor.role
                 ),
-                query(`SELECT "permission_key", "effect" FROM "user_permission_override" WHERE "user_id" = $1`, actor.adminId),
+                query(`SELECT "permission_key", "effect" FROM "user_permission_override" WHERE "user_id" = $1`, actorId),
             ]);
             const state = version === ACCESS_SETTINGS_BASELINE_VERSION ? ACCESS_STATE.BASELINE : ACCESS_STATE.CHANGED;
             actorHeld = effectiveFromRows(actor.role, state, parseRoleRows(actorRoleRows), actorOverrides).permissions;
