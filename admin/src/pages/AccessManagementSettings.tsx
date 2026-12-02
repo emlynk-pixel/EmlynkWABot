@@ -1,7 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import {
-    getAccessOverview, getUserAccess, resetUserOverrides, updateRolePermissions, updateUserOverrides,
-    type AccessCatalogEntry, type AccessOverview, type AccessRole, type OverrideEffect, type UserAccess,
+    getAccessOverview, getNotificationSettings, getUserAccess, resetUserOverrides, updateNotificationRecipients, updateRolePermissions, updateUserOverrides,
+    type AccessCatalogEntry, type AccessOverview, type AccessRole, type NotificationSettings, type NotificationType, type OverrideEffect, type UserAccess,
 } from "../api/accessManagement";
 import { listUsers, type UserSummary } from "../api/admin";
 import { ApiError } from "../api/client";
@@ -16,8 +16,8 @@ import { ToneBadge, type Tone } from "../components/StatusBadge";
 import { inputClass, tableCell, tableCellWrap, tableHead, textareaClass } from "../components/ui";
 
 // Settings > Access & Notifications (/settings/access, OWNER and ADMIN with access.manage). Phase 7 builds the
-// Roles and User Access views (access-notification-audit.md section 6); the Notifications view is Phase 10 and
-// is only a placeholder here.
+// Roles and User Access views (access-notification-audit.md section 6); Phase 10 adds the Notifications view
+// (who receives each notification type), at the end of this file.
 //
 // Every edit is staged locally. "Review changes" lists exactly the staged changes (before -> after) with an
 // optional reason; one save is one API call carrying the settings version the screen was loaded with
@@ -62,6 +62,16 @@ export function accessErrorMessage(error: unknown): { message: string; conflict:
             return { message: "You cannot change your own access.", conflict: false };
         case "NO_ACTIVE_OWNER":
             return { message: "There is no active Owner, so access can't be changed.", conflict: false };
+        case "MANDATORY_RECIPIENT":
+            return { message: "This notification is mandatory: its standard recipients can't be removed.", conflict: false };
+        case "NOTIFICATION_TYPE_FIXED":
+            return { message: "The recipients of this notification are fixed and can't be changed.", conflict: false };
+        case "NOTIFICATION_TYPE_NOT_FOUND":
+            return { message: "This notification type no longer exists. Reload and try again.", conflict: false };
+        case "UNKNOWN_ROLE":
+            return { message: "One of the roles no longer exists. Reload and try again.", conflict: false };
+        case "DUPLICATE_ROLE":
+            return { message: "A role was listed twice. Reload and try again.", conflict: false };
         case "ACCESS_WRITES_DISABLED":
         case "ACCESS_WRITES_NOT_ENFORCED":
             return { message: writesText(error.code), conflict: false };
@@ -186,8 +196,8 @@ function StagedBar({ count, onDiscard, onReview }: { count: number; onDiscard: (
 export type ReviewRow = { key: string; label: string; before: string; after: string };
 
 // The review-before-save dialog: exactly the staged changes, an optional reason, one save.
-function ReviewDialog({ title, target, rows, onSave, onClose, onReload }: {
-    title: string; target: string; rows: ReviewRow[]; onSave: (reason: string | null) => Promise<void>; onClose: () => void; onReload: () => void;
+function ReviewDialog({ title, target, rows, warning, onSave, onClose, onReload }: {
+    title: string; target: string; rows: ReviewRow[]; warning?: string; onSave: (reason: string | null) => Promise<void>; onClose: () => void; onReload: () => void;
 }) {
     const [reason, setReason] = useState("");
     const [busy, setBusy] = useState(false);
@@ -220,6 +230,7 @@ function ReviewDialog({ title, target, rows, onSave, onClose, onReload }: {
                     </li>
                 ))}
             </ul>
+            {warning && <div className="mt-3"><Notice tone="info"><strong>Warning.</strong> {warning}</Notice></div>}
             <label className="mt-4 block">
                 <span className="text-label-md text-ink">Reason (optional)</span>
                 <textarea value={reason} onChange={(event) => setReason(event.target.value)} rows={3} aria-invalid={tooLong} className={textareaClass(tooLong)} />
@@ -263,7 +274,7 @@ export function AccessManagementSettings() {
             </div>
 
             <div className="mt-4 space-y-4">
-                {view === "notifications" ? <NotificationsPlaceholder /> : (
+                {view === "notifications" ? <NotificationsView /> : (
                     <>
                         {overview.status === "loading" && !data && <LoadingState label="Loading access settings…" />}
                         {overview.status === "error" && !data && <ErrorState message={overview.error.message} onRetry={overview.reload} />}
@@ -283,18 +294,6 @@ export function AccessManagementSettings() {
                 )}
             </div>
         </Card>
-    );
-}
-
-// PHASE 10 PLACEHOLDER: the Notifications view (types, recipients, in-app switch) is built in Phase 10.
-// No notification setting is read or written here.
-function NotificationsPlaceholder() {
-    return (
-        <section aria-label="Notifications" className="rounded-xl border border-dashed border-border-strong px-6 py-12 text-center">
-            <Icon name="notifications" className="mx-auto mb-2 size-6 text-ink-muted" />
-            <p className="text-label-md text-ink">Notification settings are coming later</p>
-            <p className="mx-auto mt-1 max-w-md text-body-sm text-ink-muted">Choosing who receives each notification will be added in a later phase. Notifications keep working exactly as they do today.</p>
-        </section>
     );
 }
 
@@ -638,6 +637,193 @@ function UserAccessDetail({ account, overview, onSaved, onDirty }: { account: Us
             )}
             {reviewing === "reset" && (
                 <ReviewDialog title="Reset to role defaults" target={`User: ${account.name}. Every override below is removed; the role decides alone.`} rows={resetRows} onSave={saveReset} onClose={() => setReviewing(null)} onReload={reload} />
+            )}
+        </section>
+    );
+}
+
+// ---------------------------------------------------------------- Notifications (Phase 10)
+
+// One notification type is edited at a time, so one save is one PATCH (the endpoint changes one type).
+// What the screen disables mirrors the server (updateNotificationRecipients); the server stays authoritative:
+//  - writes off: read-only with the reason;
+//  - fixed types (personal ones, the Owner alerts F1 / F2): read-only, explained;
+//  - the OWNER role (never editable), the actor's own role (SELF_CHANGE), ADMIN unless the actor is an OWNER;
+//  - a mandatory type: its baseline roles stay on.
+type EditPlan = { typeCode: string; roles: string[] };
+
+const receives = (on: boolean) => (on ? "Receives" : "Does not receive");
+
+function sameRoles(a: readonly string[], b: readonly string[]) {
+    return a.length === b.length && a.every((role) => b.includes(role));
+}
+
+// Why `roleKey` can't be switched for this type (null: it can).
+export function recipientRoleLock(actor: Actor, type: NotificationType, roleKey: string): string | null {
+    if (roleKey === ROLES.OWNER) return "The Owner's notifications can't be changed.";
+    if (!actor) return "Sign in again to change notifications.";
+    if (actor.role === roleKey) return "This is your own role. Nobody changes their own access.";
+    if (roleKey === ROLES.ADMIN && actor.role !== ROLES.OWNER) return "Only an Owner can change the Admin role's notifications.";
+    if (type.mandatory && type.baselineRoles.includes(roleKey)) return "Required: this notification is mandatory for this role.";
+    return null;
+}
+
+function fixedExplanation(type: NotificationType) {
+    if (type.recipientKind === "PERSONAL") return `Fixed: sent to the person it is about (${type.audience}).`;
+    return "Fixed: Owner alert, it can't be redirected.";
+}
+
+function NotificationsView() {
+    const { user, token } = useAuth();
+    const resource = useAdminResource<NotificationSettings>("access-notifications", (t, signal) => getNotificationSettings(t, signal));
+    const [search, setSearch] = useState("");
+    const [plan, setPlan] = useState<EditPlan | null>(null);
+    const [reviewing, setReviewing] = useState(false);
+    const [saved, setSaved] = useState<string | null>(null);
+    const data = resource.data;
+
+    if (resource.status === "loading" && !data) return <section aria-label="Notifications"><LoadingState label="Loading notification settings…" /></section>;
+    if (resource.status === "error" && !data) return <section aria-label="Notifications"><ErrorState message={resource.error.message} onRetry={resource.reload} /></section>;
+    if (!data) return null;
+
+    const writesOn = data.writes.enabled;
+    const roleOrder = data.roles.map((r) => r.key);
+    const labelOfRole = (key: string) => data.roles.find((r) => r.key === key)?.label || roleLabel(key);
+    const q = search.trim().toLowerCase();
+    const visible = data.types.filter((t) => !q || [t.label, t.code, t.module, t.audience].some((text) => text.toLowerCase().includes(q)));
+    const groups = new Map<string, NotificationType[]>();
+    for (const t of visible) groups.set(t.module, [...(groups.get(t.module) ?? []), t]);
+
+    const rolesOf = (t: NotificationType) => (plan?.typeCode === t.typeCode ? plan.roles : t.currentRoles);
+    const planned = plan ? data.types.find((t) => t.typeCode === plan.typeCode) ?? null : null;
+
+    function toggle(t: NotificationType, roleKey: string, on: boolean) {
+        if (!writesOn || !t.controllable || recipientRoleLock(user, t, roleKey) !== null) return;
+        if (plan && plan.typeCode !== t.typeCode) return;
+        setSaved(null);
+        const base = plan?.typeCode === t.typeCode ? plan.roles : t.currentRoles;
+        const next = roleOrder.filter((key) => (key === roleKey ? on : base.includes(key)));
+        // Roles this screen doesn't list (none today) stay as they are.
+        for (const key of base) if (!roleOrder.includes(key) && !next.includes(key)) next.push(key);
+        setPlan(sameRoles(next, t.currentRoles) ? null : { typeCode: t.typeCode, roles: next });
+    }
+
+    const rows: ReviewRow[] = planned && plan
+        ? [...new Set([...planned.currentRoles, ...plan.roles])]
+            .filter((key) => planned.currentRoles.includes(key) !== plan.roles.includes(key))
+            .sort((a, b) => roleOrder.indexOf(a) - roleOrder.indexOf(b))
+            .map((key) => ({ key, label: labelOfRole(key), before: receives(planned.currentRoles.includes(key)), after: receives(plan.roles.includes(key)) }))
+        : [];
+    const switchedOff = planned && plan && plan.roles.length === 0 && !planned.mandatory;
+
+    async function save(reason: string | null) {
+        const type = planned as NotificationType;
+        const result = await updateNotificationRecipients(token as string, type.typeCode, data!.settingsVersion, (plan as EditPlan).roles, reason);
+        setPlan(null);
+        setReviewing(false);
+        setSaved(result.changed ? `${type.label}: recipients saved.` : "Nothing changed.");
+        resource.reload();
+    }
+
+    function reload() {
+        setPlan(null);
+        setReviewing(false);
+        resource.reload();
+    }
+
+    return (
+        <section aria-label="Notifications" className="space-y-4">
+            {!writesOn && (
+                <Notice tone="info">
+                    <strong>Read-only.</strong> {writesText(data.writes.reason)} You can look at who receives each notification, but nothing can be changed here.
+                </Notice>
+            )}
+            {saved && <Notice tone="ok">{saved}</Notice>}
+            <label className="block min-w-0 sm:max-w-sm">
+                <span className="text-label-md text-ink-muted">Search notifications</span>
+                <span className="relative mt-1 block">
+                    <Icon name="search" className="pointer-events-none absolute left-2.5 top-2 size-4 text-ink-muted" />
+                    <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Name, code or area" className={inputClass(false, { padding: "pl-8 pr-3" })} />
+                </span>
+            </label>
+            {plan && <p className="text-label-sm text-ink-muted">Save or discard your changes to edit another notification.</p>}
+
+            {visible.length === 0 ? <EmptyState title="No notifications match" /> : [...groups.entries()].map(([module, types]) => (
+                <section key={module} aria-label={humanize(module)} className="overflow-x-auto rounded-lg border border-border">
+                    <table className="w-full">
+                        <caption className="bg-canvas px-4 py-2 text-left text-label-md text-ink">{humanize(module)}</caption>
+                        <thead><tr><th scope="col" className={tableHead}>Notification</th><th scope="col" className={tableHead}>Recipients</th></tr></thead>
+                        <tbody>
+                            {types.map((t) => {
+                                const roles = rolesOf(t);
+                                const edited = plan?.typeCode === t.typeCode;
+                                const changedFromDefault = t.controllable && !sameRoles(roles, t.baselineRoles);
+                                const otherLocked = plan !== null && !edited;
+                                return (
+                                    <tr key={t.typeCode} className={edited ? "bg-review-bg" : undefined}>
+                                        <td className={tableCellWrap}>
+                                            <span className="text-ink">{t.label}</span>
+                                            <span className="block text-label-sm text-ink-muted">{t.code} · {t.audience}</span>
+                                            <span className="mt-1 flex flex-wrap gap-1">
+                                                {t.mandatory && <ToneBadge tone="pending">Mandatory</ToneBadge>}
+                                                {changedFromDefault && <ToneBadge tone="review">Changed from default</ToneBadge>}
+                                                {edited && <span className="text-label-sm text-review">Unsaved</span>}
+                                            </span>
+                                        </td>
+                                        <td className={tableCellWrap}>
+                                            {!t.controllable ? (
+                                                <div className="space-y-1">
+                                                    <p className="text-body-sm text-ink">{t.baselineRoles.length ? t.baselineRoles.map(labelOfRole).join(", ") : "The user concerned"}</p>
+                                                    <LockNote>{fixedExplanation(t)}</LockNote>
+                                                </div>
+                                            ) : (
+                                                <div className="space-y-1">
+                                                    <div role="group" aria-label={`Recipients of ${t.label}`} className="flex flex-wrap gap-x-4 gap-y-1">
+                                                        {data.roles.map((r) => {
+                                                            const lock = recipientRoleLock(user, t, r.key);
+                                                            return (
+                                                                <label key={r.key} title={lock ?? undefined} className="inline-flex items-center gap-1.5 text-body-sm text-ink">
+                                                                    <input
+                                                                        type="checkbox"
+                                                                        aria-label={`${t.label}: ${r.label}`}
+                                                                        checked={roles.includes(r.key)}
+                                                                        disabled={!writesOn || lock !== null || otherLocked}
+                                                                        onChange={(event) => toggle(t, r.key, event.target.checked)}
+                                                                        className="size-4 accent-primary"
+                                                                    />
+                                                                    {r.label}
+                                                                </label>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                    {changedFromDefault && <p className="text-label-sm text-ink-muted">Default: {t.baselineRoles.length ? t.baselineRoles.map(labelOfRole).join(", ") : "nobody"}</p>}
+                                                    {writesOn && <p className="text-label-sm text-ink-muted">{[
+                                                        user?.role !== ROLES.OWNER ? "Admin: Owner only." : null,
+                                                        "Owner and your own role can't be changed.",
+                                                        t.mandatory ? "Required roles stay on." : null,
+                                                    ].filter(Boolean).join(" ")}</p>}
+                                                </div>
+                                            )}
+                                        </td>
+                                    </tr>
+                                );
+                            })}
+                        </tbody>
+                    </table>
+                </section>
+            ))}
+
+            <StagedBar count={plan ? 1 : 0} onDiscard={() => setPlan(null)} onReview={() => setReviewing(true)} />
+            {reviewing && planned && plan && (
+                <ReviewDialog
+                    title="Review notification changes"
+                    target={`Notification: ${planned.label} (${planned.code})`}
+                    rows={rows}
+                    warning={switchedOff ? "Nobody would receive this notification: it will be switched off." : undefined}
+                    onSave={save}
+                    onClose={() => setReviewing(false)}
+                    onReload={reload}
+                />
             )}
         </section>
     );

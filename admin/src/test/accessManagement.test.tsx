@@ -207,12 +207,12 @@ describe("Access & Notifications: the tab", () => {
         expect(calls.some((c) => c.path.startsWith(A))).toBe(false);
     });
 
-    test("the Notifications part is a placeholder only (no request)", async () => {
-        const { calls } = backend();
+    test("the Notifications tab reads the notification settings (the full view is covered in notificationSettings.test.tsx)", async () => {
+        const { calls } = backend({ [`GET ${A}/notifications`]: { status: 200, body: { types: [], roles: [], settingsVersion: VERSION, writes: { enabled: true, reason: null } } } });
         renderApp("/settings/access");
         const user = userEvent.setup();
         await user.click(await screen.findByRole("tab", { name: "Notifications" }, RENDER_STEP));
-        expect(screen.getByRole("region", { name: "Notifications" })).toHaveTextContent(/coming later/);
-        expect(calls.some((c) => c.path.startsWith(`${A}/notification`))).toBe(false);
+        expect(await screen.findByText("No notifications match", {}, RENDER_STEP)).toBeInTheDocument();
+        expect(calls.some((c) => c.method === "GET" && c.path === `${A}/notifications`)).toBe(true);
     });
 });

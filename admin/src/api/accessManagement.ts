@@ -76,3 +76,34 @@ export function updateUserOverrides(token: string, userId: string, expectedVersi
 export function resetUserOverrides(token: string, userId: string, expectedVersion: number, reason: string | null): Promise<AccessWriteResult> {
     return apiRequest<AccessWriteResult>(`${BASE}/users/${encodeURIComponent(userId)}/overrides/reset`, { method: "POST", token, body: withReason({ expectedVersion }, reason) });
 }
+
+// Phase 10: notification recipients (Phase 9 backend). A type's recipient roles are replaced as a whole; the server
+// refuses fixed types, mandatory baselines, the Owner role, the actor's own role and ADMIN by a non-Owner.
+export type NotificationType = {
+    typeCode: string;
+    code: string;
+    module: string;
+    label: string;
+    audience: string;
+    recipientKind: "ROLES" | "PERSONAL";
+    controllable: boolean;
+    mandatory: boolean;
+    configured: boolean;
+    baselineRoles: string[];
+    currentRoles: string[];
+};
+
+export type NotificationSettings = {
+    types: NotificationType[];
+    roles: { key: string; label: string }[];
+    settingsVersion: number;
+    writes: AccessWrites;
+};
+
+export function getNotificationSettings(token: string, signal?: AbortSignal): Promise<NotificationSettings> {
+    return apiRequest<NotificationSettings>(`${BASE}/notifications`, { token, signal });
+}
+
+export function updateNotificationRecipients(token: string, typeCode: string, expectedVersion: number, roles: string[], reason: string | null): Promise<AccessWriteResult> {
+    return apiRequest<AccessWriteResult>(`${BASE}/notifications/${encodeURIComponent(typeCode)}/recipients`, { method: "PATCH", token, body: withReason({ expectedVersion, roles }, reason) });
+}
