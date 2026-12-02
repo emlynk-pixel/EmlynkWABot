@@ -9,6 +9,7 @@
 | [12-testing-and-quality.md](12-testing-and-quality.md) | Running the backend and admin test suites, what is covered, manual checks, definition of done |
 | [PERFORMANCE_AND_BUG_AUDIT.md](PERFORMANCE_AND_BUG_AUDIT.md) | A measured, point-in-time performance and bug audit (2026-11-06) |
 | [agent-routing-validation.md](agent-routing-validation.md) | Validation report for the Claude agent routing set-up (2026-11-22). Developer tooling, not product behaviour |
+| [ACCESS_TEST_REPORT.md](ACCESS_TEST_REPORT.md) | Access & Notification Management: test report (2026-12-02), on `feature/access-notification-management` |
 
 ## Related
 

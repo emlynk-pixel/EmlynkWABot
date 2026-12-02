@@ -11,6 +11,8 @@
 | [ROLES_AND_PERMISSIONS.md](ROLES_AND_PERMISSIONS.md) | What every role can and cannot do: OWNER, ADMIN, ANALYST, REGISTRATION_DESK and JOB_HANDLER; the retired MANAGER role |
 | [OWNER_ROLE.md](OWNER_ROLE.md) | The OWNER role in detail: permission model, ADMIN restrictions, making the first OWNER and changing it |
 | [CANDIDATE_EXTRA_DETAILS_FORM_SECURITY_RISKS.md](CANDIDATE_EXTRA_DETAILS_FORM_SECURITY_RISKS.md) | Candidate Form threat model: risk register, abuse test plan, required controls, release-blocking checks |
+| [ACCESS_NOTIFICATION_FEATURE_REPORT.md](ACCESS_NOTIFICATION_FEATURE_REPORT.md) | Access & Notification Management: final feature report (scope, database, variables, endpoints, testing, release plan). Describes `feature/access-notification-management`, not yet merged |
+| [access-notification-audit.md](access-notification-audit.md) | Access & Notification Management: the audit, plan and phase records behind that feature |
 
 ## Related
 
