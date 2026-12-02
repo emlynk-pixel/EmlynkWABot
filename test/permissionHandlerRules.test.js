@@ -155,7 +155,6 @@ describe("seed = baseline: each rule's group enforced gives exactly the response
             assert.deepEqual(differences, [], `${name}: identical to off`);
             assert.ok(Object.values(runs[name].stats.gate.checked).reduce((a, b) => a + b, 0) > 0, `${name}: the gate ran`);
         }
-        console.log(`rule requests per run: ${requests.length}; identical across ${Object.keys(runs).length} runs`);
     });
 });
 

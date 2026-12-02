@@ -127,6 +127,5 @@ describe("identical responses: off vs shadow vs enforce (seed = baseline), every
             }
             summary.push(`${name}: checked=${checked} gateDenied=${denied} matched=${shadow.matched} mismatched=${shadow.mismatched}`);
         }
-        console.log(`parity (${REQUESTS.length} requests per run):\n  ${summary.join("\n  ")}`);
     });
 });

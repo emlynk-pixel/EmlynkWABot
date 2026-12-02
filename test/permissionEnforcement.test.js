@@ -102,7 +102,6 @@ describe("route-group registry", () => {
             counts[groupOfRoute(key)] += 1;
         }
         for (const [id, n] of Object.entries(counts)) assert.ok(n > 0, `${id} is not empty`);
-        console.log(`route groups: ${JSON.stringify(counts)}`);
         for (const key of ["GET /auth/me", "PUT /auth/me/name", "GET /api/admin/nope"]) assert.equal(groupOfRoute(key), null);
     });
 });

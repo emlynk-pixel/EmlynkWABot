@@ -275,7 +275,6 @@ describe("shadow parity: every route x the six roles, with shadow on", () => {
             byOutcome[label] = (byOutcome[label] ?? 0) + 1;
         }
         const denied = results.filter((r) => r.outcome === "match" && r.status === 403).length;
-        console.log(`shadow parity: requests=${requests.length} results=${results.length} deniedMatches=${denied} ${JSON.stringify(byOutcome)}`);
         assert.equal(results.length, requests.length);
     });
 });
@@ -322,7 +321,6 @@ describe("a deliberately wrong permission is logged; reverted, it is clean again
             assert.doesNotMatch(JSON.stringify(line.fields), /u-|@|PP0|00000000-|Name\d/, "no user id, email, passport or name");
             assert.match(line.fields.route, /^(GET|POST|PUT|PATCH|DELETE) \/api\/admin\//);
         }
-        console.log(`deliberate mismatches logged: ${JSON.stringify(mismatchLines.map((l) => l.fields))}`);
 
         logger.lines.length = 0;
         results.length = 0;
@@ -382,7 +380,6 @@ describe("responses are identical with shadow off, on, and with a failing resolv
             await new Promise((resolve) => setTimeout(resolve, 200));
             assert.ok(variants.throws.stats().errors > 0 && variants.rejects.stats().errors > 0 && variants.hangs.stats().errors > 0 && variants.garbage.stats().errors > 0, "failures are counted, not thrown");
             assert.deepEqual(unhandled, []);
-            console.log(`identical responses: ${compared} requests x ${Object.keys(bases).length} variants`);
         } finally {
             process.off("unhandledRejection", onUnhandled);
         }

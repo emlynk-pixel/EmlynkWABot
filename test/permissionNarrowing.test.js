@@ -150,7 +150,6 @@ describe("seed = baseline: each narrowing group enforced gives byte-identical re
             }
             // The run covers success and refusal on both sides (a 200-only run would prove little).
             for (const status of [200, 400, 403]) assert.ok(statuses[status] > 0, `some ${status} responses`);
-            console.log(`narrowing requests: ${requests.length}; statuses ${JSON.stringify(statuses)}; identical across ${configs.length} configurations`);
         } finally {
             await database.prisma.$queryRawUnsafe("SELECT 1");
             await database.close();
