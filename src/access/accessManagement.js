@@ -76,12 +76,10 @@ export const ownerRequired = () => fail(403, "OWNER_REQUIRED", "Only an Owner ca
 export const versionConflict = (settingsVersion) => fail(409, "VERSION_CONFLICT", "The access settings were changed meanwhile. Reload and try again.", { settingsVersion });
 export const noActiveOwner = () => fail(409, "NO_ACTIVE_OWNER", "There is no active Owner; access can't be changed.");
 
-// Constraint A (11g), the ONE place that decides whether a GRANT of `key` to `roleKey` (a role pair, or a
-// user override on a user of that role) can take effect while the permission gate is stacked beside
-// requireRole: only keys inside the role's code baseline. A custom role has an empty baseline, so every
-// GRANT to it (at create or later) is refused with GRANT_NOT_EFFECTIVE. Lifting constraint A (Phase 8
-// steps 4/5) is a change to this function only.
-export const grantTakesEffect = (roleKey, key) => baselinePermissions(roleKey).has(key);
+// Phase 8 Step 5: constraint A is lifted now that enforced permissions decide access. Every grantable
+// catalog key can take effect on any built-in or custom role (still subject to grant ceiling and
+// access.manage / users.manage non-grantability).
+export const grantTakesEffect = (_roleKey, key) => isPermissionKey(key) && PERMISSIONS[key]?.grantable === true;
 export const notEffective = (keys) => fail(409, "GRANT_NOT_EFFECTIVE", "This grant would have no effect yet: the role's existing access does not include it.", { keys });
 
 // ---------------------------------------------------------------- bodies (pure)

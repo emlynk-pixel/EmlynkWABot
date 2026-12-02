@@ -66,6 +66,40 @@ export async function validateRole(db, role, { queryTimeoutMs = QUERY_TIMEOUT_MS
     }
 }
 
+// Built-in labels used when custom roles are listed alongside built-in roles for user management pickers.
+const BUILTIN_ROLE_LABELS = Object.freeze({
+    [ROLES.OWNER]: "Owner",
+    [ROLES.ADMIN]: "Admin",
+    [ROLES.TEAM_LEAD]: "Team Lead",
+    [ROLES.ANALYST]: "Analyst",
+    [ROLES.REGISTRATION_DESK]: "Registration Desk",
+    [ROLES.JOB_HANDLER]: "Job Handler",
+});
+
+// Lists role summaries { key, label, isSystem } for user pickers (built-ins first, then custom roles by key).
+export async function listRoleSummaries(db, { queryTimeoutMs = QUERY_TIMEOUT_MS } = {}) {
+    const builtIns = ALL_ROLES.map((key) => ({ key, label: BUILTIN_ROLE_LABELS[key] ?? key, isSystem: true }));
+    let client;
+    try {
+        client = await resolveDb(db);
+    } catch {
+        return builtIns;
+    }
+    if (typeof client?.$queryRawUnsafe !== "function") return builtIns;
+    try {
+        const rows = await withTimeout(
+            Promise.resolve().then(() => client.$queryRawUnsafe(`SELECT "key", "label" FROM "access_role" WHERE "is_system" = false ORDER BY "key"`)),
+            queryTimeoutMs
+        );
+        const custom = (Array.isArray(rows) ? rows : [])
+            .filter((row) => typeof row?.key === "string" && row.key && !ALL_ROLES.includes(row.key) && !RETIRED.has(row.key))
+            .map((row) => ({ key: row.key, label: typeof row.label === "string" && row.label ? row.label : row.key, isSystem: false }));
+        return [...builtIns, ...custom];
+    } catch {
+        return builtIns;
+    }
+}
+
 // Lists valid role keys for validation messages (built-ins first, then custom roles by key).
 export async function listValidRoles(db, { queryTimeoutMs = QUERY_TIMEOUT_MS } = {}) {
     let client;

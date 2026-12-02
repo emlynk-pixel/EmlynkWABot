@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
-import { getDailyRoleSummary, getDailySummary, getIncompleteCandidates, type DailyRoleSummary, type DailySummary, type IncompleteStage } from "../api/admin";
+import { getDailyRoleSummary, getDailySummary, getIncompleteCandidates, listUsers, type DailyRoleSummary, type DailySummary, type IncompleteStage, type RoleOption } from "../api/admin";
 import { stageLabel } from "../api/candidates";
 import { useAdminResource } from "../api/useAdminResource";
 import { useAuth } from "../auth/AuthProvider";
@@ -402,7 +402,7 @@ function SummaryData({ date, onData }: { date: string; onData: (value: Exportabl
     return <SummaryView report={report.data} />;
 }
 
-function RoleData({ date, role, onData }: { date: string; role: Role; onData: (value: Exportable) => void }) {
+function RoleData({ date, role, onData }: { date: string; role: string; onData: (value: Exportable) => void }) {
     const report = useAdminResource(`daily-roles?${date}&${role}`, (token, signal) => getDailyRoleSummary(token, date, role, signal));
     const data = report.status === "success" ? report.data : null;
     useEffect(() => onData(data ? { kind: "roles", data } : null), [data, onData]);
@@ -412,18 +412,34 @@ function RoleData({ date, role, onData }: { date: string; role: Role; onData: (v
 }
 
 export function DailyReportPage() {
-    const { user } = useAuth();
+    const { user, token } = useAuth();
     const [searchParams, setSearchParams] = useSearchParams();
     const [exportable, setExportable] = useState<Exportable>(null);
     const [exporting, setExporting] = useState(false);
+    const [customRoles, setCustomRoles] = useState<RoleOption[]>([]);
     const today = todayInSriLanka();
     const requested = searchParams.get("date");
     const date = requested && DATE_PATTERN.test(requested) && requested <= today ? requested : today;
     // Summary by Roles is ADMIN only (a TEAM_LEAD and an ANALYST see the Summary).
     const canSeeRoles = canViewRoleReport(user);
     const view = canSeeRoles && searchParams.get("view") === "roles" ? "roles" : "summary";
-    const requestedRole = searchParams.get("role") as Role | null;
-    const role: Role = requestedRole && REPORT_ROLES.includes(requestedRole) ? requestedRole : ROLES.ANALYST;
+    useEffect(() => {
+        if (!canSeeRoles || view !== "roles" || !token) return;
+        const controller = new AbortController();
+        listUsers(token, controller.signal)
+            .then((data) => {
+                if (data.roles) setCustomRoles(data.roles.filter((r) => !r.isSystem));
+            })
+            .catch(() => {});
+        return () => controller.abort();
+    }, [canSeeRoles, view, token]);
+
+    const roleOptions = [
+        ...REPORT_ROLES.map((key) => ({ key, label: labelOfRole(key) })),
+        ...customRoles.filter((r) => !REPORT_ROLES.includes(r.key as Role)),
+    ];
+    const requestedRole = searchParams.get("role");
+    const role = requestedRole && roleOptions.some((r) => r.key === requestedRole) ? requestedRole : ROLES.ANALYST;
 
     const update = (changes: Record<string, string | null>) => {
         const next = new URLSearchParams(searchParams);
@@ -494,7 +510,7 @@ export function DailyReportPage() {
                             onChange={(event) => update({ role: event.target.value })}
                             className="h-8 rounded-lg border border-border-strong bg-surface px-2 text-body-sm text-ink focus:border-primary focus:shadow-focus focus:outline-none"
                         >
-                            {REPORT_ROLES.map((r) => <option key={r} value={r}>{labelOfRole(r)}</option>)}
+                            {roleOptions.map((r) => <option key={r.key} value={r.key}>{r.label}</option>)}
                         </select>
                     </label>
                 )}

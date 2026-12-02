@@ -13,14 +13,14 @@ export type AccessRole = {
     label: string;
     isSystem: boolean;
     isProtected: boolean;
-    candidateScope: string;
+    candidateScope: "all" | "allocated" | string;
     allocationTarget: boolean;
     unallocatesOnRoleChange: boolean;
     // The stored (role, permission) pairs; both granted and denied pairs are stored.
     pairs: { key: string; granted: boolean }[];
-    // The role's code baseline: a GRANT outside it has no effect until Phase 8 and is refused
-    // (409 GRANT_NOT_EFFECTIVE). Absent on an older server: no grant is offered then.
+    // Grantable catalog keys (retained for compatibility with older responses).
     baseline?: string[];
+    userCount?: number;
 };
 
 export type AccessWrites = { enabled: boolean; reason: string | null };
@@ -75,6 +75,53 @@ export function updateUserOverrides(token: string, userId: string, expectedVersi
 
 export function resetUserOverrides(token: string, userId: string, expectedVersion: number, reason: string | null): Promise<AccessWriteResult> {
     return apiRequest<AccessWriteResult>(`${BASE}/users/${encodeURIComponent(userId)}/overrides/reset`, { method: "POST", token, body: withReason({ expectedVersion }, reason) });
+}
+
+export type CreateRolePayload = {
+    key: string;
+    label: string;
+    candidateScope?: "all" | "allocated";
+    allocationTarget?: boolean;
+    unallocatesOnRoleChange?: boolean;
+    permissions?: string[];
+};
+
+export type CreateRoleResult = {
+    changed: boolean;
+    settingsVersion: number;
+    role?: Omit<AccessRole, "pairs" | "baseline"> & { granted: string[]; userCount: number };
+};
+
+export type UpdateRolePayload = {
+    label?: string;
+    candidateScope?: "all" | "allocated";
+    allocationTarget?: boolean;
+    unallocatesOnRoleChange?: boolean;
+};
+
+export type DeleteRoleResult = {
+    changed: boolean;
+    settingsVersion: number;
+    deleted?: string;
+    reassignTo?: string | null;
+    usersReassigned?: number;
+    unallocated?: number;
+    overridesKept?: number;
+    pairsRemoved?: number;
+    recipientRulesRemoved?: number;
+};
+
+export function createRole(token: string, expectedVersion: number, payload: CreateRolePayload, reason: string | null): Promise<CreateRoleResult> {
+    return apiRequest<CreateRoleResult>(`${BASE}/roles`, { method: "POST", token, body: withReason({ expectedVersion, ...payload }, reason) });
+}
+
+export function updateRole(token: string, roleKey: string, expectedVersion: number, payload: UpdateRolePayload, reason: string | null): Promise<AccessWriteResult> {
+    return apiRequest<AccessWriteResult>(`${BASE}/roles/${encodeURIComponent(roleKey)}`, { method: "PATCH", token, body: withReason({ expectedVersion, ...payload }, reason) });
+}
+
+export function deleteRole(token: string, roleKey: string, expectedVersion: number, reassignTo: string | null, reason: string | null): Promise<DeleteRoleResult> {
+    const body = reassignTo ? { expectedVersion, reassignTo } : { expectedVersion };
+    return apiRequest<DeleteRoleResult>(`${BASE}/roles/${encodeURIComponent(roleKey)}/delete`, { method: "POST", token, body: withReason(body, reason) });
 }
 
 // Phase 10: notification recipients (Phase 9 backend). A type's recipient roles are replaced as a whole; the server

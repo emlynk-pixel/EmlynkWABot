@@ -16,7 +16,7 @@ import { seedAccessBaseline } from "../src/access/accessBaselineSeed.js";
 import { snapshotAccessConfig } from "../src/access/accessSnapshot.js";
 import { restoreAccessConfig } from "../src/access/accessConfigRestore.js";
 import { ROUTE_GROUP_IDS } from "../src/access/routeGroups.js";
-import { PERMISSION_KEYS } from "../src/access/permissionCatalog.js";
+import { PERMISSIONS, PERMISSION_KEYS } from "../src/access/permissionCatalog.js";
 import { BASELINE_ROLE_PERMISSIONS } from "../src/access/permissionBaseline.js";
 import { grantTakesEffect } from "../src/access/accessManagement.js";
 import { canAssignRoleRow } from "../src/access/accessRoles.js";
@@ -196,11 +196,12 @@ describe("create", () => {
         assert.deepEqual(JSON.parse(audits[0].new_value).target, { kind: "ROLE", roleKey: "SUPERVISOR" });
         assert.equal(await builtInState(), builtIn, "built-in roles and pairs unchanged");
 
+        const grantableKeys = PERMISSION_KEYS.filter((key) => PERMISSIONS[key].grantable);
         const overview = (await call("u-admin", "GET", A)).body;
         const listed = overview.roles.find((role) => role.key === "SUPERVISOR");
         assert.deepEqual({ ...listed, pairs: listed.pairs.length }, {
             key: "SUPERVISOR", label: "Field Supervisor", isSystem: false, isProtected: false, candidateScope: "allocated", allocationTarget: false, unallocatesOnRoleChange: true,
-            pairs: PERMISSION_KEYS.length, baseline: [], userCount: 0,
+            pairs: PERMISSION_KEYS.length, baseline: grantableKeys, userCount: 0,
         });
         const analyst = overview.roles.find((role) => role.key === "ANALYST");
         assert.deepEqual(Object.keys(analyst).sort(), ["allocationTarget", "baseline", "candidateScope", "isProtected", "isSystem", "key", "label", "pairs", "unallocatesOnRoleChange", "userCount"]);
@@ -260,28 +261,30 @@ describe("create", () => {
         }
     });
 
-    test("initial permissions: the grant ceiling first (403 GRANT_CEILING, refused keys only), then constraint A (409 GRANT_NOT_EFFECTIVE) through grantTakesEffect; an empty set is accepted", async () => {
+    test("initial permissions: the grant ceiling still applies (403 GRANT_CEILING, refused keys only), and allowed grants succeed on create", async () => {
         assert.equal((await as("u-owner", ["PATCH", `${A}/roles/ADMIN/permissions`, { expectedVersion: 0, changes: [{ key: "call_logs.create", granted: false }] }])).status, 200);
         let response = await assertNothingWritten(() => as("u-admin", create({ key: "SUPERVISOR", label: "S", permissions: ["call_logs.view", "call_logs.create"] }, 1)));
         assert.deepEqual([response.status, response.body.code, response.body.keys], [403, "GRANT_CEILING", ["call_logs.create"]]);
-        response = await assertNothingWritten(() => as("u-admin", create({ key: "SUPERVISOR", label: "S", permissions: ["call_logs.view"] }, 1)));
-        assert.deepEqual([response.status, response.body.code, response.body.keys], [409, "GRANT_NOT_EFFECTIVE", ["call_logs.view"]]);
-        response = await assertNothingWritten(() => as("u-owner", create({ key: "SUPERVISOR", label: "S", permissions: ["candidates.view_registration"] }, 1)));
-        assert.deepEqual([response.status, response.body.code], [409, "GRANT_NOT_EFFECTIVE"]);
-        assert.equal((await as("u-admin", create({ key: "SUPERVISOR", label: "S", permissions: [] }, 1))).status, 200);
+        response = await as("u-admin", create({ key: "SUPERVISOR", label: "S", permissions: ["call_logs.view"] }, 1));
+        assert.equal(response.status, 200);
+        assert.deepEqual(response.body.role.granted, ["call_logs.view"]);
 
-        // The central rule: a custom role's baseline is empty; built-ins keep theirs.
-        assert.equal(grantTakesEffect("SUPERVISOR", "call_logs.view"), false);
-        for (const role of ALL_ROLES) for (const key of PERMISSION_KEYS) assert.equal(grantTakesEffect(role, key), BASELINE_ROLE_PERMISSIONS[role].includes(key), `${role} ${key}`);
+        // grantTakesEffect allows all grantable catalog keys on custom and built-in roles; non-grantable keys remain blocked.
+        for (const key of PERMISSION_KEYS) {
+            const expected = PERMISSIONS[key].grantable === true;
+            assert.equal(grantTakesEffect("SUPERVISOR", key), expected, `SUPERVISOR ${key}`);
+            for (const role of ALL_ROLES) assert.equal(grantTakesEffect(role, key), expected, `${role} ${key}`);
+        }
     });
 
-    test("later grants to a custom role are refused GRANT_NOT_EFFECTIVE; a denial already stored changes nothing", async () => {
+    test("later grants to a custom role succeed within ceiling; no-op denial changes nothing", async () => {
         await customRole("SUPERVISOR");
-        const route = ["PATCH", `${A}/roles/SUPERVISOR/permissions`, { expectedVersion: 1, changes: [{ key: "call_logs.view", granted: true }] }];
-        const response = await assertNothingWritten(() => as("u-admin", route));
-        assert.deepEqual([response.status, response.body.code, response.body.keys], [409, "GRANT_NOT_EFFECTIVE", ["call_logs.view"]]);
         const deny = await as("u-admin", ["PATCH", `${A}/roles/SUPERVISOR/permissions`, { expectedVersion: 1, changes: [{ key: "call_logs.view", granted: false }] }]);
         assert.deepEqual(deny.body, { changed: false, settingsVersion: 1 });
+        const route = ["PATCH", `${A}/roles/SUPERVISOR/permissions`, { expectedVersion: 1, changes: [{ key: "call_logs.view", granted: true }] }];
+        const response = await as("u-admin", route);
+        assert.equal(response.status, 200);
+        assert.equal(response.body.changed, true);
     });
 });
 

@@ -559,14 +559,20 @@ export type UserSummary = {
     invitedAt?: string | null;
 };
 
+export type RoleOption = {
+    key: string;
+    label: string;
+    isSystem: boolean;
+};
+
 export type InviteUserPayload = { name: string; email: string; role: string };
 
 // INVITED: Supabase sent an invitation. REACTIVATED: the person already had a
 // Supabase account, which was linked / reactivated instead.
 export type InviteUserResult = { user: UserSummary; outcome: "INVITED" | "REACTIVATED" };
 
-export function listUsers(token: string, signal?: AbortSignal): Promise<{ users: UserSummary[] }> {
-    return apiRequest<{ users: UserSummary[] }>("/api/admin/users", { token, signal });
+export function listUsers(token: string, signal?: AbortSignal): Promise<{ users: UserSummary[]; roles?: RoleOption[] }> {
+    return apiRequest<{ users: UserSummary[]; roles?: RoleOption[] }>("/api/admin/users", { token, signal });
 }
 
 export function inviteUser(token: string, data: InviteUserPayload): Promise<InviteUserResult> {

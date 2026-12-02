@@ -1,14 +1,16 @@
 import { useMemo, useState, type ReactNode } from "react";
 import {
-    getAccessOverview, getNotificationSettings, getUserAccess, resetUserOverrides, updateNotificationRecipients, updateRolePermissions, updateUserOverrides,
-    type AccessCatalogEntry, type AccessOverview, type AccessRole, type NotificationSettings, type NotificationType, type OverrideEffect, type UserAccess,
+    createRole, deleteRole, getAccessOverview, getNotificationSettings, getUserAccess, resetUserOverrides, updateNotificationRecipients, updateRole,
+    updateRolePermissions, updateUserOverrides, type AccessCatalogEntry, type AccessOverview, type AccessRole, type NotificationSettings,
+    type NotificationType, type OverrideEffect, type UpdateRolePayload, type UserAccess,
 } from "../api/accessManagement";
 import { listUsers, type UserSummary } from "../api/admin";
 import { ApiError } from "../api/client";
 import { useAdminResource } from "../api/useAdminResource";
 import { useAuth } from "../auth/AuthProvider";
-import { ALL_ROLES, ROLES, canManageUser, roleLabel } from "../auth/roles";
-import { ActionDialog, DialogError, primaryButton, secondaryButton } from "../components/Dialog";
+import { ALL_ROLES, ROLES, canManageUser, resolveRoleLabel, roleLabel } from "../auth/roles";
+import { ActionDialog, DialogError, dangerButton, dangerSolidButton, primaryButton, secondaryButton } from "../components/Dialog";
+import { FormField, fieldA11y } from "../components/Form";
 import { humanize } from "../components/format";
 import { Icon } from "../components/Icon";
 import { Card, EmptyState, ErrorState, LoadingState, SectionHeading } from "../components/States";
@@ -16,25 +18,25 @@ import { ToneBadge, type Tone } from "../components/StatusBadge";
 import { inputClass, tableCell, tableCellWrap, tableHead, textareaClass } from "../components/ui";
 
 // Settings > Access & Notifications (/settings/access, OWNER and ADMIN with access.manage). Phase 7 builds the
-// Roles and User Access views (access-notification-audit.md section 6); Phase 10 adds the Notifications view
-// (who receives each notification type), at the end of this file.
+// Roles and User Access views; Phase 10 adds Notifications; Phase 8 Step 5 adds custom role lifecycle and lifts
+// the Constraint A "no effect" grant block now that permissions decide access.
 //
-// Every edit is staged locally. "Review changes" lists exactly the staged changes (before -> after) with an
-// optional reason; one save is one API call carrying the settings version the screen was loaded with
-// (expectedVersion), so two admins never overwrite each other (409 VERSION_CONFLICT -> reload).
+// Every permission/notification edit is staged locally. "Review changes" lists the staged changes with an
+// optional reason; one save carries the settings version the screen was loaded with (expectedVersion).
+// Custom role create/edit/delete use dedicated dialogs that also carry expectedVersion.
 //
-// What the screen disables mirrors the server (src/access/accessManagement.js), which stays authoritative:
+// What the screen disables mirrors the server (src/access/accessManagement.js, src/access/accessRoles.js):
 //  - writes off (GET writes.enabled=false): everything read-only, with the reason;
 //  - the OWNER role and OWNER users: read-only for everyone; nobody edits their own user or their own role;
 //    an ADMIN edits neither the ADMIN role nor an ADMIN user (OWNER only);
+//  - system roles can't be renamed, deleted, or have their attributes edited;
 //  - access.manage and users.manage (grantable=false): locked;
-//  - the grant ceiling: a key the actor neither holds nor covers (4.5) can't be changed;
-//  - constraint A (11g): while requireRole is stacked with the permission gate, a GRANT of a key outside the
-//    role's code baseline has no effect, so it is never offered or staged ("No effect yet (needs Phase 8)").
-//    A REVOKE is always allowed.
+//  - the grant ceiling: a key the actor neither holds nor covers (4.5) can't be changed.
 
-export const NO_EFFECT_TEXT = "No effect yet (needs Phase 8)";
 export const MAX_REASON_LENGTH = 500;
+export const MAX_ROLE_LABEL_LENGTH = 60;
+const ROLE_KEY_PATTERN = /^[A-Z][A-Z0-9_]{1,39}$/;
+const RESERVED_ROLE_KEYS = new Set<string>([...ALL_ROLES, "MANAGER"]);
 
 type Actor = { userId: string; role: string; permissions?: readonly string[] } | null;
 
@@ -53,7 +55,25 @@ export function accessErrorMessage(error: unknown): { message: string; conflict:
         case "GRANT_CEILING":
             return { message: "You can only change permissions you hold yourself. Remove the refused change and try again.", conflict: false };
         case "GRANT_NOT_EFFECTIVE":
-            return { message: `A grant would have no effect yet: the role's existing access does not include it (${NO_EFFECT_TEXT.toLowerCase()}).`, conflict: false };
+            return { message: "This grant cannot be saved on this server right now.", conflict: false };
+        case "ROLE_EXISTS":
+            return { message: "A role with this key already exists.", conflict: false };
+        case "ROLE_KEY_IN_USE":
+            return { message: "Users already hold this role key. Choose another key.", conflict: false };
+        case "ROLE_LABEL_EXISTS":
+            return { message: "Another role already has this name.", conflict: false };
+        case "ROLE_KEY_RESERVED":
+            return { message: "This role key is reserved for a built-in role.", conflict: false };
+        case "ROLE_IS_SYSTEM":
+            return { message: "Built-in roles can't be renamed, deleted or have their attributes changed.", conflict: false };
+        case "ROLE_PROTECTED":
+            return { message: "This role is protected and can't be deleted.", conflict: false };
+        case "ROLE_NOT_FOUND":
+            return { message: "This role no longer exists. Reload and try again.", conflict: true };
+        case "REASSIGNMENT_REQUIRED":
+            return { message: "This role has users: choose another role to move them to.", conflict: false };
+        case "ROLE_NOT_ASSIGNABLE":
+            return { message: "You can't move users to this role.", conflict: false };
         case "OWNER_REQUIRED":
             return { message: "Only an Owner can change an Admin's access or the Admin role.", conflict: false };
         case "OWNER_LOCKED":
@@ -309,9 +329,10 @@ function RolesView({ overview, onSaved }: { overview: AccessOverview; onSaved: (
     const [search, setSearch] = useState("");
     const [filter, setFilter] = useState<Filter>("all");
     const [reviewing, setReviewing] = useState(false);
+    const [modal, setModal] = useState<"create" | "edit" | "delete" | null>(null);
     const [saved, setSaved] = useState<string | null>(null);
 
-    const role = roles.find((r) => r.key === roleKey);
+    const role = roles.find((r) => r.key === roleKey) ?? roles[0];
     if (!role) return <EmptyState title="No roles found" />;
 
     const held = heldKeys(user);
@@ -320,20 +341,18 @@ function RolesView({ overview, onSaved }: { overview: AccessOverview; onSaved: (
     const isOwnerRole = role.key === ROLES.OWNER;
     const block = overview.writes.enabled ? roleEditBlock(user, role.key) : null;
     const editable = overview.writes.enabled && block === null;
+    const isCustomRole = !role.isSystem && !role.isProtected;
     const current = (key: string) => (isOwnerRole ? true : pairs.get(key) ?? baseline.has(key));
     const value = (key: string) => (key in staged ? staged[key] : current(key));
     // Why this key's switch is locked for an editable role (null: it can be switched).
     const lockOf = (entry: AccessCatalogEntry): string | null => {
         if (!entry.grantable) return "Fixed: can't be granted or removed";
         if (!canCover(held, overview.coverage, entry.key)) return "You don't hold this permission";
-        if (!current(entry.key) && !baseline.has(entry.key)) return NO_EFFECT_TEXT;
         return null;
     };
 
     function toggle(entry: AccessCatalogEntry, next: boolean) {
         if (!editable || lockOf(entry) !== null) return;
-        // Never stage a grant with no effect (constraint A), whatever the control said.
-        if (next && !baseline.has(entry.key)) return;
         setSaved(null);
         setStaged((previous) => {
             const copy = { ...previous };
@@ -350,31 +369,59 @@ function RolesView({ overview, onSaved }: { overview: AccessOverview; onSaved: (
 
     async function save(reason: string | null) {
         const changes = stagedKeys.map((entry) => ({ key: entry.key, granted: staged[entry.key] }));
-        const result = await updateRolePermissions(token as string, role!.key, overview.settingsVersion, changes, reason);
+        const result = await updateRolePermissions(token as string, role.key, overview.settingsVersion, changes, reason);
         setStaged({});
         setReviewing(false);
-        setSaved(result.changed ? `${roleName(role, role!.key)}: changes saved.` : "Nothing changed.");
+        setSaved(result.changed ? `${roleName(role, role.key)}: changes saved.` : "Nothing changed.");
         onSaved();
     }
 
     function reload() {
         setStaged({});
         setReviewing(false);
+        setModal(null);
         onSaved();
     }
 
     const dirty = stagedKeys.length > 0;
+    const userCountLabel = typeof role.userCount === "number" ? (role.userCount === 1 ? "1 user" : `${role.userCount} users`) : null;
     return (
         <section aria-label="Roles" className="space-y-4">
-            <div className="flex flex-wrap items-end gap-3">
-                <label>
-                    <span className="text-label-md text-ink-muted">Role</span>
-                    <select aria-label="Role" value={role.key} disabled={dirty} onChange={(event) => { setRoleKey(event.target.value); setSaved(null); }} className={inputClass(false, { extra: "mt-1 w-auto" })}>
-                        {roles.map((r) => <option key={r.key} value={r.key}>{roleName(r, r.key)}</option>)}
-                    </select>
-                </label>
-                {dirty && <p className="pb-1.5 text-label-sm text-ink-muted">Save or discard your changes to pick another role.</p>}
-                {role.isSystem && <span className="pb-1.5"><ToneBadge tone="pending">System role</ToneBadge></span>}
+            <div className="flex flex-wrap items-end justify-between gap-3">
+                <div className="flex flex-wrap items-end gap-3">
+                    <label>
+                        <span className="text-label-md text-ink-muted">Role</span>
+                        <select aria-label="Role" value={role.key} disabled={dirty} onChange={(event) => { setRoleKey(event.target.value); setSaved(null); }} className={inputClass(false, { extra: "mt-1 w-auto" })}>
+                            {roles.map((r) => <option key={r.key} value={r.key}>{roleName(r, r.key)}</option>)}
+                        </select>
+                    </label>
+                    {dirty && <p className="pb-1.5 text-label-sm text-ink-muted">Save or discard your changes to pick another role.</p>}
+                </div>
+                {overview.writes.enabled && (
+                    <div className="flex flex-wrap items-center gap-2">
+                        {isCustomRole && editable && (
+                            <>
+                                <button type="button" className={secondaryButton} disabled={dirty} onClick={() => { setSaved(null); setModal("edit"); }}>Edit role</button>
+                                <button type="button" className={dangerButton} disabled={dirty} onClick={() => { setSaved(null); setModal("delete"); }}>Delete role</button>
+                            </>
+                        )}
+                        <button type="button" className={primaryButton} disabled={dirty} onClick={() => { setSaved(null); setModal("create"); }}>Create role</button>
+                    </div>
+                )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-canvas px-3 py-2 text-label-sm text-ink-soft">
+                <ToneBadge tone={role.isSystem ? "pending" : "review"}>{role.isSystem ? "System role" : "Custom role"}</ToneBadge>
+                <span>{role.candidateScope === "all" ? "Scope: All candidates" : "Scope: Allocated only"}</span>
+                <span aria-hidden="true">·</span>
+                <span>{role.allocationTarget ? "Allocation target" : "Not an allocation target"}</span>
+                <span aria-hidden="true">·</span>
+                <span>{role.unallocatesOnRoleChange ? "Unallocates on role change" : "Keeps allocations on role change"}</span>
+                {userCountLabel && (
+                    <>
+                        <span aria-hidden="true">·</span>
+                        <span>{userCountLabel}</span>
+                    </>
+                )}
             </div>
             {saved && <Notice tone="ok">{saved}</Notice>}
             {overview.writes.enabled && block && <Notice tone="info"><Icon name="lock" className="mr-1.5 inline-block size-4 align-text-bottom" />{block}</Notice>}
@@ -420,7 +467,456 @@ function RolesView({ overview, onSaved }: { overview: AccessOverview; onSaved: (
                     onReload={reload}
                 />
             )}
+            {modal === "create" && (
+                <CreateRoleDialog
+                    overview={overview}
+                    held={held}
+                    onCreated={(createdKey, createdLabel) => {
+                        setModal(null);
+                        setStaged({});
+                        setRoleKey(createdKey);
+                        setSaved(`${createdLabel}: role created.`);
+                        onSaved();
+                    }}
+                    onClose={() => setModal(null)}
+                    onReload={reload}
+                />
+            )}
+            {modal === "edit" && isCustomRole && (
+                <EditRoleDialog
+                    role={role}
+                    settingsVersion={overview.settingsVersion}
+                    onSaved={(updatedLabel) => {
+                        setModal(null);
+                        setSaved(`${updatedLabel}: role updated.`);
+                        onSaved();
+                    }}
+                    onClose={() => setModal(null)}
+                    onReload={reload}
+                />
+            )}
+            {modal === "delete" && isCustomRole && (
+                <DeleteRoleDialog
+                    role={role}
+                    roles={roles}
+                    overview={overview}
+                    held={held}
+                    onDeleted={(nextKey, message) => {
+                        setModal(null);
+                        setStaged({});
+                        setRoleKey(nextKey);
+                        setSaved(message);
+                        onSaved();
+                    }}
+                    onClose={() => setModal(null)}
+                    onReload={reload}
+                />
+            )}
         </section>
+    );
+}
+
+function CreateRoleDialog({ overview, held, onCreated, onClose, onReload }: {
+    overview: AccessOverview;
+    held: Set<string> | null;
+    onCreated: (roleKey: string, label: string) => void;
+    onClose: () => void;
+    onReload: () => void;
+}) {
+    const { token } = useAuth();
+    const [key, setKey] = useState("");
+    const [label, setLabel] = useState("");
+    const [candidateScope, setCandidateScope] = useState<"all" | "allocated">("allocated");
+    const [allocationTarget, setAllocationTarget] = useState(false);
+    const [unallocatesOnRoleChange, setUnallocatesOnRoleChange] = useState(true);
+    const [unallocatesTouched, setUnallocatesTouched] = useState(false);
+    const [selectedPermissions, setSelectedPermissions] = useState<string[]>([]);
+    const [permSearch, setPermSearch] = useState("");
+    const [reason, setReason] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState<{ message: string; conflict: boolean } | null>(null);
+    const [fieldErrors, setFieldErrors] = useState<{ key?: string | null; label?: string | null }>({});
+
+    const grantableEntries = overview.catalog.filter((entry) => entry.grantable && canCover(held, overview.coverage, entry.key));
+    const filteredEntries = grantableEntries.filter((entry) => matchesSearch(entry, permSearch));
+    const tooLongReason = reason.length > MAX_REASON_LENGTH;
+
+    function togglePermission(permKey: string, checked: boolean) {
+        setSelectedPermissions((prev) => (checked ? (prev.includes(permKey) ? prev : [...prev, permKey]) : prev.filter((k) => k !== permKey)));
+    }
+
+    async function submit() {
+        if (busy || tooLongReason) return;
+        const normalizedKey = key.trim().toUpperCase().replace(/\s+/g, "_");
+        const normalizedLabel = label.trim().replace(/\s+/g, " ");
+        const errors: { key?: string; label?: string } = {};
+        if (!ROLE_KEY_PATTERN.test(normalizedKey)) errors.key = "Use 2 to 40 uppercase letters, digits or underscores, starting with a letter.";
+        else if (RESERVED_ROLE_KEYS.has(normalizedKey)) errors.key = "This role key is reserved for a built-in role.";
+        if (!normalizedLabel || normalizedLabel.length > MAX_ROLE_LABEL_LENGTH) errors.label = `Enter a role name (1 to ${MAX_ROLE_LABEL_LENGTH} characters).`;
+        setFieldErrors(errors);
+        if (errors.key || errors.label) return;
+
+        setBusy(true);
+        setError(null);
+        try {
+            const result = await createRole(
+                token as string,
+                overview.settingsVersion,
+                {
+                    key: normalizedKey,
+                    label: normalizedLabel,
+                    candidateScope,
+                    allocationTarget,
+                    unallocatesOnRoleChange,
+                    permissions: selectedPermissions,
+                },
+                reason.trim() ? reason.trim() : null,
+            );
+            onCreated(result.role?.key ?? normalizedKey, result.role?.label ?? normalizedLabel);
+        } catch (caught) {
+            setError(accessErrorMessage(caught));
+            setBusy(false);
+        }
+    }
+
+    return (
+        <ActionDialog title="Create custom role" busy={busy} onClose={onClose} size="lg">
+            <div className="space-y-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <FormField id="create-role-key" label="Role key" required help="2-40 uppercase letters, numbers or underscores (e.g. SUPERVISOR). Cannot be changed later." error={fieldErrors.key}>
+                        <input
+                            {...fieldA11y("create-role-key", fieldErrors.key)}
+                            type="text"
+                            value={key}
+                            onChange={(e) => {
+                                setKey(e.target.value.toUpperCase());
+                                if (fieldErrors.key) setFieldErrors((prev) => ({ ...prev, key: null }));
+                            }}
+                            placeholder="SUPERVISOR"
+                            maxLength={40}
+                            className={inputClass(Boolean(fieldErrors.key))}
+                        />
+                    </FormField>
+                    <FormField id="create-role-label" label="Role name" required error={fieldErrors.label}>
+                        <input
+                            {...fieldA11y("create-role-label", fieldErrors.label)}
+                            type="text"
+                            value={label}
+                            onChange={(e) => {
+                                setLabel(e.target.value);
+                                if (fieldErrors.label) setFieldErrors((prev) => ({ ...prev, label: null }));
+                            }}
+                            placeholder="Supervisor"
+                            maxLength={MAX_ROLE_LABEL_LENGTH}
+                            className={inputClass(Boolean(fieldErrors.label))}
+                        />
+                    </FormField>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <FormField id="create-role-scope" label="Candidate scope">
+                        <select
+                            id="create-role-scope"
+                            value={candidateScope}
+                            onChange={(e) => setCandidateScope(e.target.value as "all" | "allocated")}
+                            className={inputClass()}
+                        >
+                            <option value="allocated">Allocated candidates only (narrowest)</option>
+                            <option value="all">All candidates</option>
+                        </select>
+                    </FormField>
+                    <div className="space-y-2 pt-1 sm:pt-6">
+                        <label className="flex items-center gap-2 text-body-sm text-ink">
+                            <input
+                                type="checkbox"
+                                checked={allocationTarget}
+                                onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setAllocationTarget(checked);
+                                    if (!unallocatesTouched) setUnallocatesOnRoleChange(!checked);
+                                }}
+                                className="size-4 accent-primary"
+                            />
+                            <span>Can be allocated candidates</span>
+                        </label>
+                        <label className="flex items-center gap-2 text-body-sm text-ink">
+                            <input
+                                type="checkbox"
+                                checked={unallocatesOnRoleChange}
+                                onChange={(e) => {
+                                    setUnallocatesTouched(true);
+                                    setUnallocatesOnRoleChange(e.target.checked);
+                                }}
+                                className="size-4 accent-primary"
+                            />
+                            <span>Unallocate candidates on role change</span>
+                        </label>
+                    </div>
+                </div>
+
+                <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-label-md text-ink">Initial permissions ({selectedPermissions.length} selected)</span>
+                        <input
+                            type="search"
+                            aria-label="Filter initial permissions"
+                            value={permSearch}
+                            onChange={(e) => setPermSearch(e.target.value)}
+                            placeholder="Search permissions"
+                            className={inputClass(false, { extra: "w-full sm:w-56" })}
+                        />
+                    </div>
+                    <div className="max-h-48 overflow-y-auto rounded-lg border border-border bg-canvas p-2">
+                        {filteredEntries.length === 0 ? (
+                            <p className="p-2 text-body-sm text-ink-muted">No matching permissions available.</p>
+                        ) : (
+                            <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                                {filteredEntries.map((entry) => (
+                                    <label key={entry.key} className="flex items-start gap-2 rounded px-2 py-1 text-body-sm text-ink hover:bg-surface">
+                                        <input
+                                            type="checkbox"
+                                            checked={selectedPermissions.includes(entry.key)}
+                                            onChange={(e) => togglePermission(entry.key, e.target.checked)}
+                                            className="mt-0.5 size-4 accent-primary"
+                                        />
+                                        <span className="min-w-0">
+                                            <span className="block text-ink">{entry.label}</span>
+                                            <span className="block text-label-sm text-ink-muted">{entry.key}</span>
+                                        </span>
+                                    </label>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                </div>
+
+                <label className="block">
+                    <span className="text-label-md text-ink">Reason (optional)</span>
+                    <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} aria-invalid={tooLongReason} className={textareaClass(tooLongReason)} />
+                    <span className={`mt-1 block text-label-sm ${tooLongReason ? "text-critical" : "text-ink-muted"}`}>{reason.length} / {MAX_REASON_LENGTH}</span>
+                </label>
+
+                <DialogError message={error?.message ?? null} />
+                <div className="flex flex-wrap justify-end gap-2">
+                    {error?.conflict ? (
+                        <button type="button" className={primaryButton} onClick={onReload}>Reload</button>
+                    ) : (
+                        <>
+                            <button type="button" className={secondaryButton} disabled={busy} onClick={onClose}>Cancel</button>
+                            <button type="button" className={primaryButton} disabled={busy || tooLongReason} onClick={submit}>{busy ? "Creating…" : "Create role"}</button>
+                        </>
+                    )}
+                </div>
+            </div>
+        </ActionDialog>
+    );
+}
+
+function EditRoleDialog({ role, settingsVersion, onSaved, onClose, onReload }: {
+    role: AccessRole;
+    settingsVersion: number;
+    onSaved: (label: string) => void;
+    onClose: () => void;
+    onReload: () => void;
+}) {
+    const { token } = useAuth();
+    const [label, setLabel] = useState(role.label);
+    const [candidateScope, setCandidateScope] = useState<"all" | "allocated">(role.candidateScope === "all" ? "all" : "allocated");
+    const [allocationTarget, setAllocationTarget] = useState(role.allocationTarget);
+    const [unallocatesOnRoleChange, setUnallocatesOnRoleChange] = useState(role.unallocatesOnRoleChange);
+    const [reason, setReason] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState<{ message: string; conflict: boolean } | null>(null);
+    const [labelError, setLabelError] = useState<string | null>(null);
+
+    const normalizedLabel = label.trim().replace(/\s+/g, " ");
+    const payload: UpdateRolePayload = {};
+    if (normalizedLabel !== role.label) payload.label = normalizedLabel;
+    if (candidateScope !== role.candidateScope) payload.candidateScope = candidateScope;
+    if (allocationTarget !== role.allocationTarget) payload.allocationTarget = allocationTarget;
+    if (unallocatesOnRoleChange !== role.unallocatesOnRoleChange) payload.unallocatesOnRoleChange = unallocatesOnRoleChange;
+    const hasChanges = Object.keys(payload).length > 0;
+    const tooLongReason = reason.length > MAX_REASON_LENGTH;
+
+    async function submit() {
+        if (busy || tooLongReason || !hasChanges) return;
+        if (!normalizedLabel || normalizedLabel.length > MAX_ROLE_LABEL_LENGTH) {
+            setLabelError(`Enter a role name (1 to ${MAX_ROLE_LABEL_LENGTH} characters).`);
+            return;
+        }
+        setLabelError(null);
+        setBusy(true);
+        setError(null);
+        try {
+            await updateRole(token as string, role.key, settingsVersion, payload, reason.trim() ? reason.trim() : null);
+            onSaved(normalizedLabel);
+        } catch (caught) {
+            setError(accessErrorMessage(caught));
+            setBusy(false);
+        }
+    }
+
+    return (
+        <ActionDialog title={`Edit role: ${role.label}`} busy={busy} onClose={onClose} size="md">
+            <div className="space-y-4">
+                <p className="text-body-sm text-ink-muted">Key: <code className="rounded bg-canvas px-1.5 py-0.5 text-ink">{role.key}</code></p>
+                <FormField id="edit-role-label" label="Role name" required error={labelError}>
+                    <input
+                        {...fieldA11y("edit-role-label", labelError)}
+                        type="text"
+                        value={label}
+                        onChange={(e) => {
+                            setLabel(e.target.value);
+                            if (labelError) setLabelError(null);
+                        }}
+                        maxLength={MAX_ROLE_LABEL_LENGTH}
+                        className={inputClass(Boolean(labelError))}
+                    />
+                </FormField>
+                <FormField id="edit-role-scope" label="Candidate scope">
+                    <select
+                        id="edit-role-scope"
+                        value={candidateScope}
+                        onChange={(e) => setCandidateScope(e.target.value as "all" | "allocated")}
+                        className={inputClass()}
+                    >
+                        <option value="allocated">Allocated candidates only</option>
+                        <option value="all">All candidates</option>
+                    </select>
+                </FormField>
+                <div className="space-y-2">
+                    <label className="flex items-center gap-2 text-body-sm text-ink">
+                        <input type="checkbox" checked={allocationTarget} onChange={(e) => setAllocationTarget(e.target.checked)} className="size-4 accent-primary" />
+                        <span>Can be allocated candidates</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-body-sm text-ink">
+                        <input type="checkbox" checked={unallocatesOnRoleChange} onChange={(e) => setUnallocatesOnRoleChange(e.target.checked)} className="size-4 accent-primary" />
+                        <span>Unallocate candidates on role change</span>
+                    </label>
+                </div>
+                <label className="block">
+                    <span className="text-label-md text-ink">Reason (optional)</span>
+                    <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} aria-invalid={tooLongReason} className={textareaClass(tooLongReason)} />
+                    <span className={`mt-1 block text-label-sm ${tooLongReason ? "text-critical" : "text-ink-muted"}`}>{reason.length} / {MAX_REASON_LENGTH}</span>
+                </label>
+                <DialogError message={error?.message ?? null} />
+                <div className="flex flex-wrap justify-end gap-2">
+                    {error?.conflict ? (
+                        <button type="button" className={primaryButton} onClick={onReload}>Reload</button>
+                    ) : (
+                        <>
+                            <button type="button" className={secondaryButton} disabled={busy} onClick={onClose}>Cancel</button>
+                            <button type="button" className={primaryButton} disabled={busy || !hasChanges || tooLongReason} onClick={submit}>{busy ? "Saving…" : "Save changes"}</button>
+                        </>
+                    )}
+                </div>
+            </div>
+        </ActionDialog>
+    );
+}
+
+function DeleteRoleDialog({ role, roles, overview, held, onDeleted, onClose, onReload }: {
+    role: AccessRole;
+    roles: AccessRole[];
+    overview: AccessOverview;
+    held: Set<string> | null;
+    onDeleted: (nextRoleKey: string, message: string) => void;
+    onClose: () => void;
+    onReload: () => void;
+}) {
+    const { user, token } = useAuth();
+    const [requiredUsers, setRequiredUsers] = useState<number>(role.userCount ?? 0);
+    const [reassignTo, setReassignTo] = useState("");
+    const [reason, setReason] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState<{ message: string; conflict: boolean } | null>(null);
+
+    const assignableTargets = roles.filter((candidate) => {
+        if (candidate.key === role.key || candidate.key === ROLES.OWNER) return false;
+        if (candidate.key === ROLES.ADMIN && user?.role !== ROLES.OWNER) return false;
+        if (candidate.key === ROLES.ADMIN && user?.role === ROLES.OWNER) return true;
+        return candidate.pairs.every((p) => !p.granted || canCover(held, overview.coverage, p.key));
+    });
+    const selectedTarget = assignableTargets.find((r) => r.key === reassignTo) ?? null;
+    const needsReassign = requiredUsers > 0;
+    const tooLongReason = reason.length > MAX_REASON_LENGTH;
+    const cannotDelete = busy || tooLongReason || (needsReassign && !reassignTo);
+
+    async function confirmDelete() {
+        if (cannotDelete) return;
+        setBusy(true);
+        setError(null);
+        try {
+            const result = await deleteRole(token as string, role.key, overview.settingsVersion, needsReassign ? reassignTo : null, reason.trim() ? reason.trim() : null);
+            const fallbackKey = reassignTo || roles.find((r) => r.key !== role.key)?.key || "";
+            const msg = result.usersReassigned
+                ? `${role.label}: role deleted and ${result.usersReassigned} user(s) moved to ${roleName(selectedTarget ?? undefined, reassignTo)}.`
+                : `${role.label}: role deleted.`;
+            onDeleted(fallbackKey, msg);
+        } catch (caught) {
+            if (caught instanceof ApiError && caught.code === "REASSIGNMENT_REQUIRED") {
+                const count = typeof caught.details?.userCount === "number" ? caught.details.userCount : Math.max(requiredUsers, 1);
+                setRequiredUsers(count);
+            }
+            setError(accessErrorMessage(caught));
+            setBusy(false);
+        }
+    }
+
+    return (
+        <ActionDialog title={`Delete role: ${role.label}`} busy={busy} onClose={onClose} size="md">
+            <div className="space-y-4">
+                <p className="text-body-sm text-ink-soft">
+                    Deleting <strong className="text-ink">{role.label}</strong> (<code className="rounded bg-canvas px-1 py-0.5 text-ink">{role.key}</code>) permanently removes its permission matrix and notification recipient rules.
+                </p>
+                {needsReassign ? (
+                    <div className="space-y-3">
+                        <Notice tone="info">
+                            {requiredUsers === 1 ? "1 user currently holds this role." : `${requiredUsers} users currently hold this role.`} Choose the role to move them to before deleting.
+                        </Notice>
+                        <FormField id="delete-role-reassign" label="Reassign users to" required>
+                            <select
+                                id="delete-role-reassign"
+                                value={reassignTo}
+                                onChange={(e) => setReassignTo(e.target.value)}
+                                className={inputClass()}
+                            >
+                                <option value="">Select a role…</option>
+                                {assignableTargets.map((target) => (
+                                    <option key={target.key} value={target.key}>{roleName(target, target.key)}</option>
+                                ))}
+                            </select>
+                        </FormField>
+                        {assignableTargets.length === 0 && (
+                            <Notice tone="info">No replacement role is assignable within your current permissions.</Notice>
+                        )}
+                        {selectedTarget?.unallocatesOnRoleChange && (
+                            <Notice tone="info">
+                                <strong>Note:</strong> {roleName(selectedTarget, selectedTarget.key)} unallocates candidates on role change. Reassigned users&apos; allocated candidates will be unassigned.
+                            </Notice>
+                        )}
+                    </div>
+                ) : (
+                    <p className="text-body-sm text-ink-muted">No users hold this role.</p>
+                )}
+                <label className="block">
+                    <span className="text-label-md text-ink">Reason (optional)</span>
+                    <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} aria-invalid={tooLongReason} className={textareaClass(tooLongReason)} />
+                    <span className={`mt-1 block text-label-sm ${tooLongReason ? "text-critical" : "text-ink-muted"}`}>{reason.length} / {MAX_REASON_LENGTH}</span>
+                </label>
+                <DialogError message={error?.message ?? null} />
+                <div className="flex flex-wrap justify-end gap-2">
+                    {error?.conflict ? (
+                        <button type="button" className={primaryButton} onClick={onReload}>Reload</button>
+                    ) : (
+                        <>
+                            <button type="button" className={secondaryButton} disabled={busy} onClick={onClose}>Cancel</button>
+                            <button type="button" className={dangerSolidButton} disabled={cannotDelete} onClick={confirmDelete}>{busy ? "Deleting…" : "Delete role"}</button>
+                        </>
+                    )}
+                </div>
+            </div>
+        </ActionDialog>
     );
 }
 
@@ -438,9 +934,10 @@ function UsersView({ overview, onSaved }: { overview: AccessOverview; onSaved: (
     const [search, setSearch] = useState("");
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [locked, setLocked] = useState(false);
+    const labelOfRole = (key: string) => resolveRoleLabel(key, overview.roles);
     const list = users.data?.users ?? [];
     const q = search.trim().toLowerCase();
-    const matches = list.filter((u) => !q || u.name.toLowerCase().includes(q) || u.email.toLowerCase().includes(q) || roleLabel(u.role).toLowerCase().includes(q));
+    const matches = list.filter((u) => !q || u.name.toLowerCase().includes(q) || u.email.toLowerCase().includes(q) || labelOfRole(u.role).toLowerCase().includes(q));
     const selected = list.find((u) => u.userId === selectedId) ?? null;
 
     return (
@@ -465,7 +962,7 @@ function UsersView({ overview, onSaved }: { overview: AccessOverview; onSaved: (
                                         className={`block w-full px-3 py-2 text-left text-body-sm disabled:opacity-50 ${u.userId === selectedId ? "bg-canvas" : "hover:bg-canvas"}`}
                                     >
                                         <span className="block text-ink">{u.name}</span>
-                                        <span className="block text-label-sm text-ink-muted">{roleLabel(u.role)} · {u.email}</span>
+                                        <span className="block text-label-sm text-ink-muted">{labelOfRole(u.role)} · {u.email}</span>
                                     </button>
                                 </li>
                             ))}
@@ -504,7 +1001,6 @@ function UserAccessDetail({ account, overview, onSaved, onDirty }: { account: Us
 
     const held = heldKeys(user);
     const role = overview.roles.find((r) => r.key === data.role);
-    const baseline = new Set(role?.baseline ?? []);
     const target = { userId: data.userId, role: data.role };
     const block = overview.writes.enabled ? userEditBlock(user, target, overview.roles.filter((r) => r.key !== ROLES.OWNER).map((r) => r.key)) : null;
     const editable = overview.writes.enabled && block === null;
@@ -513,7 +1009,6 @@ function UserAccessDetail({ account, overview, onSaved, onDirty }: { account: Us
     const current = (key: string): OverrideEffect | null => overrides.get(key) ?? null;
     const value = (key: string) => (key in staged ? staged[key] : current(key));
     const coverable = (key: string) => canCover(held, overview.coverage, key);
-    const noEffect = (key: string) => !baseline.has(key);
     const lockOf = (entry: AccessCatalogEntry): string | null => {
         if (!entry.grantable) return "Fixed: can't be granted or removed";
         if (!coverable(entry.key)) return "You don't hold this permission";
@@ -522,8 +1017,6 @@ function UserAccessDetail({ account, overview, onSaved, onDirty }: { account: Us
 
     function choose(entry: AccessCatalogEntry, next: OverrideEffect | null) {
         if (!editable || lockOf(entry) !== null) return;
-        // Never stage a GRANT with no effect (constraint A); a REVOKE or a clear is always allowed.
-        if (next === "GRANT" && noEffect(entry.key)) return;
         setSaved(null);
         const copy = { ...staged };
         if (next === current(entry.key)) delete copy[entry.key];
@@ -594,7 +1087,6 @@ function UserAccessDetail({ account, overview, onSaved, onDirty }: { account: Us
                                 const override = current(entry.key);
                                 const lock = editable ? lockOf(entry) : null;
                                 const changed = entry.key in staged;
-                                const grantNoEffect = noEffect(entry.key);
                                 const source = override ? SOURCE[override] : effective.has(entry.key) ? { tone: "pending" as Tone, label: "Role" } : null;
                                 return (
                                     <tr key={entry.key} className={changed ? "bg-review-bg" : undefined}>
@@ -615,10 +1107,10 @@ function UserAccessDetail({ account, overview, onSaved, onDirty }: { account: Us
                                                         className={inputClass(false, { extra: "w-auto" })}
                                                     >
                                                         <option value="">Role default</option>
-                                                        <option value="GRANT" disabled={grantNoEffect}>{grantNoEffect ? `Grant: ${NO_EFFECT_TEXT}` : "Grant"}</option>
+                                                        <option value="GRANT">Grant</option>
                                                         <option value="REVOKE">Revoke</option>
                                                     </select>
-                                                    {lock ? <LockNote>{lock}</LockNote> : editable && grantNoEffect && override !== "GRANT" ? <span className="block text-label-sm text-ink-muted">Grant: {NO_EFFECT_TEXT}</span> : null}
+                                                    {lock ? <LockNote>{lock}</LockNote> : null}
                                                     {changed && <span className="block text-label-sm text-review">Unsaved</span>}
                                                 </div>
                                             )}

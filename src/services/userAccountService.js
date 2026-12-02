@@ -38,7 +38,7 @@
 import crypto from "node:crypto";
 
 import { ALL_ROLES, ROLES, USER_MANAGER_ROLES, canAssignRole, isValidRole } from "../middleware/requireRole.js";
-import { canManageTargetRole, checkRoleGrantCeiling, listValidRoles, validateRole } from "../access/roleValidation.js";
+import { canManageTargetRole, checkRoleGrantCeiling, listRoleSummaries, listValidRoles, validateRole } from "../access/roleValidation.js";
 import { USER_STATUS } from "../middleware/requireActiveUser.js";
 import { AuthAdminError } from "../auth/supabaseAuthAdmin.js";
 import { unallocateForRoleChange } from "./workAllocationService.js";
@@ -159,6 +159,10 @@ export async function listUsers({ db }) {
         orderBy: [{ status: "asc" }, { createdDate: "desc" }],
     });
     return users.map(toUserSummary);
+}
+
+export async function listRoles({ db }) {
+    return listRoleSummaries(db);
 }
 
 export async function inviteUser({ db, authAdmin, actor, values, redirectTo }) {

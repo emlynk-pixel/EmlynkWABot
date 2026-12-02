@@ -182,12 +182,40 @@ const BELOW_OWNER: readonly Role[] = [ROLES.ADMIN, ...BELOW_ADMIN];
 export const assignableRoles = (user: WithRole): readonly Role[] => (isOwner(user) ? BELOW_OWNER : isAdmin(user) ? BELOW_ADMIN : []);
 export const invitableRoles = assignableRoles;
 export const canInviteUsers = isAdmin;
+
+export type NamedRoleOption = { key: string; label: string; isSystem?: boolean };
+
+export function resolveRoleLabel(role: string, roles?: readonly { key: string; label: string }[]): string {
+    return roles?.find((r) => r.key === role)?.label || roleLabel(role);
+}
+
+// Assignable roles (built-in hierarchy plus any custom roles returned by GET /api/admin/users).
+export function assignableRoleOptions(user: WithRole, roles?: readonly NamedRoleOption[]): NamedRoleOption[] {
+    const builtIns = assignableRoles(user);
+    if (!roles?.length) return builtIns.map((key) => ({ key, label: roleLabel(key), isSystem: true }));
+    if (!isAdmin(user)) return [];
+    const custom = roles.filter((r) => !r.isSystem && !(ALL_ROLES as readonly string[]).includes(r.key) && r.key !== "MANAGER");
+    return [
+        ...builtIns.map((key) => ({ key, label: resolveRoleLabel(key, roles), isSystem: true })),
+        ...custom.map((r) => ({ key: r.key, label: r.label || r.key, isSystem: false })),
+    ];
+}
+
 // Whether the user may change `target`'s NAME (only the name): their own always (the profile); another
 // user's when they are an OWNER or ADMIN and the target is not the Owner (an ADMIN may rename another ADMIN).
 // The server enforces it (userAccountService.js updateUserName).
 export const canRenameUser = (user: (WithRole & { userId?: string }) | null | undefined, target: { userId: string; role: string }) =>
     Boolean(user && (user.userId === target.userId || (isAdmin(user) && target.role !== ROLES.OWNER)));
 // Whether the user may change `target` (its role, its status, a re-invite): never their own
-// account, never an Owner's. An account holding a retired role: an OWNER only.
-export const canManageUser = (user: (WithRole & { userId?: string }) | null | undefined, target: { userId: string; role: string }) =>
-    Boolean(user && user.userId !== target.userId && target.role !== ROLES.OWNER && (isOwner(user) || (assignableRoles(user) as readonly string[]).includes(target.role)));
+// account, never an Owner's. An account holding a retired role: an OWNER only. Custom roles sit below ADMIN.
+export const canManageUser = (user: (WithRole & { userId?: string }) | null | undefined, target: { userId: string; role: string }, roles?: readonly NamedRoleOption[]) =>
+    Boolean(
+        user
+        && user.userId !== target.userId
+        && target.role !== ROLES.OWNER
+        && (
+            isOwner(user)
+            || (assignableRoles(user) as readonly string[]).includes(target.role)
+            || Boolean(isAdmin(user) && roles?.some((r) => r.key === target.role && !r.isSystem))
+        )
+    );

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { canInviteUsers, invitableRoles, useAuth } from "../auth/AuthProvider";
-import { ROLE_LABELS, ROLES, canManageUser, roleLabel, type Role } from "../auth/roles";
+import { canInviteUsers, useAuth } from "../auth/AuthProvider";
+import { assignableRoleOptions, ROLES, canManageUser, resolveRoleLabel, type Role } from "../auth/roles";
 import { OwnerBadge } from "../components/OwnerBadge";
 import { Icon } from "../components/Icon";
 import { LoadingState } from "../components/States";
-import { deactivateUser, inviteUser, listUsers, type UserSummary } from "../api/admin";
+import { deactivateUser, inviteUser, listUsers, type RoleOption, type UserSummary } from "../api/admin";
 import { ApiError } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { FormField, fieldA11y } from "../components/Form";
@@ -41,16 +41,18 @@ const STATUS_BADGE: Record<string, { label: string; icon: "schedule" | "check_ci
 export function InvitationsPage({ embedded = false }: { embedded?: boolean } = {}) {
     const { user, token } = useAuth();
     const allowed = canInviteUsers(user);
-    const roles = invitableRoles(user);
-    const defaultRole: Role = roles.includes(ROLES.ANALYST) ? ROLES.ANALYST : roles[0] ?? ROLES.JOB_HANDLER;
 
     const [users, setUsers] = useState<UserSummary[]>([]);
+    const [rolesList, setRolesList] = useState<RoleOption[] | undefined>(undefined);
     const [loading, setLoading] = useState(true);
     const [fetchError, setFetchError] = useState<string | null>(null);
+    const roles = assignableRoleOptions(user, rolesList);
+    const roleName = (key: string) => resolveRoleLabel(key, rolesList);
+    const defaultRole = roles.find((r) => r.key === ROLES.ANALYST)?.key ?? roles[0]?.key ?? ROLES.JOB_HANDLER;
 
     const [name, setName] = useState("");
     const [email, setEmail] = useState("");
-    const [role, setRole] = useState<Role>(defaultRole);
+    const [role, setRole] = useState<string>(defaultRole);
     const [submitting, setSubmitting] = useState(false);
     const [formSuccess, setFormSuccess] = useState<string | null>(null);
     const [formError, setFormError] = useState<string | null>(null);
@@ -63,7 +65,9 @@ export function InvitationsPage({ embedded = false }: { embedded?: boolean } = {
         if (!allowed || !token) return;
         setFetchError(null);
         try {
-            setUsers((await listUsers(token)).users);
+            const data = await listUsers(token);
+            setUsers(data.users);
+            setRolesList(data.roles);
         } catch (err) {
             setFetchError(err instanceof ApiError ? err.message : "Failed to load users.");
         } finally {
@@ -78,7 +82,7 @@ export function InvitationsPage({ embedded = false }: { embedded?: boolean } = {
     async function sendInvite(payload: { name: string; email: string; role: string }) {
         const result = await inviteUser(token ?? "", payload);
         setFormSuccess(result.outcome === "REACTIVATED"
-            ? `${result.user.email} already had an account; it is active again as ${roleLabel(result.user.role)}.`
+            ? `${result.user.email} already had an account; it is active again as ${roleName(result.user.role)}.`
             : `Invitation sent to ${result.user.email}. They set their password from the link in the email.`);
         await load();
     }
@@ -214,9 +218,9 @@ export function InvitationsPage({ embedded = false }: { embedded?: boolean } = {
                                 className={inputClass(Boolean(fieldErrors.email))}
                             />
                         </FormField>
-                        <FormField id="invite-role" label="Role" required help={ROLE_HELP[role]}>
-                            <select id="invite-role" value={role} onChange={(e) => setRole(e.target.value as Role)} className={inputClass()}>
-                                {roles.map((value) => <option key={value} value={value}>{ROLE_LABELS[value]}</option>)}
+                        <FormField id="invite-role" label="Role" required help={ROLE_HELP[role as Role] ?? "Custom role: permissions are configured in Settings > Access & Notifications."}>
+                            <select id="invite-role" value={role} onChange={(e) => setRole(e.target.value)} className={inputClass()}>
+                                {roles.map((opt) => <option key={opt.key} value={opt.key}>{opt.label}</option>)}
                             </select>
                         </FormField>
                     </div>
@@ -267,14 +271,14 @@ export function InvitationsPage({ embedded = false }: { embedded?: boolean } = {
                                 {users.map((entry) => {
                                     const badge = STATUS_BADGE[entry.status] ?? STATUS_BADGE.INACTIVE;
                                     // Never your own account or an Owner's; an Admin: never an Admin's.
-                                    const manageable = canManageUser(user, entry);
+                                    const manageable = canManageUser(user, entry, rolesList);
                                     return (
                                         <tr key={entry.userId}>
                                             <td className="px-4 py-3">
                                                 <p className="font-medium text-ink">{entry.name}{entry.role === ROLES.OWNER && <OwnerBadge />}</p>
                                                 <p className="text-label-sm text-ink-subtle">{entry.email}</p>
                                             </td>
-                                            <td className="px-4 py-3">{roleLabel(entry.role)}</td>
+                                            <td className="px-4 py-3">{roleName(entry.role)}</td>
                                             <td className="px-4 py-3">
                                                 <span className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-label-sm font-medium ${badge.className}`}>
                                                     <Icon name={badge.icon} className="size-3.5" />
@@ -289,7 +293,7 @@ export function InvitationsPage({ embedded = false }: { embedded?: boolean } = {
                                             </td>
                                             <td className="px-4 py-3 text-label-sm text-ink-subtle">{dateFormat.format(new Date(entry.createdDate))}</td>
                                             <td className="space-x-3 px-4 py-3 text-right">
-                                                {entry.status !== "ACTIVE" && manageable && roles.includes(entry.role as Role) && (
+                                                {entry.status !== "ACTIVE" && manageable && roles.some((opt) => opt.key === entry.role) && (
                                                     <button type="button" onClick={() => resend(entry)} disabled={busyId === entry.userId} className="text-label-sm text-primary hover:underline disabled:opacity-50">
                                                         {entry.status === "INVITED" ? "Resend invitation" : "Re-invite"}
                                                     </button>

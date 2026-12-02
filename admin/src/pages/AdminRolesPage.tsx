@@ -1,9 +1,9 @@
 import { useState, useEffect } from "react";
 import { isAdmin as hasAdminRole, useAuth } from "../auth/AuthProvider";
-import { assignableRoles, canManageUser, canRenameUser, isOwner, roleLabel, type Role } from "../auth/roles";
+import { assignableRoleOptions, canManageUser, canRenameUser, isOwner, resolveRoleLabel } from "../auth/roles";
 import { OwnerBadge } from "../components/OwnerBadge";
 import { Icon } from "../components/Icon";
-import { listUsers, updateUserName, updateUserRole, type UserSummary } from "../api/admin";
+import { listUsers, updateUserName, updateUserRole, type RoleOption, type UserSummary } from "../api/admin";
 import { updateOwnName } from "../api/auth";
 import { EditNameDialog } from "../components/EditNameDialog";
 import { ApiError } from "../api/client";
@@ -25,18 +25,20 @@ const dateFormat = new Intl.DateTimeFormat("en-GB", {
 export function AdminRolesPage({ embedded = false }: { embedded?: boolean } = {}) {
     const { user, token, refreshUser } = useAuth();
     const isAdmin = hasAdminRole(user);
-    // The roles this user may give (an Admin: below Admin only; the server enforces it).
-    const assignable = assignableRoles(user);
 
     const [admins, setAdmins] = useState<UserSummary[]>([]);
+    const [roles, setRoles] = useState<RoleOption[] | undefined>(undefined);
     const [loading, setLoading] = useState(false);
     const [fetchError, setFetchError] = useState<string | null>(null);
     const [updatingId, setUpdatingId] = useState<string | null>(null);
     const [actionError, setActionError] = useState<string | null>(null);
     const [actionSuccess, setActionSuccess] = useState<string | null>(null);
-    const [pendingRoleChange, setPendingRoleChange] = useState<{ user: UserSummary; newRole: Role } | null>(null);
+    const [pendingRoleChange, setPendingRoleChange] = useState<{ user: UserSummary; newRole: string } | null>(null);
     // The account whose name is being changed (only the name; see canRenameUser).
     const [renaming, setRenaming] = useState<UserSummary | null>(null);
+    // The roles this user may give (built-in hierarchy plus custom roles; the server enforces it).
+    const assignable = assignableRoleOptions(user, roles);
+    const labelOf = (key: string) => resolveRoleLabel(key, roles);
 
     // Your own name goes through your profile (and refreshes the signed-in user); another user's through user management.
     async function saveName(account: UserSummary, name: string) {
@@ -57,6 +59,7 @@ export function AdminRolesPage({ embedded = false }: { embedded?: boolean } = {}
         try {
             const data = await listUsers(token as string);
             setAdmins(data.users);
+            setRoles(data.roles);
         } catch (err) {
             setFetchError(err instanceof ApiError ? err.message : "Failed to load users.");
         } finally {
@@ -169,12 +172,12 @@ export function AdminRolesPage({ embedded = false }: { embedded?: boolean } = {}
                                     </tr>
                                 )}
                                 {!loading && !fetchError && admins.map((account) => {
-                                    const manageable = canManageUser(user, account);
+                                    const manageable = canManageUser(user, account, roles);
                                     // An account this user can't change shows its own role only. One holding a role
                                     // that is not given any more (a retired Manager, changeable by the Owner) shows it
                                     // as the current value, never as a choice.
-                                    const options: readonly string[] = manageable ? assignable : [];
-                                    const showCurrent = !options.includes(account.role);
+                                    const options = manageable ? assignable : [];
+                                    const showCurrent = !options.some((opt) => opt.key === account.role);
                                     return (
                                     <tr key={account.userId} className="hover:bg-surface-hover">
                                         <td className="px-4 py-3 align-top">
@@ -203,14 +206,14 @@ export function AdminRolesPage({ embedded = false }: { embedded?: boolean } = {}
                                                 value={account.role}
                                                 disabled={updatingId === account.userId || !manageable}
                                                 onChange={(e) => {
-                                                    const nextRole = e.target.value as Role;
+                                                    const nextRole = e.target.value;
                                                     if (nextRole !== account.role) {
                                                         setPendingRoleChange({ user: account, newRole: nextRole });
                                                     }
                                                 }}
                                             >
-                                                {showCurrent && <option value={account.role} disabled={manageable}>{roleLabel(account.role)}</option>}
-                                                {options.map((role) => <option key={role} value={role}>{roleLabel(role)}</option>)}
+                                                {showCurrent && <option value={account.role} disabled={manageable}>{labelOf(account.role)}</option>}
+                                                {options.map((opt) => <option key={opt.key} value={opt.key}>{opt.label}</option>)}
                                             </select>
                                         </td>
                                     </tr>
@@ -238,8 +241,8 @@ export function AdminRolesPage({ embedded = false }: { embedded?: boolean } = {}
                     message={
                         <span>
                             Are you sure you want to change <strong>{pendingRoleChange.user.name}</strong>’s role from{" "}
-                            <strong>{roleLabel(pendingRoleChange.user.role)}</strong> to{" "}
-                            <strong>{roleLabel(pendingRoleChange.newRole)}</strong>?
+                            <strong>{labelOf(pendingRoleChange.user.role)}</strong> to{" "}
+                            <strong>{labelOf(pendingRoleChange.newRole)}</strong>?
                         </span>
                     }
                     confirmLabel="Confirm Change"

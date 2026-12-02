@@ -339,19 +339,20 @@ describe("grant ceiling (no escalation)", () => {
         assert.deepEqual([response.status, response.body.code, response.body.keys], [403, "GRANT_CEILING", ["candidates.view_registration"]]);
     });
 
-    test("GRANT_NOT_EFFECTIVE: a role grant or user GRANT of a key outside the role's code baseline; re-granting a baseline key is allowed", async () => {
-        for (const route of [rolePatch("TEAM_LEAD", [{ key: "audit_logs.view", granted: true }]), userPatch("u-team_lead", [{ key: "audit_logs.view", effect: "GRANT" }])]) {
-            const response = await assertNothingWritten(() => as("u-admin", route));
-            assert.deepEqual([response.status, response.body.code, response.body.keys], [409, "GRANT_NOT_EFFECTIVE", ["audit_logs.view"]]);
+    test("grants beyond a role's code baseline are allowed within the grant ceiling (Step 5); non-grantable keys remain refused", async () => {
+        // TEAM_LEAD granted audit_logs.view via role permission and user GRANT override now succeed within ceiling.
+        assert.equal((await as("u-admin", rolePatch("TEAM_LEAD", [{ key: "audit_logs.view", granted: true }]))).status, 200);
+        assert.equal((await as("u-admin", userPatch("u-team_lead", [{ key: "audit_logs.view", effect: "GRANT" }], 1))).status, 200);
+        assert.equal((await as("u-admin", userPatch("u-team_lead", [{ key: "audit_logs.view", effect: "REVOKE" }], 2))).status, 200, "a REVOKE is always allowed");
+        // Non-grantable keys remain refused even for OWNER
+        for (const key of ["access.manage", "users.manage"]) {
+            const response = await assertNothingWritten(() => as("u-owner", rolePatch("TEAM_LEAD", [{ key, granted: true }], 3)));
+            assert.deepEqual([response.status, response.body.code], [400, "KEY_NOT_GRANTABLE"]);
         }
-        assert.equal((await as("u-admin", rolePatch("TEAM_LEAD", [{ key: "reports.daily", granted: false }]))).status, 200);
-        assert.equal((await as("u-admin", rolePatch("TEAM_LEAD", [{ key: "reports.daily", granted: true }], 1))).status, 200);
-        assert.equal((await as("u-admin", userPatch("u-team_lead", [{ key: "reports.daily", effect: "GRANT" }], 2))).status, 200);
-        assert.equal((await as("u-admin", userPatch("u-team_lead", [{ key: "audit_logs.view", effect: "REVOKE" }], 3))).status, 200, "a REVOKE is always allowed");
-        // GET reports each role's code baseline, so the UI can block the same grants before sending them.
+        // GET baseline lists every grantable catalog key now that Constraint A is lifted.
         const roles = (await call("u-admin", "GET", A)).body.roles;
         const teamLead = roles.find((role) => role.key === "TEAM_LEAD").baseline;
-        assert.deepEqual([teamLead.includes("reports.daily"), teamLead.includes("audit_logs.view")], [true, false]);
+        assert.deepEqual([teamLead.includes("reports.daily"), teamLead.includes("audit_logs.view"), teamLead.includes("access.manage")], [true, true, false]);
     });
 });
 

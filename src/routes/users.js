@@ -18,6 +18,7 @@ import { getSupabaseAuthAdmin } from "../auth/supabaseAuthAdmin.js";
 import {
     deactivateUser,
     inviteUser,
+    listRoles,
     listUsers,
     parseNameBody,
     updateUserName,
@@ -91,7 +92,7 @@ export function createUsersRouter({ db, authAdmin, env = process.env } = {}) {
         return res.status(result.outcome === "INVITED" ? 201 : 200).json(result);
     }));
 
-    router.get("/", handle(async (req, res, client) => res.json({ users: await listUsers({ db: client }) })));
+    router.get("/", handle(async (req, res, client) => res.json({ users: await listUsers({ db: client }), roles: await listRoles({ db: client }) })));
 
     router.put("/:userId/role", handle(async (req, res, client) => {
         if (!validUserId(req, res)) return undefined;
