@@ -1892,10 +1892,15 @@ export async function removeCandidateDocument({ db, bucket, admin, passportId, d
         });
         if (!row) throw notFound();
         // Checked here, on the record itself: the route can't tell the document's type from the request.
-        if (row.documentType === VISA_SUBMISSION_DOCUMENT_TYPE && !hasRole(admin?.role, VISA_SUBMISSION_ROLES)) {
-            throw new CandidateError(403, "VISA_SUBMISSION_FORBIDDEN", "Insufficient permissions");
-        }
-        if (row.documentType === VISA_SUBMISSION_DOCUMENT_TYPE && permissionRemoval?.(row.documentType) === "visa_forbidden") {
+        if (permissionRemoval) {
+            const verdict = permissionRemoval(row.documentType);
+            if (verdict === "visa_forbidden") {
+                throw new CandidateError(403, "VISA_SUBMISSION_FORBIDDEN", "Insufficient permissions");
+            }
+            if (verdict === "forbidden") {
+                throw new CandidateError(403, "INSUFFICIENT_PERMISSIONS", "Insufficient permissions");
+            }
+        } else if (row.documentType === VISA_SUBMISSION_DOCUMENT_TYPE && !hasRole(admin?.role, VISA_SUBMISSION_ROLES)) {
             throw new CandidateError(403, "VISA_SUBMISSION_FORBIDDEN", "Insufficient permissions");
         }
 

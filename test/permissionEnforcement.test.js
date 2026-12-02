@@ -274,10 +274,12 @@ describe("the stacked gate", () => {
         assert.equal((await call("OWNER", "GET", "/api/admin/users")).status, 200, "OWNER: implicit, no database read");
     });
 
-    test("enforcement only takes access away: a GRANT override cannot open a route the role's tier refuses", async () => {
+    test("a GRANT override opens a route when its group is enforced (Step 4) and stays refused when not enforced", async () => {
         await prisma.$executeRawUnsafe(`INSERT INTO "user_permission_override" ("user_id","permission_key","effect","set_by") VALUES ('u-analyst','audit_logs.view','GRANT','x')`);
-        const { call } = await start(await enforcing(ALL_GROUPS));
-        assert.equal((await call("ANALYST", "GET", "/api/admin/audit-logs")).status, 403, "the tier still refuses (constraint A)");
+        const { call: callEnforced } = await start(await enforcing(ALL_GROUPS));
+        assert.equal((await callEnforced("ANALYST", "GET", "/api/admin/audit-logs")).status, 200, "enforced permission decides");
+        const { call: callOtherGroup } = await start(await enforcing("reports"));
+        assert.equal((await callOtherGroup("ANALYST", "GET", "/api/admin/audit-logs")).status, 403, "unforced group still uses requireRole");
     });
 });
 

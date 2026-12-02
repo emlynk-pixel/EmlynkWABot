@@ -271,8 +271,7 @@ export function derivedFilterMatch({ jobTypes, status, currentStage }, filters =
 // candidates) and anyone still holding candidates (the bulk import's officers, deactivated users), so
 // those candidates can be found. Clients and Agents: those named on a job. Three small queries at
 // most, never per candidate.
-export async function listCandidateFilterOptions({ db, user }) {
-    const access = filterAccess(user);
+export async function listCandidateFilterOptions({ db, user, access = filterAccess(user) }) {
     const officerRoles = access.allocation ? await resolveAllocationTargetRoles(db) : [];
     const byName = [{ name: "asc" }, { id: "asc" }];
     const [jobTypes, officers, clients, agents] = await Promise.all([

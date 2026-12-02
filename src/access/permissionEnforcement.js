@@ -69,6 +69,7 @@
 // Writes: none to the seven access tables. The only write is the F2 `notification` row through the existing
 // notifySystemAlert (approved in 11g, D5). Logs carry role, permission key, route pattern and group id only.
 
+import { PERMISSION_KEYS } from "./permissionCatalog.js";
 import { meetsRequirements } from "./routePermissions.js";
 import {
     allocatedToRolesFor, candidatePagePermissionsFor, candidateViewFor, documentRemoveFor, documentUploadFor, filterAccessFor, mayEnterPoliceDate, mayUpdateStage, mayVerify, overviewViewFor,
@@ -273,10 +274,10 @@ export function createPreflight({ db = null, logger = console, alert = () => {},
 
 // ---------------------------------------------------------------- the stacked in-handler rules (Phase 4d)
 
-// Deny-only checks a handler runs AFTER its own legacy check passed (D2: stacked, never replacing). Each answers
-// what permissionRules.js says for these permissions; the handler refuses only on a refusal and answers its own
-// legacy error. Placed on res.locals.permissionRules by the gate, only for a route of an ENFORCED group, after
-// the preflight passed and the resolution succeeded (an unavailable resolution has already been answered 503).
+const OWNER_PERMISSIONS = new Set(PERMISSION_KEYS);
+
+// Permission rules bound to the permissions resolved for this request (placed on res.locals.permissionRules
+// by the gate for routes in an enforced group when enforcement is active).
 export function bindPermissionRules(permissions) {
     return Object.freeze({
         mayVerify: (kind) => mayVerify(permissions, kind),
@@ -284,7 +285,10 @@ export function bindPermissionRules(permissions) {
         documentUploadFor: (documentType) => documentUploadFor(permissions, documentType),
         documentRemoveFor: (documentType) => documentRemoveFor(permissions, documentType),
         mayEnterPoliceDate: () => mayEnterPoliceDate(permissions),
-        // Phase 4e, narrowest of both (D2): each takes the legacy value and returns it or something narrower.
+        pageFlags: () => candidatePagePermissionsFor(permissions),
+        allocatedToRoles: () => allocatedToRolesFor(permissions),
+        overviewViewFor: (requested) => overviewViewFor(permissions, requested ?? null),
+        filterAccess: () => filterAccessFor(permissions),
         ...narrowingRules(permissions),
     });
 }
@@ -405,7 +409,7 @@ export function createPermissionGate({ config, control = null, latch = null, res
             return { pass: true };
         }
         stats.checked[group] = (stats.checked[group] ?? 0) + 1;
-        if (ctx.owner) return { pass: true };
+        if (ctx.owner) return { pass: true, enforced: true, permissions: OWNER_PERMISSIONS };
         let resolved;
         try {
             resolved = await within(resolveFor(req, user), resolveTimeoutMs, "permission gate");
@@ -429,7 +433,7 @@ export function createPermissionGate({ config, control = null, latch = null, res
             stats.denied[group] = (stats.denied[group] ?? 0) + 1;
             return { status: 403, body: INSUFFICIENT, group };
         }
-        return { pass: true, permissions: resolved.permissions, attributes: resolved.attributes };
+        return { pass: true, enforced: true, permissions: resolved.permissions, attributes: resolved.attributes };
     }
 
     // A fault inside the gate: as before (the existing checks still decide) when this request resolved in the
@@ -473,8 +477,7 @@ export function createPermissionGate({ config, control = null, latch = null, res
             // the stats line is best effort
         }
         if (decision.pass) {
-            // Phase 4d: the stacked in-handler rules of this enforced group, bound to the permissions already
-            // resolved for this request (no query). Absent for any other request: no extra restriction.
+            if (decision.enforced) res.locals.permissionEnforced = true;
             if (decision.permissions) res.locals.permissionRules = bindPermissionRules(decision.permissions);
             if (req.user && req.user.candidateScope === undefined && decision.attributes?.candidateScope) {
                 req.user.candidateScope = decision.attributes.candidateScope;

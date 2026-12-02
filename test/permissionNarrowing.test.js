@@ -217,12 +217,12 @@ describe("a revoked pair: the value is narrowed while its group is enforced, and
         });
     });
 
-    test("Overview: ADMIN with view_system swapped for view_full gets the lower view and no picker (the legacy side has none)", async () => {
+    test("Overview: ADMIN with view_system swapped for view_full gets the full/mine view and picker from permissions", async () => {
         await withChanged([["ADMIN", "overview.view_system", false], ["ADMIN", "overview.view_full", true]], async ({ on }) => {
             const mine = await on.call("ADMIN", "GET", "/api/admin/overview");
-            assert.deepEqual([mine.status, mine.body.view, mine.body.canChooseView], [200, "mine", false]);
+            assert.deepEqual([mine.status, mine.body.view, mine.body.canChooseView], [200, "mine", true]);
             const full = await on.call("ADMIN", "GET", "/api/admin/overview?view=full");
-            assert.deepEqual([full.status, full.body.view, full.body.canChooseView], [200, "full", false]);
+            assert.deepEqual([full.status, full.body.view, full.body.canChooseView], [200, "full", true]);
         });
     });
 
@@ -318,14 +318,24 @@ describe("a revoked pair: the value is narrowed while its group is enforced, and
         });
     });
 
-    test("never wider: a key granted beyond the legacy role adds nothing (ANALYST given view_full, filter_allocation, visa.submit, see_allocated_to_all)", async () => {
+    test("grants beyond legacy role take effect when enforced and stay legacy when not enforced (ANALYST given view_full, filter_allocation, visa.submit, see_allocated_to_all)", async () => {
         const grants = ["overview.view_full", "candidates.filter_allocation", "candidates.filter_job_relations", "visa.submit", "candidates.see_allocated_to_all"].map((key) => ["ANALYST", key, true]);
         await withChanged(grants, async ({ on, off, database }) => {
-            for (const path of ["/api/admin/overview", "/api/admin/overview?view=full", `/api/admin/candidates/${ALLOCATED.ANALYST}`, "/api/admin/candidate-filter-options", `/api/admin/candidates?analystId=${USERS.ANALYST.adminId}`, `/api/admin/candidates?clientId=${database.clientId}`]) {
-                const narrowed = await on.call("ANALYST", "GET", path);
-                const legacy = await off.call("ANALYST", "GET", path);
-                assert.deepEqual([narrowed.status, narrowed.text], [legacy.status, legacy.text], path);
-            }
+            const grantedFull = await on.call("ANALYST", "GET", "/api/admin/overview?view=full");
+            assert.deepEqual([grantedFull.status, grantedFull.body.view, grantedFull.body.canChooseView], [200, "full", true]);
+            assert.equal((await off.call("ANALYST", "GET", "/api/admin/overview?view=full")).status, 403, "not enforced: legacy 403");
+
+            const page = await on.call("ANALYST", "GET", `/api/admin/candidates/${ALLOCATED.ANALYST}`);
+            assert.equal(page.status, 200);
+            assert.equal(page.body.permissions.visaSubmission, true);
+            const legacyPage = await off.call("ANALYST", "GET", `/api/admin/candidates/${ALLOCATED.ANALYST}`);
+            assert.equal(legacyPage.body.permissions.visaSubmission, false, "not enforced: legacy flag");
+
+            const options = await on.call("ANALYST", "GET", "/api/admin/candidate-filter-options");
+            assert.equal(options.status, 200);
+            assert.ok(options.body.officers.length > 0 && options.body.clients.length === 1 && options.body.agents.length === 1);
+            assert.equal((await off.call("ANALYST", "GET", `/api/admin/candidates?clientId=${database.clientId}`)).status, 400, "not enforced: legacy 400");
+            assert.equal((await on.call("ANALYST", "GET", `/api/admin/candidates?clientId=${database.clientId}`)).status, 200);
         });
     });
 });

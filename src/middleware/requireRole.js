@@ -80,6 +80,9 @@ export function requireRole(allowedRoles) {
             // Only reachable if requireActiveUser did not run first.
             return res.status(401).json({ message: "Invalid or Expired Token" });
         }
+        if (res?.locals?.permissionEnforced) {
+            return next();
+        }
         if (!hasRole(req.user.role, allowedRoles)) {
             return res.status(403).json(INSUFFICIENT_ROLE);
         }

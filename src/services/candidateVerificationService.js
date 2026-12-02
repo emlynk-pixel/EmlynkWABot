@@ -64,10 +64,11 @@ function documentsMissingError(missing) {
 
 // Sets or removes one verification. Repeating the current state changes and audits nothing.
 // actor: the signed-in user (req.user: adminId and role, read from the database).
-export async function setCandidateVerification({ db, actor, passportId, kind, verified, now = new Date() }) {
+export async function setCandidateVerification({ db, actor, passportId, kind, verified, mayVerify: mayVerifyOverride = null, now = new Date() }) {
     const config = CONFIG[kind];
     if (!config) throw new CandidateError(400, "INVALID_KIND", "Unknown verification");
-    if (!mayVerify(actor, kind)) throw new CandidateError(403, "VERIFICATION_FORBIDDEN", "Insufficient permissions");
+    const allowed = typeof mayVerifyOverride === "function" ? mayVerifyOverride(kind) : mayVerify(actor, kind);
+    if (!allowed) throw new CandidateError(403, "VERIFICATION_FORBIDDEN", "Insufficient permissions");
     await db.$transaction(async (tx) => {
         // Within the user's scope (an Analyst: allocated to them), exactly like the route: otherwise 404.
         const scopedActor = await resolveUserCandidateScope(tx, actor);

@@ -30,12 +30,17 @@ export function visibleAllocatedTo(viewerRole, allocated) {
 }
 
 // The candidate's details with `allocatedTo` added for this viewer (a candidate has at most one allocation).
-export async function withAllocatedTo({ db, viewerRole, passportId, details }) {
-    if (!details || !canSeeAllocatedTo(viewerRole)) return details;
+export async function withAllocatedTo({ db, viewerRole, visibleRoles, hasVisibleRoles = false, passportId, details }) {
+    if (!details) return details;
+    if (!hasVisibleRoles && !canSeeAllocatedTo(viewerRole)) return details;
+    if (hasVisibleRoles && visibleRoles === undefined) return details;
     const row = await db.candidateAllocation.findUnique({
         where: { passportId },
         select: { analyst: { select: { adminId: true, name: true, role: true } } },
     });
     const allocated = row?.analyst ? [{ adminId: row.analyst.adminId, name: row.analyst.name, role: row.analyst.role }] : [];
-    return { ...details, allocatedTo: visibleAllocatedTo(viewerRole, allocated) };
+    const allowed = hasVisibleRoles
+        ? allocated.filter((user) => visibleRoles === null || visibleRoles.includes(user.role))
+        : visibleAllocatedTo(viewerRole, allocated);
+    return { ...details, allocatedTo: allowed };
 }
