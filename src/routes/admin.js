@@ -3,7 +3,7 @@ import express from "express";
 import { pipeline } from "node:stream/promises";
 
 import { createRequireActiveUser } from "../middleware/requireActiveUser.js";
-import { ALL_ROLES, hasRole, isValidRole, requireRole, ROLES } from "../middleware/requireRole.js";
+import { ALL_ROLES, hasRole, isValidRole, requireFixedRole, requireRole, ROLES } from "../middleware/requireRole.js";
 import { createApiRateLimiter } from "../middleware/apiRateLimiter.js";
 import { defaultPermissionGate } from "../middleware/permissionGateRegistry.js";
 import {
@@ -1625,13 +1625,17 @@ export function createAdminRouter({
 
     // ---------------------------------------------------------------- settings: Google Sheet Sync (ADMIN only)
     // Reads PostgreSQL and records run requests; never calls Google. routes/sheetSyncSettings.js
-    // checks the role again (and routes/candidateImport.js for Upload).
+    // runs requireRole again (and routes/candidateImport.js for Upload). requireRole yields to the
+    // permission gate when the group is enforced: there the gate's sheet_sync.manage (and
+    // candidate_import.manage) requirement decides, not the ADMIN role.
     router.use("/settings/sheet-sync", requireRole(ADMINS_ONLY), createSheetSyncSettingsRouter({ db }));
 
     // ---------------------------------------------------------------- settings: access management (OWNER / ADMIN)
-    // Phase 6b, no UI: read the access configuration, edit role permissions and user overrides. The role tier
-    // runs first; the write flag and the hierarchy rules are in routes/accessManagement.js.
-    router.use("/settings/access", requireRole(ADMINS_ONLY), createAccessManagementRouter({ db }));
+    // Phase 6b: read the access configuration, edit role permissions and user overrides. requireRole yields
+    // to the permission gate when the group is enforced, so requireFixedRole (which never yields) keeps this
+    // area to the OWNER and ADMIN roles in every mode; the write flag and the hierarchy rules are in
+    // routes/accessManagement.js.
+    router.use("/settings/access", requireRole(ADMINS_ONLY), requireFixedRole(ADMINS_ONLY), createAccessManagementRouter({ db }));
 
     // Settings > Candidate Form: the public form's title, logo and colours. ADMIN only.
     // Parses its own body, after the role check, because a save can carry a logo (createApp.js).

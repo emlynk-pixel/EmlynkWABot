@@ -89,3 +89,20 @@ export function requireRole(allowedRoles) {
         return next();
     };
 }
+
+// A role check that never yields to the permission gate. requireRole steps aside once the gate has
+// enforced the request's group (res.locals.permissionEnforced), so a custom role holding the right
+// permission pair passes it. Areas whose rules are a fixed role hierarchy (user management, access
+// management) stack this after requireRole: only the listed roles (and OWNER where ADMIN is listed)
+// ever reach them, whatever permission pairs any role holds. Same 401 / 403 bodies as requireRole.
+export function requireFixedRole(allowedRoles) {
+    return (req, res, next) => {
+        if (!req.user) {
+            return res.status(401).json({ message: "Invalid or Expired Token" });
+        }
+        if (!hasRole(req.user.role, allowedRoles)) {
+            return res.status(403).json(INSUFFICIENT_ROLE);
+        }
+        return next();
+    };
+}

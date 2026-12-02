@@ -6,8 +6,9 @@
 //
 // The rules decided inside a handler or a service (registration view, details stage only, RD document
 // types, visa type, verification kind, police date, Overview view, Allocated To, filters, suffix scope)
-// are in permissionRules.js. Data only. In the running application only shadow mode uses it
-// (src/createApp.js -> permissionShadow.js) to compare decisions; nothing enforces permissions yet.
+// are in permissionRules.js. Data only. The permission gate (src/access/permissionEnforcement.js) uses
+// it: in shadow mode to compare decisions, and in an enforced group to decide (requireRole then yields
+// to the gate; user and access management also keep requireFixedRole, which never yields).
 
 const A = "/api/admin";
 const SHEET_SYNC = ["sheet_sync.manage"];

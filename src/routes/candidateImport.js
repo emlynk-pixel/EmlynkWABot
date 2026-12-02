@@ -25,6 +25,8 @@
 //   GET  /:importId                 the import's state (counts only)
 //
 // ADMIN only (an OWNER too; requireRole, the role is re-read from the database on every request).
+// requireRole yields to the permission gate when this group is enforced: there the gate's
+// sheet_sync.manage + candidate_import.manage requirement decides instead of the ADMIN role.
 // The workbook itself never reaches the server: the browser reads it and sends only the
 // allow-listed columns. This router parses its own, larger JSON bodies (a preview of up to
 // MAX_IMPORT_ROWS rows), and only after the admin router has authenticated the request; the

@@ -13,7 +13,7 @@
 
 import express from "express";
 
-import { USER_MANAGER_ROLES, canAssignRole, isValidRole, requireRole } from "../middleware/requireRole.js";
+import { USER_MANAGER_ROLES, canAssignRole, isValidRole, requireFixedRole, requireRole } from "../middleware/requireRole.js";
 import { getSupabaseAuthAdmin } from "../auth/supabaseAuthAdmin.js";
 import {
     deactivateUser,
@@ -60,8 +60,10 @@ export function createUsersRouter({ db, authAdmin, env = process.env } = {}) {
         return false;
     };
 
-    // Every route here, and any added later: OWNER and ADMIN only.
-    router.use(requireRole(USER_MANAGER_ROLES));
+    // Every route here, and any added later: OWNER and ADMIN only. requireRole yields to the permission
+    // gate when the group is enforced (a custom role holding users.manage would pass it), so
+    // requireFixedRole, which never yields, keeps this area to the OWNER and ADMIN roles in every mode.
+    router.use(requireRole(USER_MANAGER_ROLES), requireFixedRole(USER_MANAGER_ROLES));
 
     // Which role, and which existing account, is checked in inviteUser.
     router.post("/invite", handle(async (req, res, client) => {

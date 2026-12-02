@@ -15,7 +15,10 @@
 // Supabase-session authentication and rate limiting (no cookie authenticates a
 // request, so CSRF does not apply; Docs/SUPABASE_AUTH.md):
 //   ADMIN    everything (an OWNER too); no other role opens this area
-// Hiding the sidebar item is not the security boundary; this is.
+// requireRole yields to the permission gate (routes/admin.js, access/permissionEnforcement.js) when
+// this group is enforced: there the gate's sheet_sync.manage requirement decides instead of the
+// ADMIN role, so a custom role holding that permission is admitted.
+// Hiding the sidebar item is not the security boundary; the server checks are.
 //
 // This runs on Vercel and never calls Google: POST only records a request
 // that the sheet-sync worker (Cloud Run) executes, and returns at once, so no

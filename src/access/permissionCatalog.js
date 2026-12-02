@@ -1,11 +1,12 @@
 // Permission catalog (access-notification-audit.md sections 2a, 4.1, 4.4, 4.5).
 //
-// Data only. Used by the running application only through src/access/permissionResolver.js, which
-// src/createApp.js (shadow mode) and src/routes/auth.js (/auth/me `permissions`) use; nothing enforces
-// permissions yet: the role checks in middleware/requireRole.js, routes/*.js and the services stay the
-// only enforcement. The parity
-// tests (test/permissionParity*.test.js) prove that the baseline in permissionBaseline.js gives
-// every role exactly what the code gives it today.
+// Data only. Used by the running application through src/access/permissionResolver.js, which the
+// permission gate (src/access/permissionEnforcement.js: shadow, or enforce per route group) and
+// src/routes/auth.js (/auth/me `permissions`) use. In an enforced group the gate decides by these
+// keys and requireRole (middleware/requireRole.js) yields to it; elsewhere the role checks stay the
+// enforcement. User and access management keep a fixed role check (requireFixedRole) in every mode.
+// The parity tests (test/permissionParity*.test.js) prove that the baseline in permissionBaseline.js
+// gives every built-in role exactly what the role checks give it.
 //
 // Keys are `module.action`. `grantable: false` keys are held only by the system roles that the
 // baseline names and can never be granted, assigned or covered.
