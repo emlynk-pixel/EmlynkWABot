@@ -1,5 +1,8 @@
 import type { IconName } from "../components/Icon";
-import { ADMIN_ONLY, CANDIDATE_LIST_ROLES, OVERVIEW_KEYS, DASHBOARD_ROLES, FOLLOW_UP_VIEW_ROLES, OVERVIEW_ROLES, JOB_VIEW_ROLES, MASTER_DATA_ROLES, REGISTRATION_ENTRY_ROLES, REPORT_VIEW_ROLES, ALLOCATION_ROLES, VISA_SUBMISSION_ROLES, type Role } from "../auth/roles";
+import {
+    ADMIN_ONLY, CANDIDATE_LIST_ROLES, OVERVIEW_KEYS, DASHBOARD_ROLES, FOLLOW_UP_VIEW_ROLES, OVERVIEW_ROLES, JOB_VIEW_ROLES, MASTER_DATA_ROLES, NO_HOME, REGISTRATION_ENTRY_ROLES,
+    REPORT_VIEW_ROLES, ALLOCATION_ROLES, SETTINGS_ENTRY_KEYS, VISA_SUBMISSION_ROLES, canViewOverview, hasRole, isBuiltInRole, landingPath, type Role,
+} from "../auth/roles";
 
 // Sidebar entries, plus Missing Documents
 // and Daily Report (Phase 10 scope, same design language), Audit Logs
@@ -15,8 +18,9 @@ import { ADMIN_ONLY, CANDIDATE_LIST_ROLES, OVERVIEW_KEYS, DASHBOARD_ROLES, FOLLO
 // permissions (auth/roles.ts hasRole); without them only `roles` decides, as before.
 export type NavItem = { to: string; label: string; icon: IconName; end?: boolean; roles: readonly Role[]; permissions: readonly string[]; group?: "Configuration" };
 
-// Settings opens for an administrator who holds the key of at least one of its tabs.
-export const SETTINGS_ENTRY_KEYS: readonly string[] = ["users.manage", "sheet_sync.manage", "job_types.manage", "form_branding.manage", "access.manage"];
+// Settings opens for an administrator who holds the key of at least one of its tabs (defined in
+// auth/roles.ts so roles.ts needs nothing from here).
+export { SETTINGS_ENTRY_KEYS };
 
 export const NAV_ITEMS: NavItem[] = [
     // ADMIN, TEAM_LEAD and ANALYST (the server scopes the figures to the user).
@@ -46,6 +50,17 @@ export const NAV_ITEMS: NavItem[] = [
     { to: "/audit-logs", label: "Audit Logs", icon: "history", roles: ADMIN_ONLY, permissions: ["audit_logs.view"], group: "Configuration" },
     { to: "/settings", label: "Settings", icon: "settings", roles: ADMIN_ONLY, permissions: SETTINGS_ENTRY_KEYS, group: "Configuration" },
 ];
+
+// Where a signed-in user lands ("/" is the Overview), and where a page they can't open sends them.
+// A built-in role: exactly roles.ts landingPath (the Overview, otherwise its own first area). A custom
+// role: the Overview when it holds an Overview key, otherwise the first sidebar entry it may open, or
+// NO_HOME ("none") when it may open none (App.tsx then shows its no-access state).
+type HomeUser = { role: string; permissions?: readonly string[] } | null | undefined;
+export function homeFor(user: HomeUser): string {
+    if (!user || isBuiltInRole(user.role)) return landingPath(user) ?? "/";
+    if (canViewOverview(user)) return "/";
+    return NAV_ITEMS.find((item) => hasRole(user, item.roles, item.permissions))?.to ?? NO_HOME;
+}
 
 // Settings' tabs, one URL each (SettingsPage.tsx); the breadcrumb names them too.
 // `roles`: who sees and opens the tab (the backend enforces the same per API route).

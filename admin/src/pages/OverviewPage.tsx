@@ -2,7 +2,7 @@ import { useState } from "react";
 import { getOverview, type Overview } from "../api/admin";
 import { useAdminResource } from "../api/useAdminResource";
 import { useAuth } from "../auth/AuthProvider";
-import { ROLES, hasRole } from "../auth/roles";
+import { ROLES, hasRole, holdsAnyKey, isBuiltInRole } from "../auth/roles";
 import { useSync } from "../sync/SyncProvider";
 import { formatDate, formatNumber } from "../components/format";
 import { Icon, type IconName } from "../components/Icon";
@@ -105,7 +105,9 @@ export function OverviewPage() {
     // Only a Team Lead may choose (default "My Overview"); every other role sends no view (an Analyst
     // asking for "full" gets 403). The server decides the served view and says whether to show the choice.
     const [chosen, setChosen] = useState<ChosenView>("mine");
-    const requested = hasRole(user, [ROLES.TEAM_LEAD]) ? chosen : undefined;
+    // A custom role may choose when it holds overview.view_full (the server still decides the served view).
+    const mayChoose = isBuiltInRole(user?.role) ? hasRole(user, [ROLES.TEAM_LEAD]) : holdsAnyKey(user, ["overview.view_full"]);
+    const requested = mayChoose ? chosen : undefined;
     const overview = useAdminResource(`overview:${requested ?? ""}`, (token, signal) => getOverview(token, requested, signal));
     const { syncing } = useSync();
     const showChooser = Boolean(overview.data?.canChooseView);

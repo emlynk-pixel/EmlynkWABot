@@ -4,7 +4,7 @@ import { getDailyRoleSummary, getDailySummary, getIncompleteCandidates, listUser
 import { stageLabel } from "../api/candidates";
 import { useAdminResource } from "../api/useAdminResource";
 import { useAuth } from "../auth/AuthProvider";
-import { ROLES, canViewDashboard, canViewRoleReport, roleLabel as labelOfRole, type Role } from "../auth/roles";
+import { ROLES, canViewDashboard, canViewReview, canViewRoleReport, isBuiltInRole, roleLabel as labelOfRole, type Role } from "../auth/roles";
 import { activityLabel, exportRolePdf, exportSummaryPdf, reportTypeLabel } from "../components/dailyReportPdf";
 import { formatDateTime, formatDay, formatNumber, formatTime, todayInSriLanka } from "../components/format";
 import { Icon } from "../components/Icon";
@@ -269,7 +269,7 @@ function CurrentState({ report }: { report: DailySummary }) {
             <Panel
                 title="Police reports"
                 description="21-day police report status of every candidate."
-                aside={canViewDashboard(user) ? <Link to="/police" className="text-label-md text-primary hover:underline">Police Workflow</Link> : undefined}
+                aside={(isBuiltInRole(user?.role) ? canViewDashboard(user) : canViewReview(user)) ? <Link to="/police" className="text-label-md text-primary hover:underline">Police Workflow</Link> : undefined}
             >
                 <dl aria-label="Police report status" className="grid grid-cols-2 gap-x-4 gap-y-3 px-3 py-3 sm:grid-cols-5">
                     {([

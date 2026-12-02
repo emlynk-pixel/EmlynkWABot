@@ -38,6 +38,8 @@ const RETIRED_ROLE_LABELS: Record<string, string> = {
 
 // The label for any stored role value: a supported role, a retired one, or the raw value.
 export const roleLabel = (role: string): string => ROLE_LABELS[role as Role] ?? RETIRED_ROLE_LABELS[role] ?? role;
+// A retired role (MANAGER): denied everything in the app, permissions or not.
+const isRetiredRole = (role: string | null | undefined): boolean => typeof role === "string" && Object.prototype.hasOwnProperty.call(RETIRED_ROLE_LABELS, role);
 
 // Documents, Missing Documents, Review Queue, Police Workflow and the Clients pages
 // (src/routes/admin.js DASHBOARD_READERS): ADMIN.
@@ -80,18 +82,38 @@ export const REGISTRATION_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_LEAD
 // not determine them: every check then falls back to the role lists alone, exactly as before.
 type WithRole = { role: string; permissions?: readonly string[] } | null | undefined;
 
+// One of the six built-in roles (exact match: "admin", "MANAGER", "" and any custom role key are not).
+export const isBuiltInRole = (role: string | null | undefined): boolean =>
+    typeof role === "string" && (ALL_ROLES as readonly string[]).includes(role);
+
 // Stacked with the role (the backend's gate is stacked beside requireRole, so a permission can only narrow
 // what the role allows, never widen it): true when there are no keys to check, when the server sent no
 // `permissions` (fallback to the role logic), or when the user holds at least one of the keys.
+// Built-in roles only: its fallbacks are open, so it must never decide anything for a custom role
+// (hasRole uses holdsAnyKey for those).
 export const hasAnyPermission = (user: WithRole, keys?: readonly string[]): boolean =>
     !keys || keys.length === 0 || !user || user.permissions === undefined || keys.some((key) => user.permissions!.includes(key));
+
+// Strict (fail closed): true only when the server sent `permissions` and the user holds at least one of a
+// non-empty list of keys. No user, no permissions, no keys or no match: false.
+export const holdsAnyKey = (user: WithRole, keys?: readonly string[]): boolean =>
+    Boolean(user && Array.isArray(user.permissions) && keys && keys.length > 0 && keys.some((key) => user.permissions!.includes(key)));
 
 // OWNER holds every ADMIN permission: a list that admits ADMIN admits OWNER too (the backend's
 // requireRole.js hasRole), so the lists here name ADMIN only. TEAM_LEAD inherits nothing: it is
 // in a list only where the list names it.
 // `keys` (optional): permission keys any one of which the user must also hold (see hasAnyPermission).
-export const hasRole = (user: WithRole, roles: readonly Role[], keys?: readonly string[]): boolean =>
-    Boolean(user && ((roles as readonly string[]).includes(user.role) || (user.role === ROLES.OWNER && roles.includes(ROLES.ADMIN))) && hasAnyPermission(user, keys));
+// A custom role (any role that is not one of the six built-in ones, the retired MANAGER and unknown
+// values included) is decided by its permission keys alone: the role list is ignored, and it passes
+// only when it holds one of `keys` (holdsAnyKey). A check with no keys (a role-identity check such as
+// isAdmin) is therefore always false for it.
+export const hasRole = (user: WithRole, roles: readonly Role[], keys?: readonly string[]): boolean => {
+    if (!user) return false;
+    // A retired role (MANAGER) gets nothing, whatever permissions it carries.
+    if (isRetiredRole(user.role)) return false;
+    if (!isBuiltInRole(user.role)) return holdsAnyKey(user, keys);
+    return Boolean(((roles as readonly string[]).includes(user.role) || (user.role === ROLES.OWNER && roles.includes(ROLES.ADMIN))) && hasAnyPermission(user, keys));
+};
 
 // Documents, review queue, clients, police workflow.
 export const canViewDashboard = (user: WithRole) => hasRole(user, DASHBOARD_ROLES, ["documents.view"]);
@@ -161,10 +183,31 @@ export const VISA_SUBMISSION_ROLES: readonly Role[] = [ROLES.ADMIN, ROLES.TEAM_L
 export const canUseVisaSubmission = (user: WithRole) => hasRole(user, VISA_SUBMISSION_ROLES, ["visa.submit"]);
 // Registering a new candidate.
 export const canRegisterCandidates = (user: WithRole) => hasRole(user, REGISTRATION_ROLES, ["candidates.register"]);
+// The Review Queue and Police Workflow pages (the review.view group in App.tsx).
+export const canViewReview = (user: WithRole) => hasRole(user, DASHBOARD_ROLES, ["review.view"]);
+// Agents, and Client Management, each on its own key (canManageMasterData admits either).
+export const canManageAgents = (user: WithRole) => hasRole(user, MASTER_DATA_ROLES, ["agents.manage"]);
+export const canManageClients = (user: WithRole) => hasRole(user, MASTER_DATA_ROLES, ["clients.manage"]);
+// Audit Logs.
+export const canViewAuditLogs = (user: WithRole) => hasRole(user, ADMIN_ONLY, ["audit_logs.view"]);
+// Settings opens for an administrator who holds the key of at least one of its tabs (re-exported by
+// layout/navigation.ts, which lists the tabs).
+export const SETTINGS_ENTRY_KEYS: readonly string[] = ["users.manage", "sheet_sync.manage", "job_types.manage", "form_branding.manage", "access.manage"];
+export const canOpenSettings = (user: WithRole) => hasRole(user, ADMIN_ONLY, SETTINGS_ENTRY_KEYS);
+// Settings > Google Sheet Sync: the status page and its actions (Test Connection, Sync Now, destination).
+export const canManageSheetSync = (user: WithRole) => hasRole(user, ADMIN_ONLY, ["sheet_sync.manage"]);
+// The Visa Submission page (/visa-submission; the extraction side, visa.extract).
+export const canOpenVisaSubmissionPage = (user: WithRole) => hasRole(user, VISA_SUBMISSION_ROLES, ["visa.extract"]);
+// No page to land on (a custom role holding no page key): App.tsx shows its no-access state.
+export const NO_HOME = "none";
 // Where a signed-in role lands ("/"), and where a page it can't open sends it: the Overview for
 // the Overview roles (null: ADMIN, TEAM_LEAD, ANALYST), otherwise its own first area.
+// A custom role never falls back to /candidates: the Overview when it holds an Overview key, otherwise
+// NO_HOME here; layout/navigation.ts homeFor resolves its first page (use that, not this, for custom roles).
 export const landingPath = (user: WithRole): string | null =>
-    canViewOverview(user) ? null : hasRole(user, [ROLES.JOB_HANDLER]) ? "/jobs" : hasRole(user, REGISTRATION_ENTRY_ROLES) ? "/candidates/new" : "/candidates";
+    user && !isBuiltInRole(user.role)
+        ? (canViewOverview(user) ? null : NO_HOME)
+        : canViewOverview(user) ? null : hasRole(user, [ROLES.JOB_HANDLER]) ? "/jobs" : hasRole(user, REGISTRATION_ENTRY_ROLES) ? "/candidates/new" : "/candidates";
 // User management and Settings (an OWNER too).
 export const isAdmin = (user: WithRole) => hasRole(user, ADMIN_ONLY);
 export const isOwner = (user: WithRole) => user?.role === ROLES.OWNER;

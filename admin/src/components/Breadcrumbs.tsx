@@ -33,7 +33,7 @@ const inSection = (pathname: string, section: { to: string; end?: boolean }) =>
     section.end ? pathname === section.to : pathname === section.to || pathname.startsWith(`${section.to}/`);
 
 // `user`: the signed-in user, whose sections get links (omitted: every section is linked).
-export function breadcrumbTrail(pathname: string, recordLabel: string | null, user?: { role: string } | null): Crumb[] {
+export function breadcrumbTrail(pathname: string, recordLabel: string | null, user?: { role: string; permissions?: readonly string[] } | null): Crumb[] {
     const home: Crumb = { label: "Admin", to: "/" };
     const section = SECTIONS.find((item) => inSection(pathname, item));
     if (!section) return [home, { label: "Page not found" }];

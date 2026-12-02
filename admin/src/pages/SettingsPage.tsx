@@ -4,7 +4,7 @@ import { ApiError } from "../api/client";
 import { getSheetSyncStatus, requestConnectionTest, requestSyncNow, setSyncDestination, type SheetSyncRun, type SheetSyncStatus } from "../api/sheetSync";
 import { useAdminResource } from "../api/useAdminResource";
 import { canImportCandidates, isAdmin, useAuth } from "../auth/AuthProvider";
-import { hasRole, type Role } from "../auth/roles";
+import { canManageSheetSync, canOpenSettings, hasRole, isBuiltInRole, type Role } from "../auth/roles";
 import { CandidateImportDialog } from "../components/CandidateImportDialog";
 import { primaryButton, secondaryButton } from "../components/Dialog";
 import { formatDateTime, formatNumber, humanize } from "../components/format";
@@ -53,7 +53,9 @@ function AccessRestricted({ children }: { children: ReactNode }) {
 
 export function SettingsPage() {
     const { user } = useAuth();
-    if (!isAdmin(user)) {
+    // A built-in role: the ADMIN role, as before (the route guard checks its keys). A custom role: a key of
+    // at least one tab (canOpenSettings; never the role name).
+    if (!(isBuiltInRole(user?.role) ? isAdmin(user) : canOpenSettings(user))) {
         return <AccessRestricted>Only administrators with the <strong>ADMIN</strong> role can open Settings.</AccessRestricted>;
     }
     const tabs = SETTINGS_TABS.filter((tab) => hasRole(user, tab.roles, tab.permissions));
@@ -89,6 +91,10 @@ export function SettingsTab({ roles, permissions, children }: { roles: readonly 
     return <>{children}</>;
 }
 
+// The Google Sheet Sync actions (Test Connection, Sync Now, switching the destination): the ADMIN role for a
+// built-in role (as before); sheet_sync.manage for a custom role.
+const sheetSyncActions = (user: Parameters<typeof isAdmin>[0]) => (isBuiltInRole(user?.role) ? isAdmin(user) : canManageSheetSync(user));
+
 // Sync Destination: which configured Google Sheet the mirror writes to. Only
 // the Sheets configured on the sheet-sync worker are listed (never a full
 // spreadsheet ID). Choosing another asks the worker to check its access and
@@ -97,7 +103,7 @@ export function SettingsTab({ roles, permissions, children }: { roles: readonly 
 // stays. Switching is ADMIN only (like the whole page; checked again here).
 function SyncDestinationSection({ status, onChanged }: { status: SheetSyncStatus; onChanged: () => void }) {
     const { token, user } = useAuth();
-    const canSwitch = isAdmin(user);
+    const canSwitch = sheetSyncActions(user);
     const [selected, setSelected] = useState<string | null>(null);
     const [busy, setBusy] = useState(false);
     const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
@@ -342,7 +348,7 @@ function GoogleSheetSyncSection() {
     const [pending, setPending] = useState<"test" | "run" | null>(null);
     const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
     const [importing, setImporting] = useState(false);
-    const admin = isAdmin(user);
+    const admin = sheetSyncActions(user);
 
     const data = status.data;
     const active = Boolean(data?.activeRuns.reconcile || data?.activeRuns.testConnection);

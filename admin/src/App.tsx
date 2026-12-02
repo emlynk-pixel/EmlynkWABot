@@ -2,9 +2,9 @@ import { Navigate, Outlet, Route, Routes, useLocation } from "react-router";
 import { useAuth } from "./auth/AuthProvider";
 import {
     ADMIN_ONLY, ALLOCATION_ROLES, CANDIDATE_LIST_ROLES, CANDIDATE_VIEW_ROLES, DASHBOARD_ROLES, FOLLOW_UP_VIEW_ROLES, JOB_VIEW_ROLES, MASTER_DATA_ROLES,
-    REGISTRATION_ROLES, REPORT_VIEW_ROLES, VISA_SUBMISSION_ROLES, hasRole, landingPath, type Role,
+    NO_HOME, REGISTRATION_ROLES, REPORT_VIEW_ROLES, VISA_SUBMISSION_ROLES, hasRole, isBuiltInRole, type Role,
 } from "./auth/roles";
-import { SETTINGS_ENTRY_KEYS } from "./layout/navigation";
+import { SETTINGS_ENTRY_KEYS, homeFor } from "./layout/navigation";
 import { RequireAuth } from "./auth/RequireAuth";
 import { AdminLayout } from "./layout/AdminLayout";
 import { CandidateDeploymentPage } from "./pages/CandidateDeploymentPage";
@@ -43,11 +43,29 @@ import { WorkAllocationPage } from "./pages/WorkAllocationPage";
 
 // The landing page: the Overview (ADMIN, TEAM_LEAD, ANALYST), or for a role without
 // Overview access (which the API would otherwise refuse) its own first area
-// (roles.ts landingPath): Jobs for JOB_HANDLER, Add Candidate for REGISTRATION_DESK.
+// (layout/navigation.ts homeFor): Jobs for JOB_HANDLER, Add Candidate for REGISTRATION_DESK, and for a
+// custom role the first page its permissions open. A user with no page at all (a custom role without
+// permissions, a retired role) gets the no-access state: no page is rendered and nothing is requested.
 function HomePage() {
     const { user } = useAuth();
-    const to = landingPath(user);
-    return to ? <Navigate to={to} replace /> : <OverviewPage />;
+    const to = homeFor(user);
+    if (to === NO_HOME) return <NoAccess permissionsKnown={Array.isArray(user?.permissions)} />;
+    return to !== "/" ? <Navigate to={to} replace /> : <OverviewPage />;
+}
+
+function NoAccess({ permissionsKnown }: { permissionsKnown: boolean }) {
+    return (
+        <div className="mx-auto max-w-4xl p-6">
+            <div role="alert" className="rounded-lg border border-critical-border bg-critical-bg p-6 text-center text-critical">
+                <h1 className="text-headline-sm font-semibold">Access Restricted</h1>
+                <p className="mt-1 text-body-sm text-ink-muted">
+                    {permissionsKnown
+                        ? "Your role has no pages assigned. Contact an administrator."
+                        : "Your access could not be determined, so no pages are available. Sign in again, or contact an administrator."}
+                </p>
+            </div>
+        </div>
+    );
 }
 
 // Every page opens only to the listed roles (the same lists as the sidebar,
@@ -60,7 +78,9 @@ function AllowRoles({ roles, permissions }: { roles: readonly Role[]; permission
     const { user } = useAuth();
     const { pathname } = useLocation();
     if (hasRole(user, roles, permissions)) return <Outlet />;
-    const home = landingPath(user) ?? "/";
+    const target = homeFor(user);
+    // No page at all: "/" (HomePage, unguarded) shows the no-access state, so this never loops.
+    const home = target === NO_HOME ? "/" : target;
     if (pathname !== home) return <Navigate to={home} replace />;
     return (
         <div className="mx-auto max-w-4xl p-6">
@@ -70,6 +90,14 @@ function AllowRoles({ roles, permissions }: { roles: readonly Role[]; permission
             </div>
         </div>
     );
+}
+
+// Settings > Google Sheet Sync. A built-in role opens it exactly as before (Settings' own guard only); a
+// custom role must also hold sheet_sync.manage, or it sees nothing of the tab and nothing is requested.
+function SheetSyncRoute() {
+    const { user } = useAuth();
+    if (isBuiltInRole(user?.role)) return <SheetSyncSettings />;
+    return <SettingsTab roles={ADMIN_ONLY} permissions={["sheet_sync.manage"]}><SheetSyncSettings /></SettingsTab>;
 }
 
 // Routes are relative to the /admin base (see main.tsx). Overview,
@@ -155,7 +183,7 @@ export function AppRoutes() {
                     <Route index element={<SettingsIndex />} />
                     <Route path="roles" element={<SettingsTab roles={ADMIN_ONLY} permissions={["users.manage"]}><AdminRolesPage embedded /></SettingsTab>} />
                     <Route path="invite" element={<SettingsTab roles={ADMIN_ONLY} permissions={["users.manage"]}><InvitationsPage embedded /></SettingsTab>} />
-                    <Route path="sheet-sync" element={<SheetSyncSettings />} />
+                    <Route path="sheet-sync" element={<SheetSyncRoute />} />
                     <Route path="job-types" element={<SettingsTab roles={ADMIN_ONLY} permissions={["job_types.manage"]}><JobTypesSettings /></SettingsTab>} />
                     <Route path="candidate-form" element={<SettingsTab roles={ADMIN_ONLY} permissions={["form_branding.manage"]}><FormBrandingSettings /></SettingsTab>} />
                     <Route path="access" element={<SettingsTab roles={ADMIN_ONLY} permissions={["access.manage"]}><AccessManagementSettings /></SettingsTab>} />

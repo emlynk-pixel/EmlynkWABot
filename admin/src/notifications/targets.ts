@@ -1,23 +1,32 @@
 import type { AdminNotification } from "../api/notifications";
 import {
     canListCandidates,
+    canManageAgents,
     canManageAllocations,
     canManageMasterData,
+    canManageSheetSync,
     canRegisterCandidates,
     canViewCandidates,
     canViewDailyReport,
     canViewDashboard,
     canViewFollowUps,
     canViewJobs,
+    canViewReview,
     isAdmin,
+    isBuiltInRole,
 } from "../auth/roles";
 
 // Where a notification opens when it is clicked: ONE table, by the server's type (NOTIFICATION_TYPE in
 // src/services/notificationEvents.js). The page guards (App.tsx) and the server stay the authority;
 // this only avoids sending a user to a page their role cannot open.
 
-type WithRole = { role: string } | null | undefined;
+type WithRole = { role: string; permissions?: readonly string[] } | null | undefined;
 type Page = { to: string; canOpen: (user: WithRole) => boolean };
+
+// A built-in role keeps its check exactly as before; a custom role is checked on the page's own key
+// (the same key as the page's route guard in App.tsx).
+const byRoleKind = (builtIn: (user: WithRole) => boolean, custom: (user: WithRole) => boolean) =>
+    (user: WithRole) => (isBuiltInRole(user?.role) ? builtIn(user) : custom(user));
 type Rule = {
     // The record's own page when the notification names one (candidateId / jobId).
     detail?: (item: AdminNotification) => Page | null;
@@ -31,10 +40,10 @@ const FOLLOW_UPS: Page = { to: "/follow-ups", canOpen: canViewFollowUps };
 const WORK_ALLOCATION: Page = { to: "/work-allocation", canOpen: canManageAllocations };
 const DAILY_REPORT: Page = { to: "/reports/daily", canOpen: canViewDailyReport };
 const JOBS: Page = { to: "/jobs", canOpen: canViewJobs };
-const AGENTS: Page = { to: "/agents", canOpen: canManageMasterData };
+const AGENTS: Page = { to: "/agents", canOpen: byRoleKind(canManageMasterData, canManageAgents) };
 const MISSING_DOCUMENTS: Page = { to: "/missing-documents", canOpen: canViewDashboard };
-const REVIEW: Page = { to: "/review", canOpen: canViewDashboard };
-const SHEET_SYNC: Page = { to: "/settings/sheet-sync", canOpen: isAdmin };
+const REVIEW: Page = { to: "/review", canOpen: byRoleKind(canViewDashboard, canViewReview) };
+const SHEET_SYNC: Page = { to: "/settings/sheet-sync", canOpen: byRoleKind(isAdmin, canManageSheetSync) };
 
 const candidatePage = (item: AdminNotification): Page | null =>
     item.candidateId ? { to: `/candidates/${encodeURIComponent(item.candidateId)}`, canOpen: canViewCandidates } : null;

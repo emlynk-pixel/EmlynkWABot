@@ -6,7 +6,7 @@ import { useAdminResource } from "../api/useAdminResource";
 import { useDiscardRestoredOnBadRequest, useRememberedSearchParams } from "../hooks/useRememberedSearchParams";
 import { stageLabel } from "../api/candidates";
 import { isAdmin, useAuth } from "../auth/AuthProvider";
-import { roleLabel as labelOfRole } from "../auth/roles";
+import { canViewAuditLogs, isBuiltInRole, roleLabel as labelOfRole } from "../auth/roles";
 import { secondaryButton } from "../components/Dialog";
 import { documentTypeLabel, formatDateTime, formatDay, formatNumber, humanize } from "../components/format";
 import { Icon } from "../components/Icon";
@@ -188,7 +188,8 @@ const REMEMBERED_KEYS = FILTER_NAMES;
 
 export function AuditLogsPage() {
     const { user } = useAuth();
-    if (!isAdmin(user)) {
+    // A built-in role: the ADMIN role, as before. A custom role: audit_logs.view (never the role name).
+    if (!(isBuiltInRole(user?.role) ? isAdmin(user) : canViewAuditLogs(user))) {
         return (
             <div className="mx-auto max-w-4xl p-6">
                 <div role="alert" className="rounded-lg border border-critical-border bg-critical-bg p-6 text-center text-critical">
