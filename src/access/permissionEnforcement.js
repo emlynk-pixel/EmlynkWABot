@@ -1,6 +1,8 @@
 // Phase 4a: per-group permission enforcement (access-notification-audit.md sections 7.4, 8.2, 11g).
+// Phase 6a: once access changes exist (access_settings_version > 0), removed access is never restored
+// (11g blockers 1-5; the state classes and the latch are in accessState.js).
 //
-// Configuration, read ONCE per process (getProcessPermissionRuntime):
+// Configuration, read ONCE per process (getProcessPermissionRuntime / establishProcessPermissionRuntime):
 //   PERMISSIONS_ENFORCE         off | shadow | enforce (unset, empty or unknown: off)
 //   PERMISSIONS_ENFORCE_GROUPS  with enforce only: comma list of group ids (routeGroups.js), trimmed,
 //                               case-insensitive. Unknown ids are ignored with a warning (a typo never
@@ -8,7 +10,7 @@
 //
 // The gate (routes/admin.js, right after requireAdmin) is STACKED with the existing requireRole tiers: a
 // request must pass both, so enforcement can only take access away. For a route in an enforced group,
-// once the preflight has passed:
+// once the preflight has passed (or enforcement is held, below):
 //   OWNER                        passes, no database read
 //   resolver ok, requirement met passes on to the existing checks
 //   resolver ok, not met         403 with requireRole's own body ({ message: "Insufficient permissions" });
@@ -19,15 +21,42 @@
 // observes it after the response). Baseline-state load failures use the code baseline inside the
 // resolver (identical by definition). The resolution is shared with the shadow (one per request).
 //
-// Preflight (read only), until it passes every group behaves as shadow:
-//   1 access tables exist and access_settings_version is positively read
+// Preflight (read only):
+//   1 the access state (accessState.js classifyAccessState): all seven tables exist and
+//     access_settings_version is positively read
 //   2 at least one ACTIVE OWNER (always checked)
 //   3 version 0 (baseline): the six roles' pairs equal permissionBaseline.js (the seed dry run's comparison)
-//   4 version > 0 (changed): a failure in Phase 4 (D7; to be replaced before Phase 6 writes, constraint B)
+//   4 version > 0 (changed, Phase 6a, replaces D7): the latest access_config_revision row is readable, its
+//     snapshot passes parseAccessSnapshot, and its settings_version is below the current version; a read
+//     of 0 after a read of > 0 in this process fails as VERSION_REGRESSED
 // It starts when the runtime is built (enforce mode only) and is re-run lazily, on the first request after
 // 5 minutes while failing or 30 minutes after passing: no timer is left running, so it behaves the same in
 // a long-lived process (src/app.js) and in a serverless function (src/httpHandler.js, once per cold start).
-// A failure keeps shadow (never off), logs the check name only and alerts the OWNER (F2, once a day).
+// A failure logs the check name only and alerts the OWNER (F2, once a day). What a failure does:
+//   baseline / tables absent      every group behaves as shadow (unchanged since Phase 4a)
+//   changed / undetermined        enforcement is HELD (never shadow: shadow would restore removed access)
+// Cold start (Phase 6a): while the first preflight has not finished, a request of an enforced group WAITS
+// for it (bounded by the gate's timeout). On a timeout it passes through as shadow unless the state is known
+// to be changed or undetermined, where a non-OWNER gets 503.
+// Gate fault (Phase 6a): a fault inside the gate passes through as before when the request resolved in the
+// baseline state or nothing indicates a changed or undetermined state; otherwise a non-OWNER on an enforced
+// (or not yet known) group gets 503.
+//
+// Startup guard (Phase 6a, establishProcessPermissionRuntime, used by src/app.js and src/httpHandler.js):
+// the state is read ONCE before the app is built:
+//   CHANGED       a configured mode other than enforce on all 14 groups is REFUSED: enforce on all 14,
+//                 a loud mode line and an F2 ACCESS_FLAG_REFUSED alert
+//   UNDETERMINED  enforce on all 14, CLOSED (503 for non-OWNERs on enforced groups) until a re-check (at
+//                 most every 5 s, started by a request, never awaited by it) reads a state; BASELINE or
+//                 NOT_INSTALLED then gives the configured mode (off/shadow: the gate goes dormant)
+//   BASELINE / NOT_INSTALLED  the configured mode, unchanged; while not enforcing on all groups the state is
+//                 re-read at most every 60 s (outside the request; 7.4: baseline is never cached forever)
+// Code that never calls establish (tests, scripts) keeps the Phase 4 behaviour and never reads the state
+// before the first request.
+// NOT protected by this guard: a database shared with processes that never call establish or that run older
+// code (stage, preview deployments, an older release); they still treat a version > 0 as Phase 4 did.
+// Phase 6b (the admin write APIs): its write flag must require PERMISSIONS_ENFORCE=enforce on ALL 14 groups
+// in every process that serves the database, so no process can serve legacy answers once a change is saved.
 //
 // Writes: none to the seven access tables. The only write is the F2 `notification` row through the existing
 // notifySystemAlert (approved in 11g, D5). Logs carry role, permission key, route pattern and group id only.
@@ -38,8 +67,10 @@ import {
 } from "./permissionRules.js";
 import { ROUTE_GROUP_IDS, groupOfRoute } from "./routeGroups.js";
 import { ENFORCE_MODE, TIER_MESSAGE, createPermissionShadow, matchAdminRoute, permissionsEnforceMode } from "./permissionShadow.js";
-import { RESOLVE_STATUS, createPermissionResolver, parseSettingsVersion } from "./permissionResolver.js";
-import { ACCESS_SETTINGS_BASELINE_VERSION, ACCESS_SETTINGS_ROW_ID, seedAccessBaseline } from "./accessBaselineSeed.js";
+import { ACCESS_STATE, RESOLVE_STATUS, createPermissionResolver, parseSettingsVersion } from "./permissionResolver.js";
+import { ACCESS_SETTINGS_BASELINE_VERSION, seedAccessBaseline } from "./accessBaselineSeed.js";
+import { ACCESS_CLASS, ACCESS_CLASS_REASON, classifyAccessState, classifyAccessStateWithin, createAccessLatch, isDangerousClass } from "./accessState.js";
+import { parseAccessSnapshot } from "./accessSnapshot.js";
 import { notifySystemAlert } from "../services/notificationEvents.js";
 import { resolveDb } from "../utils/resolveClients.js";
 import { safeErrorInfo } from "../utils/safeLog.js";
@@ -47,17 +78,21 @@ import { settleWithin } from "../utils/storageTimeout.js";
 
 export const ACCESS_UNAVAILABLE_BODY = Object.freeze({ message: "Access temporarily unavailable. Please retry.", code: "ACCESS_UNAVAILABLE" });
 export const RETRY_AFTER_SECONDS = "5";
-export const ALERT_ISSUE = Object.freeze({ UNAVAILABLE: "ACCESS_UNAVAILABLE", PREFLIGHT_FAILED: "ACCESS_PREFLIGHT_FAILED" });
+export const ALERT_ISSUE = Object.freeze({ UNAVAILABLE: "ACCESS_UNAVAILABLE", PREFLIGHT_FAILED: "ACCESS_PREFLIGHT_FAILED", FLAG_REFUSED: "ACCESS_FLAG_REFUSED" });
 export const PREFLIGHT_STATUS = Object.freeze({ PENDING: "pending", PASSED: "passed", FAILED: "failed" });
 export const PREFLIGHT_CHECK = Object.freeze({
     TABLES: "access_tables_missing",
     VERSION: "settings_version_unreadable",
     OWNER: "no_active_owner",
     CHECKSUM: "baseline_checksum",
-    CHANGED: "changed_state",
+    REVISION_UNREADABLE: "revision_unreadable",
+    VERSION_REGRESSED: "version_regressed",
     ERROR: "preflight_error",
 });
-const ACCESS_TABLES = ["access_role", "access_role_permission", "user_permission_override", "notification_type_setting", "notification_recipient_rule", "access_config_revision", "access_settings_version"];
+
+// Re-check intervals of the startup guard (E): while closed (undetermined), and while not enforcing every group.
+export const RECHECK_CLOSED_MS = 5000;
+export const RECHECK_BASELINE_MS = 60_000;
 
 const INSUFFICIENT = Object.freeze({ message: TIER_MESSAGE });
 
@@ -91,48 +126,63 @@ export function parsePermissionConfig({ mode: rawMode, groups: rawGroups } = {},
     return Object.freeze({ mode: ENFORCE_MODE.ENFORCE, configured, enforcedGroups: Object.freeze(ordered) });
 }
 
+const enforcesAllGroups = (config) => config.mode === ENFORCE_MODE.ENFORCE && config.enforcedGroups.length === ROUTE_GROUP_IDS.length;
+
 // ---------------------------------------------------------------- preflight
 
-export function createPreflight({ db = null, logger = console, alert = () => {}, now = Date.now, retryFailedMs = 5 * 60_000, recheckPassedMs = 30 * 60_000, queryTimeoutMs = 5000 } = {}) {
-    const state = { status: PREFLIGHT_STATUS.PENDING, check: null, at: null, runs: 0 };
+// latch: the process latch (accessState.js), optional. onClassified(accessClass): told the state class of each run.
+export function createPreflight({ db = null, logger = console, alert = () => {}, now = Date.now, retryFailedMs = 5 * 60_000, recheckPassedMs = 30 * 60_000, queryTimeoutMs = 5000, latch = null, onClassified = null } = {}) {
+    const state = { status: PREFLIGHT_STATUS.PENDING, check: null, at: null, runs: 0, accessClass: null, held: false };
     let running = null;
 
+    // { failed: check name | null, accessClass }
     async function checks() {
         const client = await resolveDb(db);
         const query = (sql, ...params) => within(Promise.resolve().then(() => client.$queryRawUnsafe(sql, ...params)), queryTimeoutMs, "preflight query");
-        // 1. Tables, then the version, positively read.
-        const columns = ACCESS_TABLES.map((table, i) => `to_regclass('public.${table}') IS NOT NULL AS t${i}`).join(", ");
-        const [present] = await query(`SELECT ${columns}`);
-        if (!ACCESS_TABLES.every((_, i) => present?.[`t${i}`] === true)) return PREFLIGHT_CHECK.TABLES;
-        let version = null;
-        try {
-            const rows = await query(`SELECT "version" FROM "access_settings_version" WHERE "id" = $1::smallint`, ACCESS_SETTINGS_ROW_ID);
-            version = rows?.length === 1 ? parseSettingsVersion(rows[0]?.version) : null;
-        } catch {
-            version = null;
-        }
-        if (version === null) return PREFLIGHT_CHECK.VERSION;
+        // 1. Tables, then the version, positively read (through the latch).
+        const classified = await classifyAccessState(client, { latch, queryTimeoutMs });
+        const accessClass = classified.state;
+        const fail = (check) => ({ failed: check, accessClass });
+        if (classified.reason === ACCESS_CLASS_REASON.TABLES_UNREADABLE) throw classified.error ?? new Error("access tables unreadable");
+        if (accessClass === ACCESS_CLASS.NOT_INSTALLED || classified.reason === ACCESS_CLASS_REASON.TABLES_PARTIAL) return fail(PREFLIGHT_CHECK.TABLES);
+        if (accessClass === ACCESS_CLASS.UNDETERMINED) return fail(PREFLIGHT_CHECK.VERSION);
+        const version = classified.version;
         // 2. At least one ACTIVE OWNER.
         const [owners] = await query(`SELECT count(*)::int AS n FROM "user" WHERE "role" = 'OWNER' AND "status" = 'ACTIVE'`);
-        if (!(Number(owners?.n) > 0)) return PREFLIGHT_CHECK.OWNER;
+        if (!(Number(owners?.n) > 0)) return fail(PREFLIGHT_CHECK.OWNER);
         // 3. Baseline: the seeded pairs equal the code baseline (the seed's dry run, a READ ONLY transaction).
-        if (version === ACCESS_SETTINGS_BASELINE_VERSION) {
+        if (accessClass === ACCESS_CLASS.BASELINE) {
             const dryRun = await within(seedAccessBaseline(client, { apply: false }), queryTimeoutMs, "preflight checksum");
             const clean = Object.values(dryRun.before.byRole).every((role) => role.roleRowPresent && role.pairsMissing === 0 && role.pairsDifferent === 0);
-            return clean ? null : PREFLIGHT_CHECK.CHECKSUM;
+            return clean ? fail(null) : fail(PREFLIGHT_CHECK.CHECKSUM);
         }
-        // 4. Changed state (no legitimate writer exists in Phase 4: D7).
-        return PREFLIGHT_CHECK.CHANGED;
+        // 4. Changed state: the history is intact and the version never went backwards.
+        if (classified.reason === ACCESS_CLASS_REASON.VERSION_REGRESSED || version === ACCESS_SETTINGS_BASELINE_VERSION) return fail(PREFLIGHT_CHECK.VERSION_REGRESSED);
+        let revision;
+        try {
+            const rows = await query(`SELECT "settings_version", "snapshot" FROM "access_config_revision" ORDER BY "id" DESC LIMIT 1`);
+            revision = rows?.length === 1 ? rows[0] : null;
+            if (revision) parseAccessSnapshot(revision.snapshot);
+        } catch {
+            revision = null;
+        }
+        if (!revision) return fail(PREFLIGHT_CHECK.REVISION_UNREADABLE);
+        const revisionVersion = parseSettingsVersion(revision.settings_version);
+        if (revisionVersion === null) return fail(PREFLIGHT_CHECK.REVISION_UNREADABLE);
+        if (revisionVersion >= version) return fail(PREFLIGHT_CHECK.VERSION_REGRESSED);
+        return fail(null);
     }
 
     async function run() {
         if (running) return running;
         running = (async () => {
             let failed;
+            let accessClass = ACCESS_CLASS.UNDETERMINED;
             try {
-                failed = await checks();
+                ({ failed, accessClass } = await checks());
             } catch (error) {
                 failed = PREFLIGHT_CHECK.ERROR;
+                accessClass = ACCESS_CLASS.UNDETERMINED;
                 logger.warn("Permission enforcement preflight error", { errorType: safeErrorInfo(error).errorType });
             }
             const previous = state.status;
@@ -140,8 +190,12 @@ export function createPreflight({ db = null, logger = console, alert = () => {},
             state.at = now();
             state.status = failed ? PREFLIGHT_STATUS.FAILED : PREFLIGHT_STATUS.PASSED;
             state.check = failed ?? null;
+            state.accessClass = accessClass;
+            // Held: a failure in a changed or undetermined state keeps enforcing (shadow would restore removed access).
+            state.held = Boolean(failed) && (isDangerousClass(accessClass) || latch?.latched() === true);
             if (failed) {
                 logger.warn("Permission enforcement preflight failed", { check: failed });
+                if (state.held) logger.warn("Permission enforcement held (changed or undetermined access state)", { check: failed });
                 try {
                     alert(ALERT_ISSUE.PREFLIGHT_FAILED);
                 } catch {
@@ -149,6 +203,11 @@ export function createPreflight({ db = null, logger = console, alert = () => {},
                 }
             } else if (previous !== PREFLIGHT_STATUS.PASSED) {
                 logger.info("Permission enforcement preflight passed");
+            }
+            try {
+                onClassified?.(accessClass);
+            } catch {
+                // never thrown into the caller
             }
             return { ...state };
         })().finally(() => {
@@ -166,13 +225,26 @@ export function createPreflight({ db = null, logger = console, alert = () => {},
         if (due) run().catch(() => {});
     }
 
+    const idle = () => (running ?? Promise.resolve()).then(() => undefined, () => undefined);
+
     return {
         run,
         maybeRun,
         passed: () => state.status === PREFLIGHT_STATUS.PASSED,
+        // Passed, or failed in a changed / undetermined state (held): the gate enforces.
+        enforcing: () => state.status === PREFLIGHT_STATUS.PASSED || state.held,
+        // No run has finished yet (cold start).
+        pending: () => state.status === PREFLIGHT_STATUS.PENDING,
+        // Resolves when the first run has finished (starting it if nobody has).
+        ready: () => {
+            if (state.status === PREFLIGHT_STATUS.PENDING && !running) run().catch(() => {});
+            return idle();
+        },
+        // The state class of the latest finished run (null before the first).
+        lastClass: () => state.accessClass,
         state: () => ({ ...state }),
         // Resolves when no run is in progress (tests await a run a request started in the background).
-        whenIdle: () => (running ?? Promise.resolve()).then(() => undefined, () => undefined),
+        whenIdle: idle,
     };
 }
 
@@ -251,32 +323,76 @@ const pathOf = (req) => {
     return end === -1 ? url : url.slice(0, end);
 };
 
-export function createPermissionGate({ config, resolveFor, preflight, stats, logger = console, alert = () => {}, resolveTimeoutMs = 5000, afterRequest = null }) {
-    if (!config || config.mode !== ENFORCE_MODE.ENFORCE || !config.enforcedGroups.length) return null;
-    const enforced = new Set(config.enforcedGroups);
+// control: the startup guard of an established runtime (createAccessControl) or null (Phase 4 behaviour:
+// a gate only in enforce mode with groups). latch: the process latch, optional.
+export function createPermissionGate({ config, control = null, latch = null, resolveFor, preflight, stats, logger = console, alert = () => {}, resolveTimeoutMs = 5000, afterRequest = null }) {
+    if (!control && (!config || config.mode !== ENFORCE_MODE.ENFORCE || !config.enforcedGroups.length)) return null;
+    const staticEnforced = control ? null : new Set(config.enforcedGroups);
+    const enforces = (group) => (control ? control.enforces(group) : staticEnforced.has(group));
 
-    // What the gate does for this request: { pass: true } or { status, body, group }.
-    async function decide(req) {
+    // Anything indicating that removed access may exist: then nothing falls back to the legacy answer.
+    const dangerous = (ctx) => latch?.latched() === true
+        || control?.dangerous() === true
+        || isDangerousClass(preflight.lastClass())
+        || ctx.state === ACCESS_STATE.CHANGED
+        || ctx.state === ACCESS_STATE.UNDETERMINED;
+
+    const unavailable = (role, ctx, reason) => {
+        stats.unavailable503[ctx.group ?? "unknown"] = (stats.unavailable503[ctx.group ?? "unknown"] ?? 0) + 1;
+        logger.warn("Permission gate: access unavailable", { role, route: ctx.route, group: ctx.group, ...(reason ? { reason } : {}) });
+        try {
+            alert(ALERT_ISSUE.UNAVAILABLE);
+        } catch {
+            // never thrown into the request
+        }
+        return { status: 503, body: ACCESS_UNAVAILABLE_BODY, group: ctx.group, unavailable: true };
+    };
+
+    // What the gate does for this request: { pass: true } or { status, body, group }. ctx records how far it got.
+    async function decide(req, ctx) {
+        control?.maybeRecheck();
         const user = req.user;
         if (!user) return { pass: true };
+        ctx.owner = user.role === "OWNER";
         const route = matchAdminRoute(req.method, pathOf(req));
         if (!route) return { pass: true };
+        ctx.route = route.key;
         const group = groupOfRoute(route.key);
-        if (!group || !enforced.has(group)) return { pass: true };
+        ctx.group = group;
+        if (!group || !enforces(group)) return { pass: true };
+        ctx.enforced = true;
+        // Startup guard, undetermined: closed until the state is read.
+        if (control?.closed()) return ctx.owner ? { pass: true } : unavailable(user.role, ctx, "closed");
         preflight.maybeRun();
-        if (!preflight.passed()) {
+        // Cold start: wait for the first preflight (a revoked pair is never served as shadow meanwhile).
+        if (preflight.pending() && !ctx.owner) {
+            try {
+                await within(preflight.ready(), resolveTimeoutMs, "permission preflight");
+            } catch {
+                // timed out: decided below
+            }
+        }
+        if (preflight.pending()) {
+            if (!ctx.owner && dangerous(ctx)) return unavailable(user.role, ctx, "preflight_pending");
+            stats.preflightNotPassed += 1;
+            return { pass: true };
+        }
+        if (!preflight.enforcing()) {
             stats.preflightNotPassed += 1;
             return { pass: true };
         }
         stats.checked[group] = (stats.checked[group] ?? 0) + 1;
-        if (user.role === "OWNER") return { pass: true };
+        if (ctx.owner) return { pass: true };
         let resolved;
         try {
             resolved = await within(resolveFor(req, user), resolveTimeoutMs, "permission gate");
         } catch {
             resolved = { status: RESOLVE_STATUS.UNAVAILABLE };
         }
+        ctx.state = resolved?.state ?? null;
+        ctx.resolvedBaseline = resolved?.status === RESOLVE_STATUS.OK && resolved.state === ACCESS_STATE.BASELINE;
         if (resolved?.status !== RESOLVE_STATUS.OK || !(resolved.permissions instanceof Set)) {
+            ctx.resolvedBaseline = false;
             stats.unavailable503[group] = (stats.unavailable503[group] ?? 0) + 1;
             logger.warn("Permission gate: access unavailable", { role: user.role, route: route.key, group });
             try {
@@ -293,15 +409,40 @@ export function createPermissionGate({ config, resolveFor, preflight, stats, log
         return { pass: true, permissions: resolved.permissions };
     }
 
+    // A fault inside the gate: as before (the existing checks still decide) when this request resolved in the
+    // baseline state or nothing indicates a changed or undetermined state; else 503 for a non-OWNER whose
+    // route is in an enforced group or whose group is not known yet.
+    function onFault(req, ctx) {
+        if (ctx.owner === true || ctx.resolvedBaseline) return { pass: true };
+        const groupUnknown = ctx.group === undefined;
+        let risky;
+        try {
+            risky = (ctx.enforced || groupUnknown) && dangerous(ctx);
+        } catch {
+            risky = Boolean(ctx.enforced || groupUnknown);
+        }
+        if (!risky) return { pass: true };
+        try {
+            return unavailable(req.user?.role, ctx, "gate_error");
+        } catch {
+            return { status: 503, body: ACCESS_UNAVAILABLE_BODY, group: ctx.group ?? null, unavailable: true };
+        }
+    }
+
     return async function permissionGate(req, res, next) {
+        // Startup guard, configured off or shadow with the state baseline / not installed: one check, then on.
+        if (control && control.dormant()) {
+            control.maybeRecheck();
+            return next();
+        }
+        const ctx = { owner: undefined, route: null, group: undefined, enforced: false, state: null, resolvedBaseline: false };
         let decision;
         try {
-            decision = await decide(req);
+            decision = await decide(req, ctx);
         } catch (error) {
-            // A fault in the gate itself never adds access: the existing checks still decide.
             stats.errors += 1;
             logger.warn("Permission gate error", { errorType: safeErrorInfo(error).errorType });
-            decision = { pass: true };
+            decision = onFault(req, ctx);
         }
         try {
             afterRequest?.();
@@ -321,22 +462,111 @@ export function createPermissionGate({ config, resolveFor, preflight, stats, log
     };
 }
 
+// ---------------------------------------------------------------- the startup guard (Phase 6a, E)
+
+const ALL_GROUPS = Object.freeze([...ROUTE_GROUP_IDS]);
+
+// The effective mode of an established runtime, from the configured mode and the access state.
+// startup: the classification read before the app was built. classify(): a fresh classification (never throws).
+// onChange({ refused: boolean newly, opened: boolean }): after every change of the effective mode.
+export function createAccessControl({ configured, startup, latch, classify, now = Date.now, onChange = () => {}, recheckClosedMs = RECHECK_CLOSED_MS, recheckBaselineMs = RECHECK_BASELINE_MS }) {
+    const configuredAll = enforcesAllGroups(configured);
+    const s = { lastClass: startup.state, refused: null, closed: false, lastCheckAt: now(), checking: null };
+    if (startup.state === ACCESS_CLASS.CHANGED && !configuredAll) s.refused = "changed";
+    if (startup.state === ACCESS_CLASS.UNDETERMINED) {
+        s.closed = true;
+        if (!configuredAll) s.refused = "undetermined";
+    }
+    let effective;
+    let enforcedSet;
+    const recompute = () => {
+        effective = s.refused
+            ? Object.freeze({ mode: ENFORCE_MODE.ENFORCE, configured: configured.configured, enforcedGroups: ALL_GROUPS, refused: s.refused })
+            : configured;
+        enforcedSet = new Set(effective.mode === ENFORCE_MODE.ENFORCE ? effective.enforcedGroups : []);
+    };
+    recompute();
+
+    // A classification (startup re-check, preflight, or the latch): only a positive read changes anything.
+    function apply(classified) {
+        const state = classified?.state;
+        if (!state) return;
+        const before = { refused: s.refused, closed: s.closed };
+        if (state === ACCESS_CLASS.CHANGED) {
+            s.lastClass = state;
+            s.closed = false;
+            if (!configuredAll) s.refused = "changed";
+        } else if (state === ACCESS_CLASS.BASELINE || state === ACCESS_CLASS.NOT_INSTALLED) {
+            // One way: once a change was seen in this process, a later read never restores the configured mode.
+            if (latch?.latched() || s.refused === "changed") return;
+            s.lastClass = state;
+            if (s.closed) {
+                s.closed = false;
+                s.refused = null;
+            }
+        } else {
+            return;
+        }
+        if (before.refused === s.refused && before.closed === s.closed) return;
+        recompute();
+        try {
+            onChange({ refusedNow: s.refused === "changed" && before.refused !== "changed", opened: before.closed && !s.closed });
+        } catch {
+            // never thrown into the caller
+        }
+    }
+    latch?.onLatched(() => apply({ state: ACCESS_CLASS.CHANGED }));
+
+    const interval = () => {
+        if (s.closed) return recheckClosedMs;
+        if (s.refused === "changed" || configuredAll || latch?.latched()) return null;
+        return recheckBaselineMs;
+    };
+
+    return {
+        effective: () => effective,
+        enforces: (group) => enforcedSet.has(group),
+        closed: () => s.closed,
+        dormant: () => !s.closed && effective.mode !== ENFORCE_MODE.ENFORCE,
+        dangerous: () => s.closed || s.refused !== null || isDangerousClass(s.lastClass),
+        lastClass: () => s.lastClass,
+        apply,
+        // On a request: re-read the state in the background when due; never awaited by the request.
+        maybeRecheck() {
+            const every = interval();
+            if (every === null || s.checking || now() - s.lastCheckAt < every) return;
+            s.lastCheckAt = now();
+            s.checking = Promise.resolve()
+                .then(() => classify())
+                .then((classified) => apply(classified))
+                .catch(() => {})
+                .finally(() => {
+                    s.checking = null;
+                });
+        },
+        whenIdle: () => (s.checking ?? Promise.resolve()).then(() => undefined),
+    };
+}
+
 // ---------------------------------------------------------------- the runtime (one per process)
 
-// The startup line: the mode, PERMISSIONS_ENFORCE as configured (never another value), the enforced
-// groups and the preflight status when known.
+// The startup line: the mode, PERMISSIONS_ENFORCE as configured (never another value), a refusal by the
+// startup guard, the enforced groups and the preflight status when known.
 export function formatModeLine(runtime) {
-    const { mode, configured, enforcedGroups } = runtime.config;
+    const { mode, configured, enforcedGroups, refused } = runtime.config;
     const setting = configured === null ? "PERMISSIONS_ENFORCE=null" : configured === "invalid" ? "PERMISSIONS_ENFORCE=invalid" : `PERMISSIONS_ENFORCE="${configured}"`;
     if (mode === ENFORCE_MODE.OFF) return `Permission mode: off (${setting})`;
+    const refusal = refused ? ` refused: settings version ${refused === "changed" ? "> 0" : "undetermined"}` : "";
     const groups = enforcedGroups.length ? enforcedGroups.join(",") : "none";
     const preflight = mode === ENFORCE_MODE.ENFORCE ? `, preflight=${runtime.preflight.state().status}${runtime.preflight.state().check ? `:${runtime.preflight.state().check}` : ""}` : "";
-    return `Permission mode: ${mode} (${setting}, groups=${groups}${preflight})`;
+    const closed = runtime.control?.closed() ? ", closed" : "";
+    return `Permission mode: ${mode} (${setting}${refusal}, groups=${groups}${preflight}${closed})`;
 }
 
 // env: { PERMISSIONS_ENFORCE, PERMISSIONS_ENFORCE_GROUPS } (only these two are read). db: a Prisma client
 // for the resolver and the preflight (null: the application's). alertDb: where F2 alerts are written
-// (default: db).
+// (default: db). startup: the access state read before the app was built (establishPermissionRuntime);
+// null (the default): the Phase 4 runtime, which never reads the state before the first request.
 export function createPermissionRuntime({
     env = process.env,
     db = null,
@@ -350,10 +580,43 @@ export function createPermissionRuntime({
     gateOptions = {},
     notify = notifySystemAlert,
     startPreflight = true,
+    startup = null,
+    controlOptions = {},
 } = {}) {
-    const config = parsePermissionConfig({ mode: env.PERMISSIONS_ENFORCE, groups: env.PERMISSIONS_ENFORCE_GROUPS }, logger);
-    const off = config.mode === ENFORCE_MODE.OFF;
-    const resolver = off ? null : createPermissionResolver({ db, logger, ...resolverOptions });
+    const configured = parsePermissionConfig({ mode: env.PERMISSIONS_ENFORCE, groups: env.PERMISSIONS_ENFORCE_GROUPS }, logger);
+    const established = Boolean(startup && startup.state);
+    const latch = createAccessLatch({ logger });
+    if (established && typeof startup.version === "number") latch.observe(startup.version);
+
+    // F2 alert: fire-and-forget, deduplicated per business day by notifySystemAlert, never throws.
+    const alert = (issue) => {
+        Promise.resolve()
+            .then(() => resolveDb(alertDb === undefined ? db : alertDb))
+            .then((client) => notify(client, { issue }))
+            .catch(() => {});
+    };
+
+    let runtime = null;
+    let preflight = null;
+    const control = established
+        ? createAccessControl({
+            configured,
+            startup,
+            latch,
+            now,
+            classify: () => classifyAccessState(db, { latch, queryTimeoutMs: controlOptions.queryTimeoutMs ?? 5000 }),
+            onChange: ({ refusedNow }) => {
+                if (runtime) logger.warn(formatModeLine(runtime));
+                if (refusedNow) alert(ALERT_ISSUE.FLAG_REFUSED);
+                if (startPreflight && preflight && runtime?.config.mode === ENFORCE_MODE.ENFORCE && !control.closed() && preflight.pending()) preflight.run().catch(() => {});
+            },
+            ...controlOptions,
+        })
+        : null;
+    const currentConfig = () => (control ? control.effective() : configured);
+    const startupMode = currentConfig().mode;
+    const off = !established && configured.mode === ENFORCE_MODE.OFF;
+    const resolver = off ? null : createPermissionResolver({ db, logger, isChangedLatched: latch.latched, observeVersion: latch.observe, ...resolverOptions });
 
     // One resolution per request, shared by the gate and the shadow (never across requests).
     const perRequest = new WeakMap();
@@ -366,46 +629,88 @@ export function createPermissionRuntime({
         return pending;
     };
 
-    // F2 alert: fire-and-forget, deduplicated per business day by notifySystemAlert, never throws.
-    const alert = (issue) => {
-        Promise.resolve()
-            .then(() => resolveDb(alertDb === undefined ? db : alertDb))
-            .then((client) => notify(client, { issue }))
-            .catch(() => {});
-    };
-
     const gateStats = { checked: {}, denied: {}, unavailable503: {}, preflightNotPassed: 0, errors: 0 };
-    const preflight = createPreflight({ db, logger, alert, now, ...preflightOptions });
+    preflight = createPreflight({ db, logger, alert, now, latch, onClassified: control ? (accessClass) => control.apply({ state: accessClass }) : null, ...preflightOptions });
 
     let lastStatsAt = now();
     let shadow = null;
     const statsSnapshot = () => ({
-        mode: config.mode,
-        enforcedGroups: config.enforcedGroups,
-        preflight: config.mode === ENFORCE_MODE.ENFORCE ? preflight.state().status : "not_used",
+        mode: currentConfig().mode,
+        enforcedGroups: currentConfig().enforcedGroups,
+        preflight: currentConfig().mode === ENFORCE_MODE.ENFORCE ? preflight.state().status : "not_used",
         shadow: shadow?.stats() ?? null,
         gate: { checked: { ...gateStats.checked }, denied: { ...gateStats.denied }, unavailable503: { ...gateStats.unavailable503 }, preflightNotPassed: gateStats.preflightNotPassed, errors: gateStats.errors },
     });
     // The periodic summary: emitted lazily (no timer) on the first request or evaluation after the interval.
     const maybeLogStats = () => {
-        if (off || now() - lastStatsAt < statsIntervalMs) return;
+        if (currentConfig().mode === ENFORCE_MODE.OFF || now() - lastStatsAt < statsIntervalMs) return;
         lastStatsAt = now();
         logger.info("Permission stats", statsSnapshot());
     };
 
-    shadow = off ? null : createPermissionShadow({ mode: config.mode, resolver, logger, resolveFor, afterEvaluation: maybeLogStats, ...shadowOptions });
-    const gate = createPermissionGate({ config, resolveFor, preflight, stats: gateStats, logger, alert, afterRequest: maybeLogStats, ...gateOptions });
+    const shadowMode = established ? startupMode : configured.mode;
+    const innerShadow = shadowMode === ENFORCE_MODE.OFF ? null : createPermissionShadow({ mode: shadowMode, resolver, logger, resolveFor, afterEvaluation: maybeLogStats, ...shadowOptions });
+    if (innerShadow && established && configured.mode === ENFORCE_MODE.OFF) {
+        // Configured off, refused at startup: the shadow stops observing once the configured mode applies again.
+        shadow = (req, res, next) => (currentConfig().mode === ENFORCE_MODE.OFF ? next() : innerShadow(req, res, next));
+        shadow.stats = innerShadow.stats;
+    } else {
+        shadow = innerShadow;
+    }
+    const gate = createPermissionGate({ config: configured, control, latch, resolveFor, preflight, stats: gateStats, logger, alert, afterRequest: maybeLogStats, ...gateOptions });
 
-    const runtime = { config, resolver, shadow, gate, preflight, alert, statsSnapshot, maybeLogStats, resolveFor };
-    if (gate && startPreflight) preflight.run().catch(() => {});
+    runtime = {
+        get config() {
+            return currentConfig();
+        },
+        configured,
+        established,
+        control,
+        latch,
+        resolver,
+        shadow,
+        gate,
+        preflight,
+        alert,
+        statsSnapshot,
+        maybeLogStats,
+        resolveFor,
+    };
+    const shouldStart = established ? currentConfig().mode === ENFORCE_MODE.ENFORCE && !control.closed() : Boolean(gate);
+    if (shouldStart && startPreflight) preflight.run().catch(() => {});
+    return runtime;
+}
+
+// Reads the access state once (bounded by timeoutMs) and builds the runtime from it (the startup guard).
+// Never throws: a state that cannot be read is UNDETERMINED.
+export async function establishPermissionRuntime({ env = process.env, db = null, logger = console, timeoutMs = 5000, ...options } = {}) {
+    const startup = await classifyAccessStateWithin(db, { timeoutMs, logger });
+    if (startup.state === ACCESS_CLASS.UNDETERMINED) logger.warn("Access state undetermined at startup", { reason: startup.reason ?? "unknown" });
+    const runtime = createPermissionRuntime({ env, db, logger, startup, ...options });
+    if (runtime.config.refused || runtime.control?.closed()) logger.warn(formatModeLine(runtime));
+    if (runtime.config.refused) runtime.alert(ALERT_ISSUE.FLAG_REFUSED);
     return runtime;
 }
 
 let processRuntime = null;
+let processEstablishing = null;
 // The process's runtime, built once from the environment (the configuration is read once per process).
+// When establishProcessPermissionRuntime ran first (src/app.js, src/httpHandler.js), it is that runtime.
 export function getProcessPermissionRuntime() {
     processRuntime ??= createPermissionRuntime({ env: { PERMISSIONS_ENFORCE: process.env.PERMISSIONS_ENFORCE, PERMISSIONS_ENFORCE_GROUPS: process.env.PERMISSIONS_ENFORCE_GROUPS } });
     return processRuntime;
+}
+
+// The process entries await this before createApp(): the environment is read once and the access state once,
+// with a time limit. A runtime built earlier (getProcessPermissionRuntime) is kept as it is.
+export function establishProcessPermissionRuntime({ timeoutMs = 5000 } = {}) {
+    if (processRuntime) return Promise.resolve(processRuntime);
+    processEstablishing ??= establishPermissionRuntime({ env: { PERMISSIONS_ENFORCE: process.env.PERMISSIONS_ENFORCE, PERMISSIONS_ENFORCE_GROUPS: process.env.PERMISSIONS_ENFORCE_GROUPS }, timeoutMs })
+        .then((runtime) => {
+            processRuntime ??= runtime;
+            return processRuntime;
+        });
+    return processEstablishing;
 }
 
 // The startup line (src/app.js, src/httpHandler.js).

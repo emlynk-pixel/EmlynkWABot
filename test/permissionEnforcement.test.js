@@ -353,9 +353,9 @@ describe("preflight (read only): until it passes every group behaves as shadow",
         await seedAccessBaseline(prisma, { apply: true });
 
         await setVersion(1);
-        assert.equal((await runPreflight(prisma)).state.check, PREFLIGHT_CHECK.CHANGED, "D7: version > 0 fails in Phase 4");
+        assert.equal((await runPreflight(prisma)).state.check, PREFLIGHT_CHECK.REVISION_UNREADABLE, "Phase 6a (replaces D7): version > 0 without a readable revision fails");
         await setPair("TEAM_LEAD", "jobs.view", false);
-        assert.equal((await runPreflight(prisma)).state.check, PREFLIGHT_CHECK.CHANGED, "the checksum runs only in baseline state");
+        assert.equal((await runPreflight(prisma)).state.check, PREFLIGHT_CHECK.REVISION_UNREADABLE, "the checksum runs only in baseline state");
     });
 
     test("tables missing (production today): every request keeps the legacy answer, never a 503", async () => {

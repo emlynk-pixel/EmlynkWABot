@@ -8,13 +8,17 @@ import { trustProxyHops } from "./config/env.js";
 import { createAdminFrontendRouter, DEFAULT_ADMIN_DIST_DIR } from "./adminFrontend.js";
 import { createPublicCandidateDetailsRouter, PUBLIC_CANDIDATE_DETAILS_PATH } from "./routes/publicCandidateDetails.js";
 import { createTaskRouter } from "./routes/tasks.js";
-import { formatModeLine, getProcessPermissionRuntime } from "./access/permissionEnforcement.js";
+import { establishProcessPermissionRuntime, formatModeLine, getProcessPermissionRuntime } from "./access/permissionEnforcement.js";
 import { defaultPermissionRuntime, setPermissionRuntimeProvider } from "./middleware/permissionGateRegistry.js";
 
 // Permissions (src/access/permissionEnforcement.js): one runtime per process, built on first use from
 // PERMISSIONS_ENFORCE and PERMISSIONS_ENFORCE_GROUPS (read once). Registered here so routes/admin.js gets its
 // gate (enforce mode only) without importing src/access; a test may register its own runtime first.
 setPermissionRuntimeProvider(getProcessPermissionRuntime);
+// Phase 6a startup guard: the process entries (src/app.js, src/httpHandler.js) await this BEFORE createApp(),
+// so the runtime above is built from the access state read once at startup (a settings version > 0 refuses a
+// mode that would serve legacy answers). Code that never calls it keeps the Phase 4 runtime.
+export const establishPermissionRuntime = (options) => establishProcessPermissionRuntime(options);
 // The shadow middleware (shadow or enforce mode), or null (off: nothing mounted, no per-request work).
 export const createDefaultPermissionShadow = () => defaultPermissionRuntime()?.shadow ?? null;
 // The startup line (src/app.js, src/httpHandler.js), e.g. `Permission mode: off (PERMISSIONS_ENFORCE=null)`.

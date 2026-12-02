@@ -15,13 +15,18 @@ try {
 }
 
 // Imported after the check: some modules read env vars when loaded.
-const { createApp, logPermissionMode } = await import("./createApp.js");
+const { createApp, establishPermissionRuntime, logPermissionMode } = await import("./createApp.js");
 
 const { startSubmissionWorker } = await import("./services/submissionQueue.js");
 const { createShutdown } = await import("./shutdown.js");
 const { default: prisma } = await import("./config/prisma.js");
 
 const { createSystemAlertReporter } = await import("./services/notificationEvents.js");
+
+// The permission runtime, before the app is built: PERMISSIONS_ENFORCE read once and the access state read
+// once (at most 5 s); with access changes saved (settings version > 0) a mode that would serve legacy
+// answers is refused (src/access/permissionEnforcement.js, Phase 6a).
+await establishPermissionRuntime();
 
 // A 500 tells the Owner (System Alert, once a business day per issue).
 const app = createApp({ onServerError: createSystemAlertReporter({ getDb: () => prisma }) });

@@ -25,8 +25,14 @@ assertValidRuntime();
 assertValidEnv();
 
 // Imported after the check: some modules read env vars when loaded.
-const { createApp, logPermissionMode } = await import("./createApp.js");
+const { createApp, establishPermissionRuntime, logPermissionMode } = await import("./createApp.js");
 const { createSystemAlertReporter } = await import("./services/notificationEvents.js");
+
+// The permission runtime, before the app is built (once per cold start): PERMISSIONS_ENFORCE read once and the
+// access state read once (at most 5 s); with access changes saved (settings version > 0) a mode that would
+// serve legacy answers is refused (src/access/permissionEnforcement.js, Phase 6a). This loads the database
+// client at startup.
+await establishPermissionRuntime();
 
 // A 500 tells the Owner (System Alert, once a business day per issue); the database client is
 // loaded only when that happens.

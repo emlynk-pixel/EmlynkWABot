@@ -26,12 +26,18 @@
 //                                insert-only re-seed is NOT run by the application in Phase 3 (no
 //                                database writes): `reseedMissingPairs` is an injectable hook for tests
 //                                (accessBaselineSeed.js insertMissingRolePairs); when given, it runs and
-//                                the pairs are read once more.
+//                                the pairs are read once more. Since Phase 6a that helper goes through the
+//                                writer (accessConfigWriter.js) at version > 0, so the version is bumped; the
+//                                re-read rows are never stored in the role cache.
 // Load failure (role or override rows unreadable):
 //   baseline     the code baseline for the role (identical to the seeded rows by definition)
 //   changed/und. never the code baseline: the last successfully LOADED set for this user and role if it
-//                is younger than lastGoodTtlMs, else { status: "unavailable" }. Failed loads are never
-//                stored. (Phase 4 turns "unavailable" into 503 ACCESS_UNAVAILABLE; Phase 3 only reports it.)
+//                is younger than lastGoodTtlMs (Phase 6a: and, when a version was just read, only if the
+//                copy was loaded at that same version), else { status: "unavailable" }. Failed loads are
+//                never stored. (Phase 4 turns "unavailable" into 503 ACCESS_UNAVAILABLE.)
+// Phase 6a latch (accessState.js): `observeVersion(version)` is told every positively read version and
+// `isChangedLatched()` says whether a version > 0 was ever read in this process; once it was, a read of 0 is
+// CHANGED (reason version_regressed), never BASELINE. Without these options nothing changes.
 // OWNER: every key, independent of database rows. A retired role (MANAGER): nothing, no query. An
 // unknown role with no rows: nothing.
 // Overrides on a non-grantable key (access.manage, users.manage) and keys outside the catalog are
@@ -106,6 +112,9 @@ export function createPermissionResolver({
     reseedMissingPairs = null,
     // Role-pair cache TTL (D10: at most 60 s; 0 disables the cache).
     roleCacheTtlMs = 60_000,
+    // Phase 6a, the process latch (accessState.js createAccessLatch): both optional.
+    isChangedLatched = null,
+    observeVersion = null,
     now = Date.now,
     logger = console,
 } = {}) {
@@ -122,6 +131,12 @@ export function createPermissionResolver({
     const stateOf = (value) => {
         const version = parseSettingsVersion(value);
         if (version === null) return { state: ACCESS_STATE.UNDETERMINED, reason: "version_unparseable" };
+        try {
+            observeVersion?.(version);
+        } catch {
+            // the latch never breaks a resolve
+        }
+        if (version === ACCESS_SETTINGS_BASELINE_VERSION && isChangedLatched?.() === true) return { state: ACCESS_STATE.CHANGED, version, reason: "version_regressed" };
         return { state: version === ACCESS_SETTINGS_BASELINE_VERSION ? ACCESS_STATE.BASELINE : ACCESS_STATE.CHANGED, version };
     };
 
@@ -158,13 +173,14 @@ export function createPermissionResolver({
     }
 
     // Role rows from the (role, version) cache when it holds this exact version and is fresh; otherwise one
-    // query, stored only when it succeeded and the version is known.
+    // query, stored only when it succeeded and the version is known. A fresh read (after a re-seed, which
+    // bumps the version) is never stored: it was read after the version this request saw.
     async function roleRowsFor(role, stateRead, { fresh = false } = {}) {
         const known = stateRead.state !== ACCESS_STATE.UNDETERMINED;
         const cached = roleCache.get(role);
         if (!fresh && known && cacheTtl > 0 && cached && cached.version === stateRead.version && now() - cached.at <= cacheTtl) return cached.rows;
         const rows = await readRole(role);
-        if (known && cacheTtl > 0) {
+        if (!fresh && known && cacheTtl > 0) {
             roleCache.set(role, { version: stateRead.version, rows, at: now() });
             if (roleCache.size > 100) roleCache.delete(roleCache.keys().next().value);
         }
@@ -186,9 +202,12 @@ export function createPermissionResolver({
         while (lastGood.size > lastGoodMaxEntries) lastGood.delete(lastGood.keys().next().value);
     }
 
-    function recentGood(userId, role) {
+    // version: the version just read (a number) or undefined when it could not be read. A copy loaded at
+    // another version is never used once a version is known (Phase 6a: a bump invalidates it at once).
+    function recentGood(userId, role, version) {
         const entry = userId ? lastGood.get(userId) : null;
         if (!entry || entry.role !== role || now() - entry.at > lastGoodTtlMs) return null;
+        if (typeof version === "number" && entry.version !== version) return null;
         return entry;
     }
 
@@ -270,7 +289,7 @@ export function createPermissionResolver({
                     missing: [],
                 };
             }
-            const good = recentGood(userId, role);
+            const good = recentGood(userId, role, stateRead.version);
             log("Permission rows unreadable", { role, reason: good ? "last_good_used" : "unavailable", errorType: safeErrorInfo(error).errorType });
             if (good) return { status: RESOLVE_STATUS.OK, source: SOURCE.LAST_GOOD, state, permissions: new Set(good.permissions), attributes: good.attributes, missing: [] };
             return { status: RESOLVE_STATUS.UNAVAILABLE, state };
@@ -287,7 +306,7 @@ export function createPermissionResolver({
         }
         for (const key of result.missing) log("Permission pair missing; denied", { role, permission: key });
 
-        rememberGood(userId, { role, permissions: new Set(result.permissions), attributes: result.attributes });
+        rememberGood(userId, { role, version: stateRead.version, permissions: new Set(result.permissions), attributes: result.attributes });
         return { status: RESOLVE_STATUS.OK, source: SOURCE.DATABASE, state, permissions: result.permissions, attributes: result.attributes, missing: result.missing };
     }
 
