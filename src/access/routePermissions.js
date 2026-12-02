@@ -12,6 +12,7 @@
 const A = "/api/admin";
 const SHEET_SYNC = ["sheet_sync.manage"];
 const IMPORT = ["sheet_sync.manage", "candidate_import.manage"];
+const ACCESS_MANAGE = ["access.manage"];
 
 const OVERVIEW_ANY = ["overview.view_system", "overview.view_full", "overview.view_own"];
 const VIEW_ANY = ["candidates.view", "candidates.view_registration"];
@@ -163,6 +164,13 @@ export const ADMIN_ROUTE_PERMISSIONS = Object.freeze({
 
     [`GET ${A}/settings/form-branding`]: ["form_branding.manage"],
     [`PUT ${A}/settings/form-branding`]: ["form_branding.manage"],
+
+    // Phase 6b: access management (routes/accessManagement.js), in the settings group.
+    [`GET ${A}/settings/access`]: ACCESS_MANAGE,
+    [`GET ${A}/settings/access/users/:userId`]: ACCESS_MANAGE,
+    [`PATCH ${A}/settings/access/roles/:roleKey/permissions`]: ACCESS_MANAGE,
+    [`PATCH ${A}/settings/access/users/:userId/overrides`]: ACCESS_MANAGE,
+    [`POST ${A}/settings/access/users/:userId/overrides/reset`]: ACCESS_MANAGE,
 });
 
 // /auth routes. ACTIVE_USER: any ACTIVE user of a supported role (requireActiveUser), no permission.

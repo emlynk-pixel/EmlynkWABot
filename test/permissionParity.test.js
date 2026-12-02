@@ -359,10 +359,10 @@ describe("catalog", () => {
         assert.deepEqual(PERMISSION_KEYS.filter((key) => !PERMISSIONS[key].grantable).sort(), ["access.manage", "users.manage"]);
     });
 
-    test("every key is enforced by a mapped route or a rule (access.manage: Phase 6)", () => {
+    test("every key is enforced by a mapped route or a rule (access.manage: Phase 6b, /settings/access)", () => {
         const RULE_ONLY = ["candidates.filter_allocation", "candidates.filter_job_relations", "candidates.see_allocated_to_all", "candidates.see_allocated_to_staff", "candidates.see_allocated_to_analysts"];
         const used = new Set([...Object.values(ADMIN_ROUTE_PERMISSIONS).flat(2), ...RULE_ONLY]);
-        assert.deepEqual(PERMISSION_KEYS.filter((key) => !used.has(key)), ["access.manage"]);
+        assert.deepEqual(PERMISSION_KEYS.filter((key) => !used.has(key)), []);
     });
 });
 

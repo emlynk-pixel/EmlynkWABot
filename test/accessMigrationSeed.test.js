@@ -399,7 +399,7 @@ describe("isolation: only createApp.js and routes/auth.js use src/access; nothin
 
     // Phase 3: exactly these two files import src/access (shadow mode and /auth/me `permissions`); a third
     // importer fails. No file outside src/access names a new table or model (the SQL stays in src/access).
-    const ALLOWED_ACCESS_IMPORTERS = ["src/createApp.js", "src/routes/auth.js"];
+    const ALLOWED_ACCESS_IMPORTERS = ["src/createApp.js", "src/routes/accessManagement.js", "src/routes/auth.js"];
     test("only src/createApp.js and src/routes/auth.js import src/access; no file under src/ (outside src/access) or api/ names a new table", () => {
         const files = [...sourceFiles(path.join(ROOT, "src")), ...sourceFiles(path.join(ROOT, "api"))]
             .filter((file) => !file.startsWith(path.join(ROOT, "src", "access") + path.sep));
@@ -421,7 +421,7 @@ describe("isolation: only createApp.js and routes/auth.js use src/access; nothin
         const accessDir = path.join(ROOT, "src", "access");
         const writes = new RegExp(`(INSERT\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+"?(${NEW_TABLES.join("|")})"?\\b`, "i");
         const writers = sourceFiles(accessDir).filter((file) => writes.test(fs.readFileSync(file, "utf8")));
-        assert.deepEqual(writers.map((file) => path.relative(ROOT, file).split(path.sep).join("/")).sort(), ["src/access/accessBaselineSeed.js", "src/access/accessConfigRestore.js", "src/access/accessConfigWriter.js"]);
+        assert.deepEqual(writers.map((file) => path.relative(ROOT, file).split(path.sep).join("/")).sort(), ["src/access/accessBaselineSeed.js", "src/access/accessConfigRestore.js", "src/access/accessConfigWriter.js", "src/access/accessManagement.js"]);
     });
 
     test("no npm script, Prisma config or deploy file runs the seed", () => {

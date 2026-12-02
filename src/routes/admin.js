@@ -148,6 +148,7 @@ import { parseFinalStatusBody, setCandidateFinalStatus } from "../services/candi
 import { SUFFIX_EDITOR_ROLES, updateImportJobSuffix } from "../services/importJobGroups.js";
 import { createUsersRouter } from "./users.js";
 import { createSheetSyncSettingsRouter } from "./sheetSyncSettings.js";
+import { createAccessManagementRouter } from "./accessManagement.js";
 import { resolveDb, resolveBucket } from "../utils/resolveClients.js";
 import { deleteTemporaryDocument } from "../services/temporaryDataService.js";
 import {
@@ -1596,6 +1597,11 @@ export function createAdminRouter({
     // Reads PostgreSQL and records run requests; never calls Google. routes/sheetSyncSettings.js
     // checks the role again (and routes/candidateImport.js for Upload).
     router.use("/settings/sheet-sync", requireRole(ADMINS_ONLY), createSheetSyncSettingsRouter({ db }));
+
+    // ---------------------------------------------------------------- settings: access management (OWNER / ADMIN)
+    // Phase 6b, no UI: read the access configuration, edit role permissions and user overrides. The role tier
+    // runs first; the write flag and the hierarchy rules are in routes/accessManagement.js.
+    router.use("/settings/access", requireRole(ADMINS_ONLY), createAccessManagementRouter({ db }));
 
     // Settings > Candidate Form: the public form's title, logo and colours. ADMIN only.
     // Parses its own body, after the role check, because a save can carry a logo (createApp.js).

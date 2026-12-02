@@ -102,6 +102,58 @@ function createThrottledLog(logger, intervalMs, now) {
     };
 }
 
+// Role rows (access_role LEFT JOIN access_role_permission: candidate_scope, allocation_target,
+// unallocates_on_role_change, permission_key, granted) -> { attributes, pairs: Map(key -> granted) };
+// attributes null when the role has no row. Pure.
+export function parseRoleRows(rows) {
+    const pairs = new Map();
+    let attributes = null;
+    for (const row of rows ?? []) {
+        attributes ??= {
+            candidateScope: row.candidate_scope,
+            allocationTarget: Boolean(row.allocation_target),
+            unallocatesOnRoleChange: Boolean(row.unallocates_on_role_change),
+        };
+        if (row.permission_key === null || row.permission_key === undefined) continue;
+        if (!isPermissionKey(row.permission_key)) continue;
+        pairs.set(row.permission_key, row.granted === true);
+    }
+    return { attributes, pairs };
+}
+
+// The effective set of a NON-OWNER role from its parsed rows (parseRoleRows) and the user's override rows
+// ({ permission_key, effect }), in `state` (ACCESS_STATE). Pure: no query, no cache. Returns
+// { permissions: Set, missing: keys denied because their pair is missing (changed/undetermined state), attributes }.
+// onIgnoredOverride(fields): told about an override on a non-grantable or unknown key (it is ignored).
+// Used by the resolver and, inside its write transaction, by the access-management grant ceiling (Phase 6b).
+export function effectiveFromRows(role, state, { attributes, pairs }, overrideRows, { onIgnoredOverride = () => {} } = {}) {
+    const baseline = state === ACCESS_STATE.BASELINE;
+    const builtIn = isBuiltIn(role);
+    const code = builtIn ? baselinePermissions(role) : new Set();
+    const permissions = new Set();
+    const missing = [];
+    for (const key of PERMISSION_KEYS) {
+        if (pairs.has(key)) {
+            if (pairs.get(key)) permissions.add(key);
+        } else if (baseline && builtIn) {
+            if (code.has(key)) permissions.add(key);
+        } else if (builtIn || pairs.size > 0) {
+            missing.push(key);
+        }
+    }
+    for (const row of overrideRows ?? []) {
+        const key = row.permission_key;
+        if (!isPermissionKey(key) || !PERMISSIONS[key].grantable || (row.effect !== "GRANT" && row.effect !== "REVOKE")) {
+            onIgnoredOverride({ role, permission: isPermissionKey(key) ? key : "(not in catalog)", reason: "not_grantable_or_unknown" });
+            continue;
+        }
+        if (row.effect === "GRANT") permissions.add(key);
+        else permissions.delete(key);
+    }
+    const resolvedAttributes = attributes ?? (baseline && builtIn ? { ...baselineAttributes(role), unallocatesOnRoleChange: BASELINE_UNALLOCATING_ROLES.includes(role) } : null);
+    return { permissions, missing, attributes: resolvedAttributes };
+}
+
 // db: a Prisma client (raw queries only) or null for the application's (lazily imported).
 export function createPermissionResolver({
     db = null,
@@ -211,50 +263,9 @@ export function createPermissionResolver({
         return entry;
     }
 
-    // Role rows -> { attributes, pairs: Map(key -> granted) }; attributes null when the role has no row.
-    function parseRoleRows(rows) {
-        const pairs = new Map();
-        let attributes = null;
-        for (const row of rows ?? []) {
-            attributes ??= {
-                candidateScope: row.candidate_scope,
-                allocationTarget: Boolean(row.allocation_target),
-                unallocatesOnRoleChange: Boolean(row.unallocates_on_role_change),
-            };
-            if (row.permission_key === null || row.permission_key === undefined) continue;
-            if (!isPermissionKey(row.permission_key)) continue;
-            pairs.set(row.permission_key, row.granted === true);
-        }
-        return { attributes, pairs };
-    }
-
-    function effectiveFrom(role, state, { attributes, pairs }, overrideRows) {
-        const baseline = state === ACCESS_STATE.BASELINE;
-        const builtIn = isBuiltIn(role);
-        const code = builtIn ? baselinePermissions(role) : new Set();
-        const permissions = new Set();
-        const missing = [];
-        for (const key of PERMISSION_KEYS) {
-            if (pairs.has(key)) {
-                if (pairs.get(key)) permissions.add(key);
-            } else if (baseline && builtIn) {
-                if (code.has(key)) permissions.add(key);
-            } else if (builtIn || pairs.size > 0) {
-                missing.push(key);
-            }
-        }
-        for (const row of overrideRows ?? []) {
-            const key = row.permission_key;
-            if (!isPermissionKey(key) || !PERMISSIONS[key].grantable || (row.effect !== "GRANT" && row.effect !== "REVOKE")) {
-                log("Permission override ignored", { role, permission: isPermissionKey(key) ? key : "(not in catalog)", reason: "not_grantable_or_unknown" });
-                continue;
-            }
-            if (row.effect === "GRANT") permissions.add(key);
-            else permissions.delete(key);
-        }
-        const resolvedAttributes = attributes ?? (baseline && builtIn ? { ...baselineAttributes(role), unallocatesOnRoleChange: BASELINE_UNALLOCATING_ROLES.includes(role) } : null);
-        return { permissions, missing, attributes: resolvedAttributes };
-    }
+    const effectiveFrom = (role, state, roleData, overrideRows) => effectiveFromRows(role, state, roleData, overrideRows, {
+        onIgnoredOverride: (fields) => log("Permission override ignored", fields),
+    });
 
     // user: { adminId, role }. Never throws.
     async function resolve(user) {
