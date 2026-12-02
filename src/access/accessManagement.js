@@ -22,7 +22,11 @@
 //     no ACTIVE OWNER                                                     409 NO_ACTIVE_OWNER
 //     grant ceiling (canGrant on every key named; reset: every override)  403 GRANT_CEILING { keys: refused only }
 //     a GRANT of a key outside the code baseline of the role concerned    409 GRANT_NOT_EFFECTIVE { keys }
-//       (constraint A: the gate is stacked with requireRole until Phase 8, so such a grant has no effect)
+//       (constraint A: the gate is stacked with requireRole until Phase 8, so such a grant has no effect;
+//       decided in ONE place, grantTakesEffect below; a custom role has an empty baseline, so every GRANT
+//       to it is refused until that function is lifted)
+// Phase 8: a role target may be a custom role (access_role row, is_system false), editable by an OWNER or
+// an ADMIN; the role lifecycle (create, rename, attributes, delete) is in accessRoles.js.
 //   The hierarchy is checked before the ceiling, so an error never reveals a target's permissions.
 //   The ceiling uses the ACTOR's effective permissions read inside the transaction (no cache, no last-good
 //   copy); a failed read is 503 ACCESS_UNAVAILABLE. access.manage and users.manage are never grantable.
@@ -63,18 +67,28 @@ export class AccessManagementError extends Error {
     }
 }
 
-const fail = (status, code, message, extra) => new AccessManagementError(status, code, message, extra);
+export const fail = (status, code, message, extra) => new AccessManagementError(status, code, message, extra);
 export const forbidden = () => fail(403, "FORBIDDEN", "Insufficient permissions");
 export const unavailable = () => fail(503, "ACCESS_UNAVAILABLE", "Access temporarily unavailable. Please retry.");
 export const selfChange = () => fail(400, "SELF_CHANGE", "You cannot change your own access.");
-const ownerLocked = () => fail(403, "OWNER_LOCKED", "The Owner's access can't be changed.");
-const ownerRequired = () => fail(403, "OWNER_REQUIRED", "Only an Owner can change an Admin's access or the Admin role.");
+export const ownerLocked = () => fail(403, "OWNER_LOCKED", "The Owner's access can't be changed.");
+export const ownerRequired = () => fail(403, "OWNER_REQUIRED", "Only an Owner can change an Admin's access or the Admin role.");
+export const versionConflict = (settingsVersion) => fail(409, "VERSION_CONFLICT", "The access settings were changed meanwhile. Reload and try again.", { settingsVersion });
+export const noActiveOwner = () => fail(409, "NO_ACTIVE_OWNER", "There is no active Owner; access can't be changed.");
+
+// Constraint A (11g), the ONE place that decides whether a GRANT of `key` to `roleKey` (a role pair, or a
+// user override on a user of that role) can take effect while the permission gate is stacked beside
+// requireRole: only keys inside the role's code baseline. A custom role has an empty baseline, so every
+// GRANT to it (at create or later) is refused with GRANT_NOT_EFFECTIVE. Lifting constraint A (Phase 8
+// steps 4/5) is a change to this function only.
+export const grantTakesEffect = (roleKey, key) => baselinePermissions(roleKey).has(key);
+export const notEffective = (keys) => fail(409, "GRANT_NOT_EFFECTIVE", "This grant would have no effect yet: the role's existing access does not include it.", { keys });
 
 // ---------------------------------------------------------------- bodies (pure)
 
-const isPlainObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+export const isPlainObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
-function shapeErrors(body, allowed) {
+export function shapeErrors(body, allowed) {
     const errors = [];
     if (!isPlainObject(body)) return [{ field: "body", message: "must be a JSON object" }];
     for (const key of Object.keys(body)) if (!allowed.includes(key)) errors.push({ field: key, message: "is not allowed" });
@@ -85,7 +99,7 @@ function shapeErrors(body, allowed) {
     return errors;
 }
 
-const invalidBody = (errors) => fail(400, "INVALID_BODY", "Please check the request.", { errors });
+export const invalidBody = (errors) => fail(400, "INVALID_BODY", "Please check the request.", { errors });
 
 // changes: [{ key, <valueField> }]; valueOk(value) says whether the value is valid.
 function parseChanges(body, { valueField, valueOk, valueMessage }) {
@@ -143,7 +157,7 @@ export function parseResetBody(body) {
 
 const placeholders = (values, offset = 0) => values.map((_, i) => `$${i + offset + 1}`).join(", ");
 
-async function readVersion(tx) {
+export async function readVersion(tx) {
     const rows = await tx.$queryRawUnsafe(`SELECT "version" FROM "access_settings_version" WHERE "id" = $1::smallint`, ACCESS_SETTINGS_ROW_ID);
     const version = rows.length === 1 ? parseSettingsVersion(rows[0].version) : null;
     if (version === null) throw unavailable();
@@ -161,7 +175,7 @@ const readRoleRows = (tx, role) => tx.$queryRawUnsafe(
 const readOverrideRows = (tx, userId) => tx.$queryRawUnsafe(`SELECT "permission_key", "effect", "set_by", "set_at" FROM "user_permission_override" WHERE "user_id" = $1 ORDER BY "permission_key"`, userId);
 
 // A user's effective permissions, from the rows as they are in `tx` (no cache, no last-good copy).
-async function effectiveIn(tx, { adminId, role }, version) {
+export async function effectiveIn(tx, { adminId, role }, version) {
     if (role === ROLES.OWNER) return new Set(PERMISSION_KEYS);
     if (typeof role !== "string" || !role || RETIRED.has(role)) return new Set();
     const roleRows = await readRoleRows(tx, role);
@@ -188,6 +202,8 @@ export async function getAccessOverview(db) {
         const settingsVersion = await readVersion(tx);
         const roles = await tx.$queryRawUnsafe(`SELECT "key", "label", "is_system", "is_protected", "candidate_scope", "allocation_target", "unallocates_on_role_change" FROM "access_role" ORDER BY "key"`);
         const pairs = await tx.$queryRawUnsafe(`SELECT "role_key", "permission_key", "granted" FROM "access_role_permission" ORDER BY "role_key", "permission_key"`);
+        // Phase 8: how many users hold each role (any status), for the Roles view and the delete dialog.
+        const counts = new Map((await tx.$queryRawUnsafe(`SELECT "role", count(*)::int AS "n" FROM "user" GROUP BY "role"`)).map((row) => [row.role, Number(row.n)]));
         return {
             catalog: PERMISSION_KEYS.map((key) => ({ key, module: PERMISSIONS[key].module, label: PERMISSIONS[key].label, grantable: PERMISSIONS[key].grantable })),
             coverage: COVERAGE,
@@ -202,7 +218,8 @@ export async function getAccessOverview(db) {
                 pairs: pairs.filter((pair) => pair.role_key === row.key && isPermissionKey(pair.permission_key)).map((pair) => ({ key: pair.permission_key, granted: pair.granted })),
                 // The role's code baseline (catalog order): a GRANT outside it is refused as GRANT_NOT_EFFECTIVE
                 // (constraint A), so the admin UI can disable such grants instead of offering them.
-                baseline: PERMISSION_KEYS.filter((key) => baselinePermissions(row.key).has(key)),
+                baseline: PERMISSION_KEYS.filter((key) => grantTakesEffect(row.key, key)),
+                userCount: counts.get(row.key) ?? 0,
             })),
             settingsVersion,
         };
@@ -231,7 +248,7 @@ export async function getUserAccess(db, userId) {
 // ---------------------------------------------------------------- writes
 
 // The actor, the target user (if any) and every OWNER row, locked in admin_id order.
-async function lockUsers(tx, ids) {
+export async function lockUsers(tx, ids) {
     const unique = [...new Set(ids.filter(Boolean))];
     return tx.$queryRawUnsafe(
         `SELECT "admin_id", "role", "status" FROM "user" WHERE "admin_id" IN (${placeholders(unique)}) OR "role" = 'OWNER' ORDER BY "admin_id" FOR UPDATE`,
@@ -248,7 +265,7 @@ async function runWrite(db, { actor, kind, target, values, assertWritable, ceili
     try {
         outcome = await withAccessConfigWrite(db, { actorId: actor.adminId, reason: values.reason, kind }, async (tx, { versionBefore }) => {
             assertWritable();
-            if (versionBefore !== values.expectedVersion) throw fail(409, "VERSION_CONFLICT", "The access settings were changed meanwhile. Reload and try again.", { settingsVersion: versionBefore });
+            if (versionBefore !== values.expectedVersion) throw versionConflict(versionBefore);
 
             const rows = await lockUsers(tx, [actor.adminId, target.kind === "USER" ? target.userId : null]);
             const current = rows.find((row) => row.admin_id === actor.adminId);
@@ -257,8 +274,9 @@ async function runWrite(db, { actor, kind, target, values, assertWritable, ceili
             let baseRole;
             let targetUser = null;
             if (target.kind === "ROLE") {
-                const [roleRow] = await tx.$queryRawUnsafe(`SELECT "key", "is_system" FROM "access_role" WHERE "key" = $1`, target.roleKey);
-                if (!roleRow || roleRow.is_system !== true) throw fail(404, "ROLE_NOT_FOUND", "Role not found");
+                // A built-in or (Phase 8) a custom role; a retired role never has a row.
+                const [roleRow] = RETIRED.has(target.roleKey) ? [] : await tx.$queryRawUnsafe(`SELECT "key" FROM "access_role" WHERE "key" = $1`, target.roleKey);
+                if (!roleRow) throw fail(404, "ROLE_NOT_FOUND", "Role not found");
                 if (target.roleKey === ROLES.OWNER) throw ownerLocked();
                 if (target.roleKey === current.role) throw selfChange();
                 if (target.roleKey === ROLES.ADMIN && current.role !== ROLES.OWNER) throw ownerRequired();
@@ -274,7 +292,7 @@ async function runWrite(db, { actor, kind, target, values, assertWritable, ceili
                 baseRole = targetUser.role;
             }
 
-            if (!rows.some((row) => row.role === ROLES.OWNER && row.status === ACTIVE)) throw fail(409, "NO_ACTIVE_OWNER", "There is no active Owner; access can't be changed.");
+            if (!rows.some((row) => row.role === ROLES.OWNER && row.status === ACTIVE)) throw noActiveOwner();
 
             let held;
             try {
@@ -286,9 +304,8 @@ async function runWrite(db, { actor, kind, target, values, assertWritable, ceili
             const refused = keys.filter((key) => !canGrant(held, key));
             if (refused.length) throw fail(403, "GRANT_CEILING", "You can only change permissions you hold.", { keys: refused });
 
-            const baseline = baselinePermissions(baseRole);
-            const ineffective = grantKeys.filter((key) => !baseline.has(key));
-            if (ineffective.length) throw fail(409, "GRANT_NOT_EFFECTIVE", "This grant would have no effect yet: the role's existing access does not include it.", { keys: ineffective });
+            const ineffective = grantKeys.filter((key) => !grantTakesEffect(baseRole, key));
+            if (ineffective.length) throw notEffective(ineffective);
 
             const applied = await apply(tx, { actor: current });
             const orphansRemoved = target.kind === "USER" ? await removeOrphanOverrides(tx) : 0;
@@ -307,7 +324,7 @@ async function runWrite(db, { actor, kind, target, values, assertWritable, ceili
 }
 
 // Override rows whose user_id has no `user` row (left behind by a deleted user). Returns how many.
-async function removeOrphanOverrides(tx) {
+export async function removeOrphanOverrides(tx) {
     const removed = await tx.$executeRawUnsafe(`DELETE FROM "user_permission_override" o WHERE NOT EXISTS (SELECT 1 FROM "user" u WHERE u."admin_id" = o."user_id")`);
     return Number(removed) || 0;
 }

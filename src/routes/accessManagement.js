@@ -11,6 +11,13 @@
 //   GET   /settings/access/notifications                 Phase 9: notification types, baseline and current recipient
 //                                                         roles, roles, settingsVersion, writes { enabled, reason }
 //   PATCH /settings/access/notifications/:typeKey/recipients  { expectedVersion, roles: [...], reason? }
+//   Phase 8 (custom roles; rules in src/access/accessRoles.js):
+//   POST   /settings/access/roles                       { expectedVersion, key, label, candidateScope?, allocationTarget?,
+//                                                         unallocatesOnRoleChange?, permissions?, reason? }
+//   PATCH  /settings/access/roles/:roleKey              { expectedVersion, label?, candidateScope?, allocationTarget?,
+//                                                         unallocatesOnRoleChange?, reason? }
+//   DELETE /settings/access/roles/:roleKey              { expectedVersion, reassignTo?, reason? }
+//   POST   /settings/access/roles/:roleKey/delete       the same as DELETE (for clients that cannot send a DELETE body)
 //
 // Writes need the write flag (permissionEnforcement.js runtime.writesState: ACCESS_MGMT_WRITES_ENABLED=true and
 // enforcement on all 14 groups, preflight passed); the GETs do not. The runtime comes from the registry that
@@ -22,6 +29,7 @@ import {
     AccessManagementError, getAccessOverview, getNotificationSettings, getUserAccess, notificationTypeTarget, parseNotificationRecipientsBody, parseOverrideChangesBody,
     parseResetBody, parseRoleChangesBody, resetUserOverrides, selfChange, updateNotificationRecipients, updateRolePermissions, updateUserOverrides,
 } from "../access/accessManagement.js";
+import { createRole, deleteRole, parseCreateRoleBody, parseDeleteRoleBody, parseUpdateRoleBody, updateRole } from "../access/accessRoles.js";
 import { RETRY_AFTER_SECONDS, WRITES_REASON } from "../access/permissionEnforcement.js";
 import { defaultPermissionRuntime } from "../middleware/permissionGateRegistry.js";
 import { resolveDb } from "../utils/resolveClients.js";
@@ -94,6 +102,25 @@ export function createAccessManagementRouter({ db, getRuntime = defaultPermissio
         if (req.params.roleKey === req.user.role) throw selfChange();
         return updateRolePermissions(await resolveDb(db), { actor: req.user, roleKey: req.params.roleKey, values, assertWritable });
     }));
+
+    router.post("/roles", requireWrites, handle(async (req) => {
+        const values = parseCreateRoleBody(req.body);
+        return createRole(await resolveDb(db), { actor: req.user, values, assertWritable });
+    }));
+
+    router.patch("/roles/:roleKey", requireWrites, handle(async (req) => {
+        const values = parseUpdateRoleBody(req.body);
+        if (req.params.roleKey === req.user.role) throw selfChange();
+        return updateRole(await resolveDb(db), { actor: req.user, roleKey: req.params.roleKey, values, assertWritable });
+    }));
+
+    const removeRole = handle(async (req) => {
+        const values = parseDeleteRoleBody(req.body, req.params.roleKey);
+        if (req.params.roleKey === req.user.role) throw selfChange();
+        return deleteRole(await resolveDb(db), { actor: req.user, roleKey: req.params.roleKey, values, assertWritable });
+    });
+    router.delete("/roles/:roleKey", requireWrites, removeRole);
+    router.post("/roles/:roleKey/delete", requireWrites, removeRole);
 
     router.patch("/users/:userId/overrides", requireWrites, handle(async (req) => {
         const values = parseOverrideChangesBody(req.body);

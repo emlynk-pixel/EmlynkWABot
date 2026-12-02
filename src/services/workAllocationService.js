@@ -495,8 +495,11 @@ export const UNALLOCATING_ROLES = Object.freeze([ROLES.REGISTRATION_DESK, ROLES.
 // the role and the allocations change together or not at all. The holder's active candidates go
 // to Unallocated, one UNASSIGN_CANDIDATE audit row each; completed placements (Departed, Cancelled,
 // Rejected) keep their holder. Returns how many were unallocated.
-export async function unallocateForRoleChange(tx, { actor, holder, newRole }) {
-    if (!UNALLOCATING_ROLES.includes(newRole)) return 0;
+// `unallocates` (optional) is the new role's unallocates_on_role_change attribute, given only by the
+// access-management role delete (src/access/accessRoles.js), which moves users to a role that may be a
+// custom role; every other caller omits it and gets exactly UNALLOCATING_ROLES.
+export async function unallocateForRoleChange(tx, { actor, holder, newRole, unallocates = UNALLOCATING_ROLES.includes(newRole) }) {
+    if (unallocates !== true) return 0;
     // The holder's allocation rows, locked: a concurrent reassignment or unassignment of one of them
     // runs before or after this one, and the read below sees its result. (Test fakes skip the lock.)
     if (typeof tx.$queryRaw === "function") {

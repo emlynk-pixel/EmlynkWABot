@@ -174,6 +174,11 @@ export const ADMIN_ROUTE_PERMISSIONS = Object.freeze({
     // Phase 9: notification recipients (same router and group).
     [`GET ${A}/settings/access/notifications`]: ACCESS_MANAGE,
     [`PATCH ${A}/settings/access/notifications/:typeKey/recipients`]: ACCESS_MANAGE,
+    // Phase 8: custom roles (same router and group).
+    [`POST ${A}/settings/access/roles`]: ACCESS_MANAGE,
+    [`PATCH ${A}/settings/access/roles/:roleKey`]: ACCESS_MANAGE,
+    [`DELETE ${A}/settings/access/roles/:roleKey`]: ACCESS_MANAGE,
+    [`POST ${A}/settings/access/roles/:roleKey/delete`]: ACCESS_MANAGE,
 });
 
 // /auth routes. ACTIVE_USER: any ACTIVE user of a supported role (requireActiveUser), no permission.
