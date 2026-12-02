@@ -315,6 +315,8 @@ export const SYSTEM_ISSUE = Object.freeze({
     // preflight that keeps enforcement in shadow until the access data is healthy.
     ACCESS_UNAVAILABLE: "Access permissions could not be loaded; some requests were refused",
     ACCESS_PREFLIGHT_FAILED: "Permission enforcement is held in shadow mode (preflight failed)",
+    // Phase 6b: a preflight failure in the changed or undetermined state, where enforcement is held (never shadow).
+    ACCESS_PREFLIGHT_HELD: "Permission enforcement is held on every enforced group (preflight failed while access settings are changed or unreadable)",
     // Phase 6a startup guard: access changes exist, so a PERMISSIONS_ENFORCE setting that would serve
     // legacy answers was refused and every group is enforced.
     ACCESS_FLAG_REFUSED: "The configured permission mode was refused because access settings were changed; every group is enforced",

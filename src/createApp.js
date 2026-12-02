@@ -8,7 +8,7 @@ import { trustProxyHops } from "./config/env.js";
 import { createAdminFrontendRouter, DEFAULT_ADMIN_DIST_DIR } from "./adminFrontend.js";
 import { createPublicCandidateDetailsRouter, PUBLIC_CANDIDATE_DETAILS_PATH } from "./routes/publicCandidateDetails.js";
 import { createTaskRouter } from "./routes/tasks.js";
-import { establishProcessPermissionRuntime, formatModeLine, getProcessPermissionRuntime } from "./access/permissionEnforcement.js";
+import { establishProcessPermissionRuntime, formatModeLine, formatWritesLine, getProcessPermissionRuntime } from "./access/permissionEnforcement.js";
 import { defaultPermissionRuntime, setPermissionRuntimeProvider } from "./middleware/permissionGateRegistry.js";
 
 // Permissions (src/access/permissionEnforcement.js): one runtime per process, built on first use from
@@ -23,9 +23,11 @@ export const establishPermissionRuntime = (options) => establishProcessPermissio
 export const createDefaultPermissionShadow = () => defaultPermissionRuntime()?.shadow ?? null;
 // The startup line (src/app.js, src/httpHandler.js), e.g. `Permission mode: off (PERMISSIONS_ENFORCE=null)`.
 // It names PERMISSIONS_ENFORCE's mode and the enforced group ids only, never another environment value.
+// Phase 6b: the access-management writes state follows on its own line (ACCESS_MGMT_WRITES_ENABLED, never its value).
 export function logPermissionMode(logger = console) {
     const runtime = defaultPermissionRuntime();
     if (runtime) logger.info(formatModeLine(runtime));
+    if (runtime?.writesFlag) logger.info(formatWritesLine(runtime));
 }
 
 // Candidate documents are uploaded from the admin's browser straight to

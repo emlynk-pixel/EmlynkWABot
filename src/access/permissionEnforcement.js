@@ -58,6 +58,14 @@
 // Phase 6b (the admin write APIs): its write flag must require PERMISSIONS_ENFORCE=enforce on ALL 14 groups
 // in every process that serves the database, so no process can serve legacy answers once a change is saved.
 //
+// Phase 6b write flag, read once per process with the two settings above:
+//   ACCESS_MGMT_WRITES_ENABLED  only "true" (trimmed, any case) turns it on; unset or empty: off; any other
+//                               value: off with one warning (the value is never printed)
+// runtime.writesPermitted() is true only when the flag is on AND the runtime was established (startup guard)
+// AND both the configured and the effective mode enforce all 14 groups (a refusal-forced enforce-all does not
+// count) AND the startup guard is not closed AND the latest preflight PASSED (held does not count).
+// runtime.writesState() says why not: ACCESS_WRITES_DISABLED (flag off) or ACCESS_WRITES_NOT_ENFORCED.
+//
 // Writes: none to the seven access tables. The only write is the F2 `notification` row through the existing
 // notifySystemAlert (approved in 11g, D5). Logs carry role, permission key, route pattern and group id only.
 
@@ -78,7 +86,9 @@ import { settleWithin } from "../utils/storageTimeout.js";
 
 export const ACCESS_UNAVAILABLE_BODY = Object.freeze({ message: "Access temporarily unavailable. Please retry.", code: "ACCESS_UNAVAILABLE" });
 export const RETRY_AFTER_SECONDS = "5";
-export const ALERT_ISSUE = Object.freeze({ UNAVAILABLE: "ACCESS_UNAVAILABLE", PREFLIGHT_FAILED: "ACCESS_PREFLIGHT_FAILED", FLAG_REFUSED: "ACCESS_FLAG_REFUSED" });
+// PREFLIGHT_HELD (Phase 6b): a failed preflight that holds enforcement (changed or undetermined state); a failure
+// that leaves shadow (baseline, tables absent) keeps PREFLIGHT_FAILED and its text.
+export const ALERT_ISSUE = Object.freeze({ UNAVAILABLE: "ACCESS_UNAVAILABLE", PREFLIGHT_FAILED: "ACCESS_PREFLIGHT_FAILED", PREFLIGHT_HELD: "ACCESS_PREFLIGHT_HELD", FLAG_REFUSED: "ACCESS_FLAG_REFUSED" });
 export const PREFLIGHT_STATUS = Object.freeze({ PENDING: "pending", PASSED: "passed", FAILED: "failed" });
 export const PREFLIGHT_CHECK = Object.freeze({
     TABLES: "access_tables_missing",
@@ -127,6 +137,19 @@ export function parsePermissionConfig({ mode: rawMode, groups: rawGroups } = {},
 }
 
 const enforcesAllGroups = (config) => config.mode === ENFORCE_MODE.ENFORCE && config.enforcedGroups.length === ROUTE_GROUP_IDS.length;
+
+// ---------------------------------------------------------------- the access-management write flag (Phase 6b)
+
+export const WRITES_REASON = Object.freeze({ DISABLED: "ACCESS_WRITES_DISABLED", NOT_ENFORCED: "ACCESS_WRITES_NOT_ENFORCED" });
+
+// { enabled, configured: null (unset or empty) | "true" | "invalid" }. Never prints the value.
+export function parseWritesFlag(raw, logger = console) {
+    const normalized = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+    if (raw === undefined || raw === null || normalized === "") return Object.freeze({ enabled: false, configured: null });
+    if (normalized === "true") return Object.freeze({ enabled: true, configured: "true" });
+    logger.warn('ACCESS_MGMT_WRITES_ENABLED is set to a value other than "true"; access management writes stay off');
+    return Object.freeze({ enabled: false, configured: "invalid" });
+}
 
 // ---------------------------------------------------------------- preflight
 
@@ -197,7 +220,7 @@ export function createPreflight({ db = null, logger = console, alert = () => {},
                 logger.warn("Permission enforcement preflight failed", { check: failed });
                 if (state.held) logger.warn("Permission enforcement held (changed or undetermined access state)", { check: failed });
                 try {
-                    alert(ALERT_ISSUE.PREFLIGHT_FAILED);
+                    alert(state.held ? ALERT_ISSUE.PREFLIGHT_HELD : ALERT_ISSUE.PREFLIGHT_FAILED);
                 } catch {
                     // never thrown into the caller
                 }
@@ -563,7 +586,7 @@ export function formatModeLine(runtime) {
     return `Permission mode: ${mode} (${setting}${refusal}, groups=${groups}${preflight}${closed})`;
 }
 
-// env: { PERMISSIONS_ENFORCE, PERMISSIONS_ENFORCE_GROUPS } (only these two are read). db: a Prisma client
+// env: { PERMISSIONS_ENFORCE, PERMISSIONS_ENFORCE_GROUPS, ACCESS_MGMT_WRITES_ENABLED } (only these are read). db: a Prisma client
 // for the resolver and the preflight (null: the application's). alertDb: where F2 alerts are written
 // (default: db). startup: the access state read before the app was built (establishPermissionRuntime);
 // null (the default): the Phase 4 runtime, which never reads the state before the first request.
@@ -584,6 +607,7 @@ export function createPermissionRuntime({
     controlOptions = {},
 } = {}) {
     const configured = parsePermissionConfig({ mode: env.PERMISSIONS_ENFORCE, groups: env.PERMISSIONS_ENFORCE_GROUPS }, logger);
+    const writesFlag = parseWritesFlag(env.ACCESS_MGMT_WRITES_ENABLED, logger);
     const established = Boolean(startup && startup.state);
     const latch = createAccessLatch({ logger });
     if (established && typeof startup.version === "number") latch.observe(startup.version);
@@ -659,11 +683,27 @@ export function createPermissionRuntime({
     }
     const gate = createPermissionGate({ config: configured, control, latch, resolveFor, preflight, stats: gateStats, logger, alert, afterRequest: maybeLogStats, ...gateOptions });
 
+    // Phase 6b: whether the access-management APIs may write now (see the header). Read on every call.
+    const writesState = () => {
+        if (!writesFlag.enabled) return { enabled: false, reason: WRITES_REASON.DISABLED };
+        const effective = currentConfig();
+        const enforcedEverywhere = established
+            && enforcesAllGroups(configured)
+            && enforcesAllGroups(effective)
+            && !effective.refused
+            && !control.closed()
+            && preflight.state().status === PREFLIGHT_STATUS.PASSED;
+        return enforcedEverywhere ? { enabled: true, reason: null } : { enabled: false, reason: WRITES_REASON.NOT_ENFORCED };
+    };
+
     runtime = {
         get config() {
             return currentConfig();
         },
         configured,
+        writesFlag,
+        writesState,
+        writesPermitted: () => writesState().enabled,
         established,
         control,
         latch,
@@ -694,10 +734,16 @@ export async function establishPermissionRuntime({ env = process.env, db = null,
 
 let processRuntime = null;
 let processEstablishing = null;
+// The only environment values the runtime reads.
+const processEnv = () => ({
+    PERMISSIONS_ENFORCE: process.env.PERMISSIONS_ENFORCE,
+    PERMISSIONS_ENFORCE_GROUPS: process.env.PERMISSIONS_ENFORCE_GROUPS,
+    ACCESS_MGMT_WRITES_ENABLED: process.env.ACCESS_MGMT_WRITES_ENABLED,
+});
 // The process's runtime, built once from the environment (the configuration is read once per process).
 // When establishProcessPermissionRuntime ran first (src/app.js, src/httpHandler.js), it is that runtime.
 export function getProcessPermissionRuntime() {
-    processRuntime ??= createPermissionRuntime({ env: { PERMISSIONS_ENFORCE: process.env.PERMISSIONS_ENFORCE, PERMISSIONS_ENFORCE_GROUPS: process.env.PERMISSIONS_ENFORCE_GROUPS } });
+    processRuntime ??= createPermissionRuntime({ env: processEnv() });
     return processRuntime;
 }
 
@@ -705,12 +751,22 @@ export function getProcessPermissionRuntime() {
 // with a time limit. A runtime built earlier (getProcessPermissionRuntime) is kept as it is.
 export function establishProcessPermissionRuntime({ timeoutMs = 5000 } = {}) {
     if (processRuntime) return Promise.resolve(processRuntime);
-    processEstablishing ??= establishPermissionRuntime({ env: { PERMISSIONS_ENFORCE: process.env.PERMISSIONS_ENFORCE, PERMISSIONS_ENFORCE_GROUPS: process.env.PERMISSIONS_ENFORCE_GROUPS }, timeoutMs })
+    processEstablishing ??= establishPermissionRuntime({ env: processEnv(), timeoutMs })
         .then((runtime) => {
             processRuntime ??= runtime;
             return processRuntime;
         });
     return processEstablishing;
+}
+
+// The access-management writes line (Phase 6b), logged on its own line after the mode line (which is unchanged).
+// Never prints an environment value.
+export function formatWritesLine(runtime) {
+    const flag = runtime.writesFlag ?? { enabled: false, configured: null };
+    const setting = flag.configured === null ? "ACCESS_MGMT_WRITES_ENABLED=null" : flag.configured === "invalid" ? "ACCESS_MGMT_WRITES_ENABLED=invalid" : 'ACCESS_MGMT_WRITES_ENABLED="true"';
+    if (!flag.enabled) return `Access management writes: off (${setting})`;
+    const state = typeof runtime.writesState === "function" ? runtime.writesState() : { enabled: false, reason: WRITES_REASON.NOT_ENFORCED };
+    return `Access management writes: ${state.enabled ? "permitted" : `refused, ${state.reason}`} (${setting})`;
 }
 
 // The startup line (src/app.js, src/httpHandler.js).

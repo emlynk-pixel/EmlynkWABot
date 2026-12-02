@@ -184,7 +184,7 @@ describe("preflight in the changed state (blocker 1)", () => {
         await prisma.$executeRawUnsafe(`UPDATE "user" SET "status" = 'ACTIVE' WHERE "role" = 'OWNER'`);
         assert.equal((await call("ANALYST", "GET", CALL_LOGS)).status, 403, "held: still enforced, the revoked pair is never restored");
         await flush();
-        assert.ok(alerts.includes(ALERT_ISSUE.PREFLIGHT_FAILED));
+        assert.ok(alerts.includes(ALERT_ISSUE.PREFLIGHT_HELD));
     });
 
     test("REVISION_UNREADABLE (none, or a snapshot that does not parse) and VERSION_REGRESSED (revision not below the version); a first failed run in the changed state also holds", async () => {
