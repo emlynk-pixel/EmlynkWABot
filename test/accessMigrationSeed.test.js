@@ -416,12 +416,12 @@ describe("isolation: only createApp.js and routes/auth.js use src/access; nothin
 
     // Phase 4a: src/access may write the F2 alert (through src/services/notificationEvents.js), but no file
     // under src/access except the seed module issues INSERT, UPDATE or DELETE against the seven access tables.
-    // Phase 6a: plus the writer helper (accessConfigWriter.js).
-    test("no file under src/access except accessBaselineSeed.js and accessConfigWriter.js writes the access tables", () => {
+    // Phase 6a: plus the writer helper and the restore (accessConfigWriter.js, accessConfigRestore.js).
+    test("no file under src/access except accessBaselineSeed.js, accessConfigRestore.js and accessConfigWriter.js writes the access tables", () => {
         const accessDir = path.join(ROOT, "src", "access");
         const writes = new RegExp(`(INSERT\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+"?(${NEW_TABLES.join("|")})"?\\b`, "i");
         const writers = sourceFiles(accessDir).filter((file) => writes.test(fs.readFileSync(file, "utf8")));
-        assert.deepEqual(writers.map((file) => path.relative(ROOT, file).split(path.sep).join("/")).sort(), ["src/access/accessBaselineSeed.js", "src/access/accessConfigWriter.js"]);
+        assert.deepEqual(writers.map((file) => path.relative(ROOT, file).split(path.sep).join("/")).sort(), ["src/access/accessBaselineSeed.js", "src/access/accessConfigRestore.js", "src/access/accessConfigWriter.js"]);
     });
 
     test("no npm script, Prisma config or deploy file runs the seed", () => {
