@@ -8,6 +8,9 @@
 //   PATCH /settings/access/roles/:roleKey/permissions    { expectedVersion, changes: [{ key, granted }], reason? }
 //   PATCH /settings/access/users/:userId/overrides       { expectedVersion, changes: [{ key, effect }], reason? }
 //   POST  /settings/access/users/:userId/overrides/reset { expectedVersion, reason? }
+//   GET   /settings/access/notifications                 Phase 9: notification types, baseline and current recipient
+//                                                         roles, roles, settingsVersion, writes { enabled, reason }
+//   PATCH /settings/access/notifications/:typeKey/recipients  { expectedVersion, roles: [...], reason? }
 //
 // Writes need the write flag (permissionEnforcement.js runtime.writesState: ACCESS_MGMT_WRITES_ENABLED=true and
 // enforcement on all 14 groups, preflight passed); the GETs do not. The runtime comes from the registry that
@@ -16,8 +19,8 @@
 import express from "express";
 
 import {
-    AccessManagementError, getAccessOverview, getUserAccess, parseOverrideChangesBody, parseResetBody, parseRoleChangesBody, resetUserOverrides, selfChange,
-    updateRolePermissions, updateUserOverrides,
+    AccessManagementError, getAccessOverview, getNotificationSettings, getUserAccess, notificationTypeTarget, parseNotificationRecipientsBody, parseOverrideChangesBody,
+    parseResetBody, parseRoleChangesBody, resetUserOverrides, selfChange, updateNotificationRecipients, updateRolePermissions, updateUserOverrides,
 } from "../access/accessManagement.js";
 import { RETRY_AFTER_SECONDS, WRITES_REASON } from "../access/permissionEnforcement.js";
 import { defaultPermissionRuntime } from "../middleware/permissionGateRegistry.js";
@@ -70,6 +73,18 @@ export function createAccessManagementRouter({ db, getRuntime = defaultPermissio
         const overview = await getAccessOverview(await resolveDb(db));
         const state = writesState();
         return { ...overview, writes: { enabled: state.enabled, reason: state.enabled ? null : state.reason } };
+    }));
+
+    router.get("/notifications", handle(async () => {
+        const settings = await getNotificationSettings(await resolveDb(db));
+        const state = writesState();
+        return { ...settings, writes: { enabled: state.enabled, reason: state.enabled ? null : state.reason } };
+    }));
+
+    router.patch("/notifications/:typeKey/recipients", requireWrites, handle(async (req) => {
+        const values = parseNotificationRecipientsBody(req.body);
+        notificationTypeTarget(req.params.typeKey);
+        return updateNotificationRecipients(await resolveDb(db), { actor: req.user, typeKey: req.params.typeKey, values, assertWritable });
     }));
 
     router.get("/users/:userId", handle(async (req) => getUserAccess(await resolveDb(db), req.params.userId)));

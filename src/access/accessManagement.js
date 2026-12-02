@@ -1,6 +1,7 @@
 // Phase 6b (access-notification-audit.md 4.1, 7.1-7.4, 11g, 11o): the access-management logic behind the admin
 // API (routes/accessManagement.js): read the configuration, edit a role's permissions, set or clear a user's
-// overrides, reset a user's overrides. No UI. Every write goes through withAccessConfigWrite (one transaction:
+// overrides, reset a user's overrides; Phase 9: read and change the recipient roles of a notification type (the
+// section at the end of this file). No UI. Every write goes through withAccessConfigWrite (one transaction:
 // version row locked, a revision of the before-state, the change, version + 1, one audit_logs row by the actor).
 //
 // Rules (7.1, the table in 4.1), in this order (the route checks 1-4, this module 5):
@@ -33,6 +34,8 @@ import { COVERAGE, PERMISSIONS, PERMISSION_KEYS, canGrant, isPermissionKey } fro
 import { baselinePermissions } from "./permissionBaseline.js";
 import { ACCESS_STATE, effectiveFromRows, parseRoleRows, parseSettingsVersion } from "./permissionResolver.js";
 import { ACCESS_SETTINGS_BASELINE_VERSION, ACCESS_SETTINGS_ROW_ID } from "./accessBaselineSeed.js";
+import { NOTIFICATION_TYPES, notificationTypeOf, sortRoles } from "./notificationCatalog.js";
+import { NOTIFICATION_RULES_SQL, parseRuleRows, rolesOfConfigured } from "./notificationRecipientRules.js";
 import { ROLES, RETIRED_ROLES, canManageAccount, isValidRole } from "../middleware/requireRole.js";
 
 export const MAX_REASON_LENGTH = 500;
@@ -41,7 +44,7 @@ const MAX_KEY_LENGTH = 100;
 const ACTIVE = "ACTIVE";
 const RETIRED = new Set(Object.values(RETIRED_ROLES));
 
-export const WRITE_KIND = Object.freeze({ ROLE_PERMISSIONS: "ROLE_PERMISSIONS", USER_OVERRIDES: "USER_OVERRIDES", USER_RESET: "USER_RESET" });
+export const WRITE_KIND = Object.freeze({ ROLE_PERMISSIONS: "ROLE_PERMISSIONS", USER_OVERRIDES: "USER_OVERRIDES", USER_RESET: "USER_RESET", NOTIFICATION_RECIPIENTS: "NOTIFICATION_RECIPIENTS" });
 
 export class AccessManagementError extends Error {
     constructor(status, code, message, extra = {}) {
@@ -387,4 +390,155 @@ export async function resetUserOverrides(db, { actor, userId, values, assertWrit
             return rows.map((row) => ({ key: row.permission_key, before: row.effect, after: null }));
         },
     });
+}
+
+// ---------------------------------------------------------------- notification recipients (Phase 9)
+//
+//   GET   /settings/access/notifications                       every type: label, kind, controllable, mandatory,
+//                                                               baseline and current recipient roles; roles; version
+//   PATCH /settings/access/notifications/:typeKey/recipients   { expectedVersion, roles: [roleKey, ...], reason? }
+//
+// The PATCH replaces the recipient roles of one controllable type (notificationCatalog.js). Rules, in this order:
+//   1 the route tier (OWNER or ADMIN)                                        403 { message: "Insufficient permissions" }
+//   2 the write flag                                                         409 ACCESS_WRITES_DISABLED / _NOT_ENFORCED
+//   3 the body                                                               400 INVALID_BODY, DUPLICATE_ROLE
+//     the type: unknown                                                      404 NOTIFICATION_TYPE_NOT_FOUND
+//               fixed (PERSONAL types; F1 / F2, Owner-only alerts)           409 NOTIFICATION_TYPE_FIXED
+//   4 inside the transaction, after the version row is locked:
+//     write flag again; expectedVersion stale                                409 VERSION_CONFLICT
+//     the actor and every OWNER row locked FOR UPDATE (admin_id order)
+//     actor no longer ACTIVE OWNER/ADMIN                                     403 { message: "Insufficient permissions" }
+//     a role that is not an existing role (access_role)                      400 UNKNOWN_ROLE { roles }
+//     only roles whose membership changes are checked (4.1):
+//       OWNER (the Owner role is read-only: Owners' notifications never move) 403 OWNER_LOCKED
+//       the actor's own role (nobody edits their own access; no opt-out)     400 SELF_CHANGE
+//       ADMIN, by anyone but an OWNER                                         403 OWNER_REQUIRED
+//     a mandatory type losing a baseline role (3a)                           409 MANDATORY_RECIPIENT { roles }
+//     no ACTIVE OWNER                                                        409 NO_ACTIVE_OWNER
+// The write is the type's setting row (enabled, mandatory, updated_by) and its complete ROLE / INCLUDE rules; the
+// same roles as now change nothing ({ changed: false }, nothing written). Version + 1, revision and audit row
+// (ACCESS_CONFIG_NOTIFICATION_RECIPIENTS) come from withAccessConfigWrite, in the same transaction.
+
+const MAX_ROLES = 50;
+const MAX_ROLE_LENGTH = 100;
+
+// The roles a type is sent to now: its stored rules when configured, else its code baseline.
+const currentRolesOf = (entry, rules) => {
+    const rule = entry.controllable ? rules.get(entry.typeCode) : null;
+    return sortRoles(rule ? rolesOfConfigured(entry, rule) : entry.baselineRoles);
+};
+
+export async function getNotificationSettings(db) {
+    return readSnapshot(db, async (tx) => {
+        const settingsVersion = await readVersion(tx);
+        const roles = await tx.$queryRawUnsafe(`SELECT "key", "label" FROM "access_role" ORDER BY "key"`);
+        const rules = parseRuleRows(await tx.$queryRawUnsafe(NOTIFICATION_RULES_SQL));
+        const labels = new Map(roles.map((row) => [row.key, row.label]));
+        return {
+            types: NOTIFICATION_TYPES.map((entry) => ({
+                typeCode: entry.typeCode,
+                code: entry.code,
+                module: entry.module,
+                label: entry.label,
+                audience: entry.audience,
+                recipientKind: entry.kind,
+                controllable: entry.controllable,
+                mandatory: entry.mandatory,
+                configured: entry.controllable && rules.has(entry.typeCode),
+                baselineRoles: sortRoles(entry.baselineRoles),
+                currentRoles: currentRolesOf(entry, rules),
+            })),
+            roles: sortRoles([...labels.keys()]).map((key) => ({ key, label: labels.get(key) })),
+            settingsVersion,
+        };
+    });
+}
+
+// PATCH body -> { expectedVersion, roles, reason }.
+export function parseNotificationRecipientsBody(body) {
+    const errors = shapeErrors(body, ["expectedVersion", "roles", "reason"]);
+    if (isPlainObject(body)) {
+        if (!Array.isArray(body.roles) || body.roles.length > MAX_ROLES) {
+            errors.push({ field: "roles", message: `must be a list of at most ${MAX_ROLES} roles` });
+        } else {
+            body.roles.forEach((role, i) => {
+                if (typeof role !== "string" || !role || role.length > MAX_ROLE_LENGTH) errors.push({ field: `roles[${i}]`, message: "must be a role key" });
+            });
+        }
+    }
+    if (errors.length) throw invalidBody(errors);
+    const seen = new Set();
+    const duplicates = [];
+    for (const role of body.roles) {
+        if (seen.has(role) && !duplicates.includes(role)) duplicates.push(role);
+        seen.add(role);
+    }
+    if (duplicates.length) throw fail(400, "DUPLICATE_ROLE", "A role appears more than once.", { roles: duplicates });
+    return { expectedVersion: body.expectedVersion, roles: [...body.roles], reason: typeof body.reason === "string" ? body.reason : null };
+}
+
+// The catalog entry of a type whose recipients may be changed, else the refusal.
+export function notificationTypeTarget(typeKey) {
+    const entry = notificationTypeOf(typeKey);
+    if (!entry) throw fail(404, "NOTIFICATION_TYPE_NOT_FOUND", "Notification type not found");
+    if (!entry.controllable) throw fail(409, "NOTIFICATION_TYPE_FIXED", "The recipients of this notification are fixed and can't be changed.");
+    return entry;
+}
+
+export async function updateNotificationRecipients(db, { actor, typeKey, values, assertWritable }) {
+    const entry = notificationTypeTarget(typeKey);
+    let outcome;
+    try {
+        outcome = await withAccessConfigWrite(db, { actorId: actor.adminId, reason: values.reason, kind: WRITE_KIND.NOTIFICATION_RECIPIENTS }, async (tx, { versionBefore }) => {
+            assertWritable();
+            if (versionBefore !== values.expectedVersion) throw fail(409, "VERSION_CONFLICT", "The access settings were changed meanwhile. Reload and try again.", { settingsVersion: versionBefore });
+
+            const rows = await lockUsers(tx, [actor.adminId]);
+            const current = rows.find((row) => row.admin_id === actor.adminId);
+            if (current?.status !== ACTIVE || (current.role !== ROLES.OWNER && current.role !== ROLES.ADMIN)) throw forbidden();
+
+            const known = new Set((await tx.$queryRawUnsafe(`SELECT "key" FROM "access_role"`)).map((row) => row.key));
+            const unknown = values.roles.filter((role) => !known.has(role) || RETIRED.has(role));
+            if (unknown.length) throw fail(400, "UNKNOWN_ROLE", "Unknown role.", { roles: unknown });
+
+            const rules = parseRuleRows(await tx.$queryRawUnsafe(NOTIFICATION_RULES_SQL));
+            const before = currentRolesOf(entry, rules);
+            const after = sortRoles(values.roles);
+            const added = after.filter((role) => !before.includes(role));
+            const removed = before.filter((role) => !after.includes(role));
+            const touched = [...added, ...removed];
+            if (touched.includes(ROLES.OWNER)) throw fail(403, "OWNER_LOCKED", "The Owner's notifications can't be changed.");
+            if (touched.includes(current.role)) throw selfChange();
+            if (touched.includes(ROLES.ADMIN) && current.role !== ROLES.OWNER) throw fail(403, "OWNER_REQUIRED", "Only an Owner can change the Admin role's notifications.");
+            if (entry.mandatory) {
+                const lost = entry.baselineRoles.filter((role) => !after.includes(role));
+                if (lost.length) throw fail(409, "MANDATORY_RECIPIENT", "This notification is mandatory: its standard recipients can't be removed.", { roles: lost });
+            }
+            if (!rows.some((row) => row.role === ROLES.OWNER && row.status === ACTIVE)) throw fail(409, "NO_ACTIVE_OWNER", "There is no active Owner; access can't be changed.");
+            if (!touched.length) return { changes: null };
+
+            await tx.$executeRawUnsafe(
+                `INSERT INTO "notification_type_setting" ("type_code", "enabled", "mandatory", "updated_by") VALUES ($1, true, $2::boolean, $3)
+                 ON CONFLICT ("type_code") DO UPDATE SET "enabled" = true, "mandatory" = EXCLUDED."mandatory", "updated_by" = EXCLUDED."updated_by", "updated_at" = CURRENT_TIMESTAMP`,
+                entry.typeCode, entry.mandatory, current.admin_id
+            );
+            await tx.$executeRawUnsafe(`DELETE FROM "notification_recipient_rule" WHERE "type_code" = $1 AND "kind" = 'ROLE'`, entry.typeCode);
+            for (const role of after) {
+                await tx.$executeRawUnsafe(
+                    `INSERT INTO "notification_recipient_rule" ("type_code", "kind", "subject", "effect", "created_by") VALUES ($1, 'ROLE', $2, 'INCLUDE', $3)`,
+                    entry.typeCode, role, current.admin_id
+                );
+            }
+            const changes = { typeCode: entry.typeCode, before, after, added, removed };
+            return { changes, audit: { target: { kind: "NOTIFICATION_TYPE", typeCode: entry.typeCode }, ...changes } };
+        });
+    } catch (error) {
+        if (error instanceof AccessConfigWriteError && error.code === "VERSION_ROW_MISSING") throw unavailable();
+        throw error;
+    }
+    return {
+        changed: outcome.changed,
+        settingsVersion: outcome.versionAfter,
+        ...(outcome.changed ? { changes: outcome.result.changes } : {}),
+    };
 }

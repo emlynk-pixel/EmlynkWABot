@@ -399,7 +399,8 @@ describe("isolation: only createApp.js and routes/auth.js use src/access; nothin
 
     // Phase 3: exactly these two files import src/access (shadow mode and /auth/me `permissions`); a third
     // importer fails. No file outside src/access names a new table or model (the SQL stays in src/access).
-    const ALLOWED_ACCESS_IMPORTERS = ["src/createApp.js", "src/routes/accessManagement.js", "src/routes/auth.js"];
+    // Phase 9: notificationService.js reads the notification recipient rules (src/access/notificationRecipientRules.js).
+    const ALLOWED_ACCESS_IMPORTERS = ["src/createApp.js", "src/routes/accessManagement.js", "src/routes/auth.js", "src/services/notificationService.js"];
     test("only src/createApp.js and src/routes/auth.js import src/access; no file under src/ (outside src/access) or api/ names a new table", () => {
         const files = [...sourceFiles(path.join(ROOT, "src")), ...sourceFiles(path.join(ROOT, "api"))]
             .filter((file) => !file.startsWith(path.join(ROOT, "src", "access") + path.sep));

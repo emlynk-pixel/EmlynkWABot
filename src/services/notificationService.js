@@ -15,9 +15,15 @@
 // Nothing here needs an environment variable or a service beyond the database: the Cloud Run sheet
 // worker and the submission worker use it as it is.
 //
+// Recipient roles (Phase 9): before users are resolved, the roles of a controllable type may be replaced by the
+// stored recipient rules (src/access/notificationRecipientRules.js). With no change ever saved (or no access tables)
+// every spec passes through untouched, so the rows written are exactly the code's.
+//
 // Reading is ALWAYS scoped to the caller (req.user.adminId, never a client-provided recipient): a
 // notification of another user is 404 exactly like one that does not exist.
 
+import { isRuleDrivenType } from "../access/notificationCatalog.js";
+import { applyRecipientRules } from "../access/notificationRecipientRules.js";
 import { isRecipientOf, resolveRecipients } from "./notificationRecipients.js";
 import { safePrismaErrorFields } from "../utils/safeLog.js";
 
@@ -72,8 +78,9 @@ async function insertRows(db, data) {
 //   jobId           open them; never part of the text. Absent: null.
 // Returns { created } (rows inserted; 0 when every recipient already had it). Never throws.
 export async function notifyAll(db, specs) {
-    const list = (specs ?? []).filter((spec) => spec && spec.type && spec.dedupeKey);
-    if (!list.length || !canNotify(db)) return { created: 0 };
+    const given = (specs ?? []).filter((spec) => spec && spec.type && spec.dedupeKey);
+    if (!given.length || !canNotify(db)) return { created: 0 };
+    const list = await withRecipientRules(db, given);
     try {
         const users = await resolveRecipients(db, {
             roles: list.flatMap((spec) => spec.roles ?? []),
@@ -95,6 +102,21 @@ export async function notifyAll(db, specs) {
         logWriteFailed(list, error);
         return { created: 0, failed: true };
     }
+}
+
+// The specs with the stored recipient rules applied. Never throws; inside a transaction the reads run under a
+// savepoint, so a failed read can't abort the caller's transaction.
+async function withRecipientRules(db, specs) {
+    if (!specs.some((spec) => isRuleDrivenType(spec.type))) return specs;
+    if (!isTransactionClient(db)) return applyRecipientRules(db, specs);
+    try {
+        await db.$executeRawUnsafe("SAVEPOINT notification_rules");
+    } catch {
+        return applyRecipientRules(db, specs, { unreadable: true });
+    }
+    const result = await applyRecipientRules(db, specs);
+    await db.$executeRawUnsafe("RELEASE SAVEPOINT notification_rules").catch(() => db.$executeRawUnsafe("ROLLBACK TO SAVEPOINT notification_rules").catch(() => {}));
+    return result;
 }
 
 export const notify = (db, spec) => notifyAll(db, [spec]);

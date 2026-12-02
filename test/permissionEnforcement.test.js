@@ -90,11 +90,11 @@ describe("flags: PERMISSIONS_ENFORCE and PERMISSIONS_ENFORCE_GROUPS", () => {
 // ---------------------------------------------------------------- registry
 
 describe("route-group registry", () => {
-    test("14 groups in the D8 order; every one of the 134 routes in exactly one group; no group empty; /auth/me in none", () => {
+    test("14 groups in the D8 order; every one of the 136 routes in exactly one group; no group empty; /auth/me in none", () => {
         assert.deepEqual(ROUTE_GROUP_IDS, ["reports", "audit_logs", "master_data", "notifications", "jobs", "settings", "users", "review", "candidate_work", "work_allocation", "overview", "visa", "candidate_documents", "candidates_core"]);
         assert.deepEqual(ROUTE_GROUPS.map((g) => g.order), ROUTE_GROUP_IDS.map((_, i) => i + 1));
         const keys = Object.keys(ADMIN_ROUTE_PERMISSIONS);
-        assert.equal(keys.length, 134);
+        assert.equal(keys.length, 136);
         const counts = Object.fromEntries(ROUTE_GROUP_IDS.map((id) => [id, 0]));
         for (const key of keys) {
             assert.equal(groupsMatching(key).length, 1, `${key}: ${groupsMatching(key).join(",") || "no group"}`);
