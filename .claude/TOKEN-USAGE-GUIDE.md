@@ -178,7 +178,9 @@ We added hooks so that nobody has to remember to run anything. See the next sect
 
 ## 5. Set up on your computer
 
-The script is in the repository. The hooks are **not**, because `.claude/settings.local.json` is ignored by git. Each person adds them once.
+On the branch `chore/claude-agent-setup`, both the script and the hooks are in the repository. The hooks are in [`settings.local.json`](settings.local.json), so on this branch you only need step 3.
+
+On another branch or in another project, do all three steps.
 
 1. Create or open `.claude/settings.local.json`.
 2. Add the `hooks` block below. If the file already has other settings, keep them and add only this key.

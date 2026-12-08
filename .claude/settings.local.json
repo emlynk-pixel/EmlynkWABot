@@ -1,0 +1,40 @@
+{
+  "enabledMcpjsonServers": [
+    "trello-emlynk"
+  ],
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/scripts/token-usage.mjs\" --log",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/scripts/token-usage.mjs\" --log",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/scripts/token-usage.mjs\" --log",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  }
+}
