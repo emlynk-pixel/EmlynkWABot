@@ -1,34 +1,18 @@
 # Token Usage Counter: Beginner Guide
 
-This guide explains how we count the tokens used by Claude Code (the main session and every agent) in this project, how we built the counter, and how to use it.
+Learn how to count the tokens that Claude Code uses (the main session and every agent), by **building the counter yourself from an empty file**.
 
-- Script: [`scripts/token-usage.mjs`](scripts/token-usage.mjs)
-- Needs: Node.js. No `npm install`.
-- It only reads Claude Code's files. It writes only to `.claude/token-history/`.
+- **Part A:** the ideas you need
+- **Part B:** build it, step by step
+- **Part C:** the full version that is already in this project
 
----
-
-## 1. Quick start
-
-Run these from the project root.
-
-While a task is running, open a **second terminal**:
-
-```bash
-node .claude/scripts/token-usage.mjs --watch
-```
-
-Press `Ctrl+C` to quit.
-
-After a task:
-
-```bash
-node .claude/scripts/token-usage.mjs
-```
+You need to know a little JavaScript. You do not need `npm install`.
 
 ---
 
-## 2. Words you need
+# Part A: The ideas
+
+## Words
 
 | Word | Meaning |
 |---|---|
@@ -40,9 +24,9 @@ node .claude/scripts/token-usage.mjs
 | **Transcript** | The file where Claude Code records a session. |
 | **Hook** | A command that Claude Code runs by itself when something happens. |
 
-The four kinds of token:
+## The four kinds of token
 
-| Column | Field in the transcript | Meaning |
+| Name | Field in the transcript | Meaning |
 |---|---|---|
 | Input | `input_tokens` | New text sent to the model |
 | Cache write | `cache_creation_input_tokens` | Text saved for reuse |
@@ -53,24 +37,22 @@ The four kinds of token:
 
 The total is a count of tokens, **not a price**. The four kinds are charged at different rates, and cache read is often the largest number.
 
----
+## Where the data is
 
-## 3. Where the data comes from
-
-Claude Code already saves everything it does on your computer:
+Claude Code already records everything on your computer. We only read it.
 
 ```text
 ~/.claude/projects/<project-folder>/
 ├── <sessionId>.jsonl              main session
 └── <sessionId>/
     └── subagents/
-        ├── agent-<id>.jsonl       one file per agent
-        └── agent-<id>.meta.json   agent type, description, finished or not
+        ├── agent-<id>.jsonl       one file for each agent
+        └── agent-<id>.meta.json   agent type and description
 ```
 
-`<project-folder>` is the project path with every character that is not a letter or digit replaced by `-`.
+`~` is your home folder (on Windows, `C:\Users\<you>`). `<project-folder>` is the project path with every character that is not a letter or digit replaced by `-`.
 
-A `.jsonl` file has one JSON object per line. A model reply looks like this (shortened, with made-up numbers):
+A `.jsonl` file has one JSON object on each line. A reply from the model looks like this (shortened, made-up numbers):
 
 ```json
 {
@@ -78,7 +60,6 @@ A `.jsonl` file has one JSON object per line. A model reply looks like this (sho
   "timestamp": "2026-01-01T10:00:00.000Z",
   "message": {
     "id": "msg_example",
-    "model": "claude-example",
     "usage": {
       "input_tokens": 12,
       "cache_creation_input_tokens": 3400,
@@ -89,27 +70,95 @@ A `.jsonl` file has one JSON object per line. A model reply looks like this (sho
 }
 ```
 
-So we do not estimate anything. We add up the `usage` numbers that are already there.
+So we do not estimate anything. We add up the `usage` numbers.
 
 ---
 
-## 4. How we built it
+# Part B: Build it yourself
 
-### Step 1: Find the files
+## Step 0: Prepare
 
-The script works out the project root from its own location (two folders up), turns that path into the folder name above, and lists the sessions. By default it takes the most recently changed one.
+1. Install **Node.js 20 or newer**. Check with `node --version`.
+2. Open your project in VS Code and use Claude Code in it at least once, so that a transcript exists.
+3. Create the folder `.claude/scripts/` in your project.
+4. Create an empty file `.claude/scripts/my-token-usage.mjs`.
 
-### Step 2: Read the lines
+In each step, **add the code to the bottom of that file**. Some steps give a *test line*: add it, run the file, then **delete the test line** before the next step.
 
-Each line is parsed as JSON. A broken line is skipped and reported, so one bad line does not stop the report.
+To run the file, from the project root:
 
-For the live view, the script remembers how far it has read and reads **only the new bytes**. A half-written last line is kept and tried again on the next refresh.
+```bash
+node .claude/scripts/my-token-usage.mjs
+```
 
-### Step 3: Count each request once
+## Step 1: Find the latest session
 
-This is the most important rule. One request can appear on **several lines** (one per block of the reply), and each line carries usage numbers. Adding every line would count the same tokens many times.
+```js
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-So the lines are merged by `message.id`, keeping the **highest** value of each field.
+// This file is in <project>/.claude/scripts/, so the project is two folders up.
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '..', '..');
+
+// Claude Code names the folder after the project path: other characters become "-".
+const wanted = root.replace(/[^A-Za-z0-9]/g, '-').toLowerCase();
+const base = path.join(os.homedir(), '.claude', 'projects');
+const found = fs.readdirSync(base).find((name) => name.toLowerCase() === wanted);
+if (!found) {
+  console.log('No transcripts found for', root);
+  process.exit(0);
+}
+const projectDir = path.join(base, found);
+
+// The newest .jsonl file is the latest session.
+function latestSession() {
+  return fs.readdirSync(projectDir)
+    .filter((f) => f.endsWith('.jsonl'))
+    .map((f) => path.join(projectDir, f))
+    .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0];
+}
+```
+
+Test line:
+
+```js
+console.log('Latest session:', latestSession());
+```
+
+**You should see** the path of a `.jsonl` file.
+
+## Step 2: Read the lines
+
+```js
+// A .jsonl file has one JSON object on each line.
+function readLines(file) {
+  const entries = [];
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      entries.push(JSON.parse(line));
+    } catch {
+      // A half-written line: skip it.
+    }
+  }
+  return entries;
+}
+```
+
+Test line:
+
+```js
+console.log('Lines in it:', readLines(latestSession()).length);
+```
+
+**You should see** the number of lines. The `try` is needed because Claude Code may be in the middle of writing the last line.
+
+## Step 3: Count the tokens, once for each request
+
+This is the most important step. One request can appear on **several lines**, and each line carries usage numbers. If you add every line, you count the same tokens many times.
 
 ```text
 line 1  msg_A  output 20     ┐
@@ -117,109 +166,204 @@ line 2  msg_A  output 150    ├─>  msg_A counted once: output 600
 line 3  msg_A  output 600    ┘
 ```
 
-### Step 4: Connect agents to prompts
+So we group lines by `message.id` and keep the **highest** value of each field.
 
-1. A **prompt** starts at a message typed by a person.
-2. When Claude starts an agent, the transcript records an `Agent` (or `Task`) tool call with an id.
-3. The agent's `meta.json` holds the same id, which links the agent to its parent.
-4. Everything from one prompt to the next belongs to that prompt, including agents and the agents they start, even if one finishes later.
+```js
+const FIELDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'];
 
-```text
-Prompt 1
-├── main session
-├── agent A
-│   └── agent C   (started by A)
-└── agent B
-Prompt total = main + A + B + C
+// One request can be on several lines, so we keep one record for each message id.
+function requestsOf(entries) {
+  const byId = new Map();
+  for (const e of entries) {
+    const usage = e.message?.usage;
+    if (e.type !== 'assistant' || !usage) continue;
+    const r = byId.get(e.message.id) ?? { time: e.timestamp };
+    for (const f of FIELDS) r[f] = Math.max(r[f] ?? 0, usage[f] ?? 0);
+    byId.set(e.message.id, r);
+  }
+  return [...byId.values()];
+}
+
+// Adds up a list of requests.
+function sum(requests) {
+  const s = { requests: requests.length, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, total: 0 };
+  for (const r of requests) {
+    s.input += r.input_tokens;
+    s.cacheWrite += r.cache_creation_input_tokens;
+    s.cacheRead += r.cache_read_input_tokens;
+    s.output += r.output_tokens;
+  }
+  s.total = s.input + s.cacheWrite + s.cacheRead + s.output;
+  return s;
+}
 ```
 
-### Step 5: Be honest about missing data
+Test line:
 
-| You see | Meaning |
-|---|---|
-| `n/a` | No data. It is never shown as `0`. |
-| `123*` | Some usage fields were missing, so the real number may be higher. |
-| `Data problems` | A list of what could not be read. |
+```js
+console.table([sum(requestsOf(readLines(latestSession())))]);
+```
 
-### Step 6: Show it live
+**You should see** a table with the tokens of the main session.
 
-`--watch` redraws a table every 3 seconds, or sooner when a file changes. It follows the session that was active last.
+## Step 4: Add the agents
 
-| Status | Meaning |
-|---|---|
-| `running` | Not finished, and its file changed in the last 90 seconds |
-| `done` | Finished |
-| `failed` / `killed` | Claude Code reported that result |
-| `unknown` | Cannot be told for sure |
+Each agent has its own transcript, so we can reuse `readLines` and `requestsOf`.
 
-### Step 7: Save a history
+```js
+// Agents are saved in <sessionId>/subagents/ next to the session file.
+function agentsOf(sessionFile) {
+  const dir = path.join(sessionFile.replace(/\.jsonl$/, ''), 'subagents');
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir, { recursive: true })
+    .filter((f) => f.endsWith('.jsonl') && path.basename(f).startsWith('agent-'))
+    .map((f) => {
+      const file = path.join(dir, f);
+      const entries = readLines(file);
+      let type = 'unknown';
+      try {
+        type = JSON.parse(fs.readFileSync(file.replace(/\.jsonl$/, '.meta.json'), 'utf8')).agentType ?? type;
+      } catch {
+        // No meta file yet.
+      }
+      return { name: type, start: entries[0]?.timestamp, requests: requestsOf(entries) };
+    });
+}
+```
 
-Results are saved in `.claude/token-history/`, so you still have them if the transcripts are removed.
+Test line:
 
-| File | Content |
-|---|---|
-| `token-usage.log` | One JSON line per prompt |
-| `YYYY-MM.md` | Readable tables for one month |
-| `token-usage-report.md` | Summary made by `--view-log` |
-| `token-usage-errors.log` | Errors from hook runs |
+```js
+console.table(agentsOf(latestSession()).map((a) => ({ agent: a.name, ...sum(a.requests) })));
+```
 
-Safety rules in the code:
+**You should see** one row for each agent. If the latest session used no agents, the table is empty. That is correct.
 
-- A saved entry is updated, never duplicated, and never replaced by a smaller total.
-- A lock file stops two processes writing at the same time.
-- A file is written to a temporary copy first, then renamed over the old one.
-- Only a short title of each prompt is saved, with things that look like passwords, keys and email addresses masked. The full prompt is not saved. Masking is pattern based, so check these files before you share them.
+## Step 5: Show it prompt by prompt
 
-### Step 8: Log automatically
+A prompt runs from one typed message to the next. Whatever happens in that time belongs to it.
 
-We added hooks so that nobody has to remember to run anything. See the next section.
+```js
+// A prompt is a message that a person typed (not a tool result or a system message).
+function promptsOf(entries) {
+  const prompts = [];
+  for (const e of entries) {
+    if (e.type !== 'user' || e.isMeta || e.isSidechain || e.toolUseResult) continue;
+    const c = e.message?.content;
+    const text = typeof c === 'string' ? c : c?.find((b) => b.type === 'text')?.text;
+    if (!text) continue;
+    const typed = e.origin ? e.origin.kind === 'human' : !text.startsWith('<');
+    if (typed) prompts.push({ start: e.timestamp, title: text.replace(/\s+/g, ' ').slice(0, 60) });
+  }
+  return prompts;
+}
 
----
+// Puts the main session and the agents under the prompt that was active at that time.
+function report(sessionFile) {
+  const entries = readLines(sessionFile);
+  const main = requestsOf(entries);
+  const agents = agentsOf(sessionFile);
+  const prompts = promptsOf(entries);
 
-## 5. Set up on your computer
+  return prompts.map((p, i) => {
+    const end = prompts[i + 1]?.start ?? '9999';
+    const inside = (time) => time >= p.start && time < end;
+    const mainHere = main.filter((r) => inside(r.time));
+    const agentsHere = agents.filter((a) => inside(a.start));
+    return {
+      number: i + 1,
+      start: p.start,
+      title: p.title,
+      rows: [
+        { who: 'main session', ...sum(mainHere) },
+        ...agentsHere.map((a) => ({ who: a.name, ...sum(a.requests) })),
+        { who: 'TOTAL', ...sum([...mainHere, ...agentsHere.flatMap((a) => a.requests)]) },
+      ],
+    };
+  });
+}
 
-On the branch `chore/claude-agent-setup`, both the script and the hooks are in the repository. The hooks are in [`settings.local.json`](settings.local.json), so on this branch you only need step 3.
+function show(prompts) {
+  for (const p of prompts) {
+    console.log(`\nPrompt ${p.number}: ${p.title}`);
+    console.table(p.rows);
+  }
+}
+```
 
-On another branch or in another project, do all three steps.
+Test line:
 
-1. Create or open `.claude/settings.local.json`.
-2. Add the `hooks` block below. If the file already has other settings, keep them and add only this key.
+```js
+show(report(latestSession()));
+```
+
+**You should see** a table for each prompt: the main session, its agents and a total.
+
+## Step 6: Add a live view
+
+```js
+if (process.argv.includes('--watch')) {
+  // Live view: show the newest prompt again every 3 seconds.
+  const draw = () => {
+    console.clear();
+    show(report(latestSession()).slice(-1));
+    console.log('Ctrl+C to quit');
+  };
+  draw();
+  setInterval(draw, 3000);
+} else if (!process.argv.includes('--log')) {
+  show(report(latestSession()));
+}
+```
+
+No test line is needed from here on. Open a **second terminal** while Claude works:
+
+```bash
+node .claude/scripts/my-token-usage.mjs --watch
+```
+
+## Step 7: Save the numbers automatically
+
+A **hook** makes Claude Code run our script by itself. Add this to the bottom of the file:
+
+```js
+// Hook mode: Claude Code sends JSON on stdin that contains transcript_path.
+if (process.argv.includes('--log')) {
+  try {
+    const sessionFile = JSON.parse(fs.readFileSync(0, 'utf8')).transcript_path;
+    const dir = path.join(here, '..', 'token-history');
+    const logFile = path.join(dir, 'my-token-usage.log');
+    fs.mkdirSync(dir, { recursive: true });
+
+    // One line for each prompt. A newer result replaces the old line.
+    const saved = new Map();
+    if (fs.existsSync(logFile)) {
+      for (const row of readLines(logFile)) saved.set(row.key, row);
+    }
+    for (const p of report(sessionFile)) {
+      const key = `${path.basename(sessionFile, '.jsonl')}|${p.start}`;
+      saved.set(key, { key, prompt: p.number, start: p.start, rows: p.rows }); // no prompt text
+    }
+    fs.writeFileSync(logFile, [...saved.values()].map((row) => JSON.stringify(row)).join('\n') + '\n');
+  } catch {
+    // A hook must never block Claude Code, so errors are ignored here.
+  }
+}
+```
+
+Then create or open `.claude/settings.local.json` and add:
 
 ```json
 {
   "hooks": {
     "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/scripts/token-usage.mjs\" --log",
-            "timeout": 20
-          }
-        ]
-      }
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/scripts/my-token-usage.mjs\" --log", "timeout": 20 }] }
     ],
     "SubagentStop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/scripts/token-usage.mjs\" --log",
-            "timeout": 20
-          }
-        ]
-      }
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/scripts/my-token-usage.mjs\" --log", "timeout": 20 }] }
     ],
     "SessionEnd": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/scripts/token-usage.mjs\" --log",
-            "timeout": 20
-          }
-        ]
-      }
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.claude/scripts/my-token-usage.mjs\" --log", "timeout": 20 }] }
     ]
   }
 }
@@ -231,19 +375,34 @@ On another branch or in another project, do all three steps.
 | `SubagentStop` | An agent finishes |
 | `SessionEnd` | The session closes |
 
-The command uses shell syntax (`${...:-.}`). On Windows, have Git Bash installed.
+- If the file already has settings, keep them and add only the `hooks` key. If it already has these hooks, add one more item to each list.
+- The command uses shell syntax (`${...:-.}`). On Windows, have Git Bash installed.
+- Restart Claude Code if the hooks do not start.
+- Keep the saved numbers out of git: add `.claude/token-history/` to `.git/info/exclude`.
 
-`--log` prints nothing and always exits successfully, so it cannot block Claude Code. If logging does not work, look in `token-usage-errors.log`.
+**You should see** `.claude/token-history/my-token-usage.log` after Claude's next reply.
 
-3. Keep the history out of git by adding this line to `.git/info/exclude`:
+You now have a working token counter.
 
-```text
-.claude/token-history/
-```
+## What this small version does not do
+
+It is kept short so that you can read it. The full version also:
+
+| Topic | Small version | Full version |
+|---|---|---|
+| Which prompt an agent belongs to | By start time | By the id of the call that started it, including agents started by agents |
+| Missing data | Counted as `0` | Shown as `n/a` or `*`, and listed |
+| Live view | Reads the whole file each time | Reads only new lines, shows agent status |
+| Saving | Rewrites the file | Lock file, safe replace, never shrinks an entry |
+| Privacy | Prints the start of each prompt | Masks keys and email addresses |
 
 ---
 
-## 6. All commands
+# Part C: The full version in this project
+
+The script is [`scripts/token-usage.mjs`](scripts/token-usage.mjs). On the branch `chore/claude-agent-setup`, its hooks are already in [`settings.local.json`](settings.local.json). On another branch or project, copy the script and add the hooks from step 7, using `token-usage.mjs` as the file name.
+
+## Commands
 
 Each starts with `node .claude/scripts/token-usage.mjs`.
 
@@ -251,52 +410,42 @@ Each starts with `node .claude/scripts/token-usage.mjs`.
 |---|---|
 | *(none)* | Text report of the latest session |
 | `--session <id or start of id>` | Report for a chosen session |
-| `--watch` | Live view. Also saves finished prompts to the history. |
+| `--watch` | Live view. Also saves finished prompts. |
 | `--watch --interval 1` | Refresh every second (allowed: 1 to 120) |
 | `--csv` | CSV output, for a spreadsheet |
 | `--save-md` | Save every prompt of the session to the history |
-| `--view-log` | Build `token-usage-report.md` from the log |
+| `--view-log` | Build a summary report from the log |
 | `--log` | Used by the hooks |
 | `--log --transcript <file>` | Log one transcript by hand |
 | `--project-dir <dir>` | Read transcripts from another folder |
 | `--help` | Show the options |
 
-To save the CSV to a file:
+## Files it writes, in `.claude/token-history/`
 
-```bash
-node .claude/scripts/token-usage.mjs --csv > usage.csv
-```
+| File | Content |
+|---|---|
+| `token-usage.log` | One JSON line for each prompt |
+| `YYYY-MM.md` | Readable tables for one month |
+| `token-usage-report.md` | Summary made by `--view-log` |
+| `token-usage-errors.log` | Errors from hook runs |
 
----
+Check these files before you share them. Masking of secrets is pattern based.
 
-## 7. Reading the report
+## Reading the report
 
-- Each prompt shows the main session, each agent, and a **prompt total**.
-- At the end are totals per agent type, totals per model, and a grand total.
-- `harness-reported totalTokens` is a figure Claude Code stores for an agent. It is not a sum of requests, so it **differs** from our totals. This is expected.
+- `n/a` means no data. `123*` means some data was missing, so the real number may be higher.
+- Agent status is `running`, `done`, `failed`, `killed` or `unknown`.
+- `harness-reported totalTokens` is a figure Claude Code stores for an agent. It is not a sum of requests, so it differs from our totals. This is expected.
 - The text report shows times in **UTC**. The history files use **local** time.
 
----
-
-## 8. Common problems
+## Common problems
 
 | Problem | What to do |
 |---|---|
-| `No transcript folder for this project` | Run the script that is inside the project you used Claude Code in, or pass `--project-dir`. |
-| `Cannot read ... token-usage.log` with `--view-log` | Nothing is logged yet. Run `--save-md` first. |
+| No transcript folder found | Run the script that is inside the project you used Claude Code in. |
+| `--view-log` cannot read the log | Nothing is logged yet. Run `--save-md` first. |
 | Boxes look broken in `--watch` | Set `TOKEN_WATCH_ASCII=1`. |
-| You do not want colours | Set `NO_COLOR=1`. |
-| Hooks do not log | Check section 5, then `token-usage-errors.log`. |
-| The newest numbers look low | The session is still running. Its last requests may not be written yet. |
+| Hooks do not log | Check step 7, then `token-usage-errors.log`. |
+| The newest numbers look low | The session is still running. |
 
-The transcript format belongs to Claude Code and can change in a new version. If numbers become `n/a` after an update, check the field names used in the script.
-
----
-
-## 9. How it grew
-
-| Commit | Added |
-|---|---|
-| `fdaa99e` | The counter and the live view |
-| `b2eea93` | Boxed layout and Markdown history |
-| `3497965` | `token-usage.log`, hooks and `--view-log` |
+The transcript format belongs to Claude Code and can change in a new version. If the numbers become zero or `n/a` after an update, check the field names in the script.
