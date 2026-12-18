@@ -363,3 +363,18 @@ describe("Need Attention page", () => {
         expect(dialog).toHaveTextContent("The follow-up is removed from Need Attention permanently. The original call log, the candidate and their documents are kept.");
     });
 });
+
+describe("Need Attention: WhatsApp calls", () => {
+    const whatsapp = (id: string, outcome: "ANSWERED" | "NO_ANSWER" | "NOT_RECORDED", note = "") =>
+        item(id, note, { callLog: { callLogId: `call-${id}`, note, outcome, channel: "WHATSAPP", calledAt: "2026-10-01T11:15:00.000Z", adminName: "Dee Desk" } });
+
+    test("says what each call was, with the note of an answered one", async () => {
+        signedInBackend(listRoute({ OPEN: { status: "OPEN", total: 3, truncated: false, groups: [{ ...SAMAN, followUps: [whatsapp("w-1", "ANSWERED", "Will come Monday"), whatsapp("w-2", "NO_ANSWER"), whatsapp("w-3", "NOT_RECORDED")] }] } }));
+        renderApp("/follow-ups");
+        const saman = await screen.findByText("WhatsApp call answered", {}, RENDER_STEP);
+        expect(saman).toBeInTheDocument();
+        expect(screen.getByText("Will come Monday")).toBeInTheDocument();
+        expect(screen.getByText("WhatsApp call - no answer")).toBeInTheDocument();
+        expect(screen.getByText("WhatsApp opened - call result not recorded")).toBeInTheDocument();
+    });
+});

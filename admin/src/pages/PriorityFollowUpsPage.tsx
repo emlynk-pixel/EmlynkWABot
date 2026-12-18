@@ -9,6 +9,7 @@ import { canDeleteFollowUps, canViewCandidates, canWorkFollowUps } from "../auth
 import { ActionDialog, DialogError, dangerSolidButton, secondaryButton } from "../components/Dialog";
 import { formatDate, formatDateTime, formatNumber, formatTime } from "../components/format";
 import { NoAnswerBadge } from "../components/candidate/NoAnswerBadge";
+import { WhatsAppCallSummary } from "../components/candidate/WhatsAppCallSummary";
 import { Icon } from "../components/Icon";
 import { Card, EmptyState, ErrorState, LoadingState } from "../components/States";
 
@@ -172,7 +173,9 @@ export function PriorityFollowUpsPage() {
                         The follow-up is removed from Need Attention permanently. The original call log, the candidate and their documents are kept.
                     </p>
                     <blockquote className="mt-3 rounded-lg border border-border bg-canvas px-3 py-2 text-body-sm text-ink-soft [overflow-wrap:anywhere]">
-                        {confirmDelete.callLog.note}
+                        {confirmDelete.callLog.channel === "WHATSAPP"
+                            ? <WhatsAppCallSummary outcome={confirmDelete.callLog.outcome} note={confirmDelete.callLog.note} />
+                            : confirmDelete.callLog.note}
                     </blockquote>
                     <DialogError message={deleteError} />
                     <div className="mt-4 flex justify-end gap-2">
@@ -258,7 +261,9 @@ function FollowUpRow({ item, canDelete, canComplete, busy, disabled, error, onCo
                 </p>
                 <FollowUpFlag open={open} />
             </div>
-            {item.callLog.outcome === "NO_ANSWER"
+            {item.callLog.channel === "WHATSAPP"
+                ? <WhatsAppCallSummary outcome={item.callLog.outcome} note={item.callLog.note} className={open ? "text-ink-soft" : "text-ink-muted"} />
+                : item.callLog.outcome === "NO_ANSWER"
                 ? <p className="mt-1.5"><NoAnswerBadge /></p>
                 : <p className={`mt-1 whitespace-pre-wrap break-words text-body-sm [overflow-wrap:anywhere] ${open ? "text-ink-soft" : "text-ink-muted"}`}>{item.callLog.note}</p>}
             <div className="mt-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">

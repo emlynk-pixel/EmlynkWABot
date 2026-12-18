@@ -35,7 +35,7 @@ import { MAX_NAME_ATTEMPTS, removeObject } from "./permanentStorageService.js";
 import { DOCUMENT_PROCESSING_STATUS_STORED, VERIFICATION_STATUS } from "./clientDocumentService.js";
 import { clientSearchWhere } from "./adminClientService.js";
 import { findUsersByWhatsappNumber } from "./userLookupService.js";
-import { openFollowUp } from "./callLogFollowUpService.js";
+import { isValidCallLogIdParam, openFollowUp } from "./callLogFollowUpService.js";
 import { notifyNeedAttention } from "./notificationEvents.js";
 import { candidateJobAssignments, displayJob } from "./jobAssignmentReader.js";
 import { deriveCandidateWorkflowStatus } from "./candidateWorkflowStatus.js";
@@ -407,6 +407,47 @@ export function parseCallLogBody(body, { now = new Date() } = {}) {
         errors.push({ field: "needsAttention", message: "must be true or false" });
     }
     return errors.length ? { errors } : { values: { note, calledAt, needsAttention: body.needsAttention === true, outcome } };
+}
+
+// Contact with WhatsApp. NOT_RECORDED is not in CALL_OUTCOME: the manual call
+// log route above must never accept it.
+export const CALL_CHANNEL = Object.freeze({ PHONE: "PHONE", WHATSAPP: "WHATSAPP" });
+export const CALL_NOT_RECORDED = "NOT_RECORDED";
+
+// The digits of a wa.me link, or null when the number can't be used. Only ever
+// the WhatsApp number, never the contact number.
+export const whatsappLinkNumber = (whatsappNumber) => canonicalPhoneNumber(whatsappNumber)?.slice(1) ?? null;
+
+// callLogId comes from the client, so a retry of the same click is the same
+// row. calledAt is sent only on a retry (when the click happened); a client
+// clock that runs ahead must not make the retry fail, so it is capped at now.
+export function parseWhatsAppCallBody(body, { now = new Date() } = {}) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return { errors: [{ field: "body", message: "must be a JSON object" }] };
+    }
+    const errors = [];
+    if (!isValidCallLogIdParam(body.callLogId)) errors.push({ field: "callLogId", message: "must be an ID" });
+    let calledAt = null;
+    if (body.calledAt !== undefined && body.calledAt !== null) {
+        const parsed = parseCallTime(body.calledAt);
+        if (!parsed || Number.isNaN(parsed.getTime())) errors.push({ field: "calledAt", message: "must be a date and time" });
+        else calledAt = new Date(Math.min(parsed.getTime(), now.getTime()));
+    }
+    return errors.length ? { errors } : { values: { callLogId: body.callLogId.toLowerCase(), calledAt } };
+}
+
+export function parseWhatsAppResultBody(body) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return { errors: [{ field: "body", message: "must be a JSON object" }] };
+    }
+    const errors = [];
+    if (!Object.values(CALL_OUTCOME).includes(body.result)) errors.push({ field: "result", message: `must be one of ${Object.values(CALL_OUTCOME).join(", ")}` });
+    const note = text(body, "note", errors, { max: CALL_NOTE_MAX_LENGTH }) ?? "";
+    if (note && body.result === CALL_OUTCOME.NO_ANSWER) errors.push({ field: "note", message: "is only allowed for an answered call" });
+    if (body.needsAttention !== undefined && body.needsAttention !== null && typeof body.needsAttention !== "boolean") {
+        errors.push({ field: "needsAttention", message: "must be true or false" });
+    }
+    return errors.length ? { errors } : { values: { outcome: body.result, note, needsAttention: body.needsAttention === true } };
 }
 
 // ---------------------------------------------------------------- reading
@@ -1937,13 +1978,13 @@ export async function removeCandidateDocument({ db, bucket, admin, passportId, d
 // when the call was made), so an old "passport not uploaded" call shows the
 // passport once it is on record. activity: the candidate's own history,
 // shown with the calls as Candidate History (candidateActivity, below).
-export async function listCallLogs({ db, passportId }) {
-    await requireCandidate(db, passportId);
+export async function listCallLogs({ db, passportId, viewerId = null }) {
+    const candidate = await requireCandidate(db, passportId);
     const [rows, documents, audits, stages, formResponse] = await Promise.all([
         db.candidateCallLog.findMany({
             where: { passportId },
             select: {
-                callLogId: true, note: true, callOutcome: true, createdDate: true, admin: { select: { name: true } },
+                callLogId: true, note: true, callOutcome: true, channel: true, adminId: true, createdDate: true, admin: { select: { name: true } },
                 followUps: { select: { followUpId: true, status: true, flaggedDate: true }, orderBy: [{ flaggedDate: "desc" }, { followUpId: "asc" }], take: 1 },
             },
             orderBy: [{ createdDate: "desc" }, { callLogId: "asc" }],
@@ -1984,6 +2025,9 @@ export async function listCallLogs({ db, passportId }) {
                 callLogId: row.callLogId,
                 note: row.note,
                 outcome: row.callOutcome ?? CALL_OUTCOME.ANSWERED,
+                channel: row.channel ?? CALL_CHANNEL.PHONE,
+                // The signed-in user's own call: only they record its result.
+                mine: viewerId !== null && row.adminId === viewerId,
                 calledAt: row.createdDate,
                 adminName: row.admin?.name ?? null,
                 followUp: followUp ? { followUpId: followUp.followUpId, status: followUp.status, flaggedAt: followUp.flaggedDate } : null,
@@ -1992,6 +2036,7 @@ export async function listCallLogs({ db, passportId }) {
         documentStatus: documentStatusOf(documents),
         activity,
         activityTruncated: truncated,
+        whatsappLinkNumber: whatsappLinkNumber(candidate.whatsappNumber),
     };
 }
 
@@ -2153,5 +2198,71 @@ export async function addCallLog({ db, admin, passportId, values }) {
     } else {
         await db.candidateCallLog.create({ data });
     }
-    return listCallLogs({ db, passportId });
+    return listCallLogs({ db, passportId, viewerId: admin.adminId });
+}
+
+// Saved when the chat is opened, before any result: the system can't detect the
+// call, and the user may never come back to say how it went.
+export async function startWhatsAppCall({ db, admin, passportId, values }) {
+    const candidate = await requireCandidate(db, passportId);
+    const { callLogId, calledAt } = values;
+    const saved = () => db.candidateCallLog.findUnique({ where: { callLogId }, select: { passportId: true, adminId: true, channel: true } });
+    const list = () => listCallLogs({ db, passportId, viewerId: admin.adminId });
+    const answerRepeat = (row) => {
+        if (row.passportId === passportId && row.adminId === admin.adminId && row.channel === CALL_CHANNEL.WHATSAPP) return list();
+        throw new CandidateError(409, "CALL_LOG_ID_IN_USE", "This call log ID is already in use.");
+    };
+
+    const existing = await saved();
+    if (existing) return answerRepeat(existing);
+    if (!whatsappLinkNumber(candidate.whatsappNumber)) {
+        throw new CandidateError(409, "NO_WHATSAPP_NUMBER", "This candidate has no valid WhatsApp number.");
+    }
+    try {
+        await db.candidateCallLog.create({
+            data: {
+                callLogId, passportId, adminId: admin.adminId, note: "",
+                channel: CALL_CHANNEL.WHATSAPP, callOutcome: CALL_NOT_RECORDED,
+                ...(calledAt ? { createdDate: calledAt } : {}),
+            },
+        });
+    } catch (error) {
+        // The same click sent twice at the same moment.
+        const row = error?.code === "P2002" ? await saved() : null;
+        if (!row) throw error;
+        return answerRepeat(row);
+    }
+    return list();
+}
+
+// Updates the call saved above: only the user's own, and only once.
+export async function recordWhatsAppResult({ db, admin, passportId, callLogId, values }) {
+    await requireCandidate(db, passportId);
+    const own = { callLogId, passportId, adminId: admin.adminId, channel: CALL_CHANNEL.WHATSAPP };
+    const record = () => db.$transaction(async (tx) => {
+        const { count } = await tx.candidateCallLog.updateMany({
+            where: { ...own, callOutcome: CALL_NOT_RECORDED },
+            data: { callOutcome: values.outcome, note: values.note },
+        });
+        if (count !== 1) {
+            const exists = await tx.candidateCallLog.findFirst({ where: own, select: { callLogId: true } });
+            if (!exists) throw new CandidateError(404, "CALL_LOG_NOT_FOUND", "Call log not found");
+            throw new CandidateError(409, "RESULT_ALREADY_RECORDED", "The result of this call is already recorded.");
+        }
+        if (!values.needsAttention) return null;
+        // Already flagged from the history: that follow-up stands.
+        const open = await tx.callLogFollowUp.findFirst({ where: { callLogId, status: "OPEN" }, select: { followUpId: true } });
+        return open ? null : openFollowUp(tx, { actor: admin, passportId, callLogId });
+    });
+    let followUp;
+    try {
+        followUp = await record();
+    } catch (error) {
+        // Flagged at the same moment: the transaction was rolled back, and now sees that follow-up.
+        if (error?.code !== "P2002") throw error;
+        followUp = await record();
+    }
+    // After the commit, best-effort (E2).
+    if (followUp) await notifyNeedAttention(db, { followUpId: followUp.followUpId, passportId, actorId: admin.adminId });
+    return listCallLogs({ db, passportId, viewerId: admin.adminId });
 }

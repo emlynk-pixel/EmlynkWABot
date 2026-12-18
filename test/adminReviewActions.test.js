@@ -576,6 +576,7 @@ describe("security and error handling", () => {
             "DELETE /temporary-documents/:temporaryId",
             "PATCH /agents/:agentId", // Agents and Client Management: ADMIN and JOB_HANDLER, audited (agentClientManagement.test.js)
             "PATCH /agents/:agentId/status",
+            "PATCH /candidates/:passportId/call-logs/:callLogId/whatsapp-result", // the result of the user's own WhatsApp call, once (callLogFollowUps.test.js)
             "PATCH /client-management/:clientId",
             "PATCH /client-management/:clientId/agent",
             "PATCH /client-management/:clientId/status",
@@ -586,6 +587,7 @@ describe("security and error handling", () => {
             "POST /candidates", // candidate management (ANALYST and above, see candidates.test.js)
             "POST /candidates/:passportId/call-logs",
             "POST /candidates/:passportId/call-logs/:callLogId/follow-up", // flag a call for follow-up, audited
+            "POST /candidates/:passportId/call-logs/whatsapp", // Contact with WhatsApp: the same roles as a manual call log (callLogFollowUps.test.js)
             "POST /candidates/:passportId/documents/:documentId/remove", // reason required, audited
             "POST /candidates/:passportId/documents/finalize", // JSON only: the file goes browser -> storage
             "POST /candidates/:passportId/documents/upload-target",

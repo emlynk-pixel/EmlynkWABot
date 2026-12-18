@@ -271,11 +271,16 @@ export type FollowUpStatus = "OPEN" | "COMPLETED";
 // calledAt: when the call took place; note: what the candidate said.
 // outcome: ANSWERED, or NO_ANSWER (the candidate did not pick up; no note).
 // followUp: the call's newest Priority Follow-Up (OPEN = needs attention).
-export type CallOutcome = "ANSWERED" | "NO_ANSWER";
+// channel WHATSAPP: saved when the chat was opened; NOT_RECORDED until its
+// result is given. mine: the signed-in user's own call.
+export type CallOutcome = "ANSWERED" | "NO_ANSWER" | "NOT_RECORDED";
+export type CallChannel = "PHONE" | "WHATSAPP";
 export type CallLogEntry = {
     callLogId: string;
     note: string;
     outcome?: CallOutcome;
+    channel?: CallChannel;
+    mine?: boolean;
     calledAt: string;
     adminName: string | null;
     followUp?: { followUpId: string; status: FollowUpStatus; flaggedAt: string } | null;
@@ -307,7 +312,7 @@ export type CandidateActivity = {
 
 // documentStatus: the candidate's documents now, not when a call was made.
 // activity: newest first, the latest 100 (activityTruncated: there is more).
-export type CallLogList = { items: CallLogEntry[]; documentStatus?: DocumentStatusEntry[]; activity?: CandidateActivity[]; activityTruncated?: boolean };
+export type CallLogList = { items: CallLogEntry[]; documentStatus?: DocumentStatusEntry[]; activity?: CandidateActivity[]; activityTruncated?: boolean; whatsappLinkNumber?: string | null };
 
 const base = (passportId: string) => `/api/admin/candidates/${encodeURIComponent(passportId)}`;
 
@@ -451,6 +456,16 @@ export function listCallLogs(token: string, passportId: string, signal?: AbortSi
 // outcome NO_ANSWER: record the attempt with no note.
 export function addCallLog(token: string, passportId: string, call: { note?: string; calledAt: string; needsAttention?: true; outcome?: "NO_ANSWER" }): Promise<CallLogList> {
     return apiRequest(`${base(passportId)}/call-logs`, { method: "POST", token, body: call });
+}
+
+// Saves a WhatsApp call as the chat is opened. callLogId is made here, so a
+// retry never creates a second one; calledAt is sent on a retry only.
+export function startWhatsAppCall(token: string, passportId: string, call: { callLogId: string; calledAt?: string }): Promise<CallLogList> {
+    return apiRequest(`${base(passportId)}/call-logs/whatsapp`, { method: "POST", token, body: call, keepalive: true });
+}
+
+export function recordWhatsAppResult(token: string, passportId: string, callLogId: string, result: { result: "ANSWERED" | "NO_ANSWER"; note?: string; needsAttention?: true }): Promise<CallLogList> {
+    return apiRequest(`${base(passportId)}/call-logs/${encodeURIComponent(callLogId)}/whatsapp-result`, { method: "PATCH", token, body: result });
 }
 
 // Marks a call as needing attention (Priority Follow-Ups). The call log

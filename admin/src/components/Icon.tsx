@@ -72,6 +72,16 @@ const ICONS = {
 
 export type IconName = keyof typeof ICONS;
 
+// Lucide has no brand logos, so the WhatsApp mark is drawn here in its style.
+export function WhatsAppIcon({ className = "size-4" }: { className?: string }) {
+    return (
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={`icon inline-block shrink-0 ${className}`}>
+            <path d="M3 21l1.65-3.8a9 9 0 1 1 3.4 2.9L3 21" />
+            <path d="M9 10a.5.5 0 0 0 1 0V9a.5.5 0 0 0-1 0v1a5 5 0 0 0 5 5h1a.5.5 0 0 0 0-1h-1a.5.5 0 0 0 0 1" />
+        </svg>
+    );
+}
+
 export function Icon({ name, className = "size-4" }: { name: IconName; className?: string }) {
     const Glyph = ICONS[name];
     return <Glyph aria-hidden="true" className={`icon inline-block shrink-0 ${name === "flag_fill" ? "fill-current" : ""} ${className}`} />;
