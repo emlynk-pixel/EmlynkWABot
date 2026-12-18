@@ -48,10 +48,12 @@ const CANDIDATE_FIELDS = {
     passportId: true, uniqueId: true, firstName: true, otherName: true, nic: true, job: true, jobExperience: true,
     whatsappNumber: true, passportIssueDate: true, passportExpiryDate: true,
 };
-// Stages and required documents, as the candidate page's stage rules read them.
+// Stages, required documents and the documents verification (Document submission is complete iff
+// verified), as the candidate page's stage rules read them.
 const PROGRESS_FIELDS = {
     stages: { select: { stage: true, completed: true, testResult: true } },
     documents: { where: { documentType: { in: REQUIRED_SUBMISSION_DOCUMENTS } }, select: { documentType: true, verificationStatus: true, documentVariant: true } },
+    verification: { select: { documentsVerifiedAt: true } },
 };
 
 // Document types in the report: the candidate document types (ONE SCAN),
@@ -94,6 +96,7 @@ const MISSING_LABELS = {
     "WhatsApp number": "WhatsApp number missing",
     "passport document": "Passport document missing",
     medical: "Medical missing",
+    "sl normal police report": "SL Normal police report missing",
     "sl verified police report": "SL Verified police report missing",
     "romania police report": "Romania police report missing",
     scans: "Scan missing",
@@ -102,7 +105,11 @@ const MISSING_LABELS = {
 // Why a stage is not complete, from the candidate's real data. Stages are
 // independent: an incomplete stage is never inferred from another one.
 function stageReasons(entry, row) {
-    if (entry.automatic) return entry.missing.map((item) => MISSING_LABELS[item] ?? `${item} missing`);
+    if (entry.automatic) {
+        const reasons = entry.missing.map((item) => MISSING_LABELS[item] ?? `${item} missing`);
+        // Document submission completes only when the documents are verified.
+        return entry.completion === "VERIFICATION" ? [...reasons, "Documents not verified"] : reasons;
+    }
     if (entry.stage === "TEST_DETAILS") {
         if (row?.testResult === "FAIL") return ["Test failed"];
         if (!row?.testResult) return ["No test result recorded"];

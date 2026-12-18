@@ -1,22 +1,25 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { canVerifyCandidate, useAuth } from "../../auth/AuthProvider";
+import { canVerifyCandidate, canVerifyDocuments, useAuth } from "../../auth/AuthProvider";
 import { ApiError } from "../../api/client";
 import {
     POLICE_REPORT_VARIANTS,
     STAGE_LABELS,
     TEST_RESULT_OPTIONS,
     activeJobsOf,
+    missingOf,
     setCandidateVerification,
     updateCandidate,
     updateCandidateStage,
     type CandidateDetails,
     type CandidateDetailsInput,
     type CandidateStageKey,
+    type StageCompletion,
     type StageState,
     type TestResult,
+    type UploadedCandidate,
     type VariantDocumentType,
 } from "../../api/candidates";
-import { documentTypeLabel } from "../format";
+import { canUseVisaSubmission } from "../../auth/roles";
 import { DatePicker } from "../DatePicker";
 import { Icon } from "../Icon";
 import { DialogError, primaryButton, secondaryButton } from "../Dialog";
@@ -24,6 +27,7 @@ import { CandidateFields, completionGaps, detailsFrom, Field, fieldControl, isSa
 import { DocumentRow, VIDEO_ACCEPT } from "./DocumentRow";
 import { exportDocumentSubmissionPdf } from "./exportPdf";
 import { FormChangesButtons, mergeRefreshed, useTakeConfirmed } from "./submittedChanges";
+import { useVisaSubmissionDownload } from "./VisaSubmissionDownload";
 
 type PanelProps = { details: CandidateDetails; canEdit: boolean; onChange: (details: CandidateDetails) => void };
 
@@ -105,6 +109,16 @@ export function visaLockReason(details: CandidateDetails): string | null {
     if (!hasActiveJob(details)) return "Assign the candidate to a Job before completing this stage.";
     return null;
 }
+// Why the signed Visa submission document can't be uploaded yet (the server's gate, shown up front from
+// the candidate's visaSubmissionUpload): each missing prerequisite (Candidate Details, Additional Details,
+// Document Submission verified), or null. The server checks again (409 VISA_PREREQUISITES_MISSING).
+export function visaUploadLockReason(details: CandidateDetails): string | null {
+    const gate = details.visaSubmissionUpload;
+    if (!gate || gate.ready) return null;
+    return gate.missing.length
+        ? `The signed document can't be uploaded yet: ${gate.missing.map((m) => m.message).join("; ")}.`
+        : "The signed document can't be uploaded yet.";
+}
 export const SCAN_LOCK_REASON = "Scans can be uploaded once the candidate is assigned to a Job.";
 
 // Test details and Job details complete themselves on the server when their required fields are filled
@@ -131,47 +145,147 @@ function AutoCompletionStatus({ stage, completed }: { stage: CandidateStageKey; 
     );
 }
 
-// "Verify details" / "Verify documents": an explicit manual action (ADMIN only) behind the Candidate
-// list Status. Saving or completing the stage never verifies it; the server also refuses to verify an incomplete stage.
+// Document Submission completes by verification only: verified, all five on record and waiting for it, or what is missing.
+function DocumentSubmissionStatus({ details, stage }: { details: CandidateDetails; stage: StageState }) {
+    const submission = details.documentSubmission;
+    if (stage.completed) {
+        return <p className="inline-flex items-center gap-1.5 text-body-sm text-verified"><Icon name="check" className="size-4" />Documents verified: Document submission is completed</p>;
+    }
+    if (submission?.ready) return <p className="text-body-sm text-ink-muted">All five required documents are on record. Document submission is completed when the documents are verified.</p>;
+    const missing = submission ? submission.missing.map((m) => m.label) : stage.missing;
+    return <p className="text-body-sm text-ink-muted">Missing: {missing.join(", ")}</p>;
+}
+
+// "Verify details" (ADMIN, OWNER) / "Verify documents" (ADMIN, OWNER, TEAM_LEAD, ANALYST on allocated candidates):
+// an explicit manual action behind the Candidate list Status. The buttons follow the candidate's `permissions`
+// (a convenience; the server checks every request). Saving or completing the stage never verifies it, and the server
+// also refuses to verify an incomplete stage. Document Submission completes ONLY by this verification, and any
+// change to a required document resets it.
 function VerifyBar({ details, kind, onChange }: { details: CandidateDetails; kind: "DETAILS" | "DOCUMENTS"; onChange: (details: CandidateDetails) => void }) {
     const { user, token } = useAuth();
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [missing, setMissing] = useState<{ key: string; label: string }[]>([]);
     const state = kind === "DETAILS" ? details.verification.details : details.verification.documents;
     const noun = kind === "DETAILS" ? "details" : "documents";
-    // Something to verify: the Candidate details stage is complete / at least one required document is on record.
-    const ready = kind === "DETAILS" ? Boolean(details.stages.find((s) => s.stage === "CANDIDATE_DETAILS")?.completed) : details.requiredDocuments.some((r) => r.included);
-    const canVerify = canVerifyCandidate(user);
+    const docs = kind === "DOCUMENTS";
+    // Something to verify: the Candidate details stage is complete / all five required documents are on record.
+    const ready = !docs
+        ? Boolean(details.stages.find((s) => s.stage === "CANDIDATE_DETAILS")?.completed)
+        : details.documentSubmission ? details.documentSubmission.ready : details.requiredDocuments.length > 0 && details.requiredDocuments.every((r) => r.included);
+    const missingDocuments = details.documentSubmission?.missing ?? details.requiredDocuments.filter((r) => !r.included).map((r) => ({ key: r.key, label: r.label }));
+    const permissions = details.permissions;
+    const canVerify = docs
+        ? (permissions ? permissions.verifyDocuments : canVerifyDocuments(user))
+        : (permissions ? permissions.verifyDetails : canVerifyCandidate(user));
     if (!state && !canVerify) return null;
     const change = async (verified: boolean) => {
         if (!token) return;
         setBusy(true);
         setError(null);
+        setMissing([]);
         try {
             onChange(await setCandidateVerification(token, details.candidate.passportId, kind, verified));
         } catch (caught) {
-            setError(message(caught));
+            if (caught instanceof ApiError && caught.code === "DOCUMENTS_MISSING") {
+                // A document was removed since this page was read: say which ones, from the server's own list.
+                const list = missingOf(caught);
+                setMissing(list);
+                setError(list.length ? "The documents could not be verified: required documents are missing." : caught.message);
+            } else {
+                setError(message(caught));
+            }
         } finally {
             setBusy(false);
         }
     };
+    const disabledReason = state ? undefined : !ready ? (docs ? "Add all five required documents first" : "Complete the details first") : undefined;
     return (
-        <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
-            <p className={`inline-flex items-center gap-1.5 text-body-sm ${state ? "text-verified" : "text-ink-muted"}`}>
-                {state && <Icon name="check" className="size-4" />}
-                {state ? `Verified${state.by ? ` by ${state.by}` : ""} on ${state.at.slice(0, 10)}` : `Not verified yet`}
-            </p>
-            {canVerify && (
-                <button type="button" disabled={busy || (!state && !ready)} title={!state && !ready ? (kind === "DETAILS" ? "Complete the details first" : "Add a required document first") : undefined} onClick={() => change(!state)} className={state ? secondaryButton : primaryButton}>
-                    {busy ? "Saving…" : state ? `Remove ${noun} verification` : `Verify ${noun}`}
-                </button>
+        <div className="mt-6 rounded-lg border border-border px-3 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className={`inline-flex items-center gap-1.5 text-body-sm ${state ? "text-verified" : "text-ink-muted"}`}>
+                    {state && <Icon name="check" className="size-4" />}
+                    {state ? `Verified${state.by ? ` by ${state.by}` : ""} on ${state.at.slice(0, 10)}` : `Not verified yet`}
+                </p>
+                {canVerify && (
+                    <button type="button" disabled={busy || (!state && !ready)} title={disabledReason} onClick={() => change(!state)} className={state ? secondaryButton : primaryButton}>
+                        {busy ? "Saving…" : state ? `Remove ${noun} verification` : `Verify ${noun}`}
+                    </button>
+                )}
+            </div>
+            {docs && canVerify && (
+                <>
+                    <p className="mt-2 text-label-sm text-ink-muted">
+                        Document submission is completed by verifying the documents, not automatically: uploading them is not enough.
+                        Changing, replacing or removing a required document resets the verification.
+                    </p>
+                    {!state && !ready && missingDocuments.length > 0 && (
+                        <div className="mt-2">
+                            <p className="text-label-sm text-ink-muted">Add these documents before verifying:</p>
+                            <ul aria-label="Documents still missing" className="mt-1 list-disc pl-5 text-label-sm text-ink">
+                                {missingDocuments.map((m) => <li key={m.key}>{m.label}</li>)}
+                            </ul>
+                        </div>
+                    )}
+                </>
             )}
             <DialogError message={error} />
+            {missing.length > 0 && (
+                <ul aria-label="Missing documents" className="mt-1 list-disc pl-5 text-label-sm text-ink">
+                    {missing.map((m) => <li key={m.key}>{m.label}</li>)}
+                </ul>
+            )}
         </div>
     );
 }
 
 const message = (caught: unknown) => (caught instanceof ApiError ? caught.message : "The changes could not be saved.");
+
+const VISA_SUBMISSION_READ_ONLY = "Only an Admin or Team Lead can upload or remove the visa submission document.";
+const rejectNonPdf = (file: File) => (file.type === "application/pdf" ? null : "Only PDF files can be uploaded as the visa submission document.");
+
+// The signed Visa submission document (PDF only) and the Download of the unsigned file to sign:
+// both for roles.ts VISA_SUBMISSION_ROLES only. Another candidate role sees the row read only.
+function VisaSubmissionDocument({ details, canEdit, onChange }: PanelProps) {
+    const { user } = useAuth();
+    const passportId = details.candidate.passportId;
+    // The server's permission for this candidate; the role list is the fallback (an older answer).
+    const allowed = details.permissions ? details.permissions.visaSubmission : canUseVisaSubmission(user);
+    const download = useVisaSubmissionDownload(passportId, { saveCopy: allowed });
+    const [completion, setCompletion] = useState<StageCompletion | null>(null);
+    const uploaded = ({ stageCompletion, ...next }: UploadedCandidate) => {
+        setCompletion(stageCompletion ?? null);
+        onChange(next);
+    };
+    return (
+        <>
+            <DocumentRow
+                passportId={passportId}
+                documentType="VISA_SUBMISSION"
+                label="Visa submission document"
+                description="Signed visa submission. Accepted format: PDF."
+                accept="application/pdf"
+                rejectFile={rejectNonPdf}
+                document={details.documents.VISA_SUBMISSION}
+                readOnly={!canEdit}
+                removable={allowed}
+                lockedReason={canEdit ? (allowed ? visaUploadLockReason(details) : VISA_SUBMISSION_READ_ONLY) : null}
+                actions={allowed ? download.button : undefined}
+                onUploaded={uploaded}
+            />
+            {allowed && download.panel}
+            {completion && (
+                completion.completed ? (
+                    <p role="status" className="mt-2 inline-flex items-center gap-1 text-label-sm text-verified"><Icon name="check" className="size-3.5" />Document saved. The Visa submission stage is now completed.</p>
+                ) : (
+                    <p role="status" className="mt-2 rounded-lg border border-review-border bg-review-bg px-3 py-2 text-label-sm text-review">
+                        Document saved, but the stage was not completed: {completion.reason ?? "its requirements are not met yet."}
+                    </p>
+                )
+            )}
+        </>
+    );
+}
 
 // Test details and Job details (completion follows their data) and the stages completed by an admin
 // (Visa submission, Visa approval): notes and completion. Test details also
@@ -249,13 +363,23 @@ export function NotesStage({ details, canEdit, onChange, stage }: PanelProps & {
 
     // Visa submission also takes its document. The upload row saves on its own
     // and sits outside the notes form (its remove dialog has a form of its own),
-    // like the uploads in Candidate details. Completion stays manual.
+    // like the uploads in Candidate details. Uploading the signed document can
+    // complete the stage on the server, and removing it reopens the stage; the
+    // manual completion below still works.
     if (stage === "VISA_SUBMISSION") {
         return (
             <div>
                 <PanelHeading title={STAGE_LABELS[stage]} />
                 <div className="mt-4">
-                    <DocumentRow passportId={details.candidate.passportId} documentType="VISA_SUBMISSION" label="Visa submission document" description="Accepted formats: PDF, JPG, PNG." document={details.documents.VISA_SUBMISSION} readOnly={!canEdit} onUploaded={onChange} />
+                    <VisaSubmissionDocument
+                        details={details}
+                        canEdit={canEdit}
+                        onChange={(next) => {
+                            // The server's completion replaces the checkbox's; typed notes stay.
+                            setCompleted(stageOf(next, stage).completed);
+                            onChange(next);
+                        }}
+                    />
                 </div>
                 <form onSubmit={submit}>{notesAndFooter}</form>
             </div>
@@ -452,15 +576,13 @@ function VariantDocumentGroup({ passportId, documentType, label, variants, detai
     );
 }
 
-// Stage 3: medical, police report, agreement and affidavit, the five-document
-// check, and the PDF export.
-// Each upload saves on its own, and the stage completes once all required
-// documents are in, so there is nothing else to save here.
+// Stage 3: medical, the three police reports (SL Normal, SL Verified, Romania) and the scans, the five-document
+// check, Verify documents, and the PDF export.
+// Each upload saves on its own. The stage completes only when the documents are verified (not by uploading).
 export function DocumentSubmissionStage({ details, canEdit, onChange }: PanelProps) {
     const saved = stageOf(details, "DOCUMENT_SUBMISSION");
     const [error, setError] = useState<string | null>(null);
     const passportId = details.candidate.passportId;
-    const total = details.requiredDocuments.length;
 
     const exportPdf = () => {
         setError(exportDocumentSubmissionPdf(details) ? null : "The browser blocked the export window. Allow pop-ups for this site and try again.");
@@ -480,9 +602,9 @@ export function DocumentSubmissionStage({ details, canEdit, onChange }: PanelPro
             <ul className="mt-4 flex flex-wrap items-center gap-2 border-b border-border pb-4" aria-label="Required documents">
                 <li className="text-label-sm text-ink-muted">Required checklist:</li>
                 {details.requiredDocuments.map((r) => (
-                    <li key={r.documentType} className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-label-sm ${r.included ? "border-verified-border bg-verified-bg text-verified" : "border-border text-ink-muted"}`}>
+                    <li key={r.key} className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-label-sm ${r.included ? "border-verified-border bg-verified-bg text-verified" : "border-border text-ink-muted"}`}>
                         {r.included && <Icon name="check" className="size-3.5" />}
-                        {documentTypeLabel(r.documentType)}
+                        {r.label}
                         <span className="sr-only">{r.included ? "included" : "missing"}</span>
                     </li>
                 ))}
@@ -490,11 +612,11 @@ export function DocumentSubmissionStage({ details, canEdit, onChange }: PanelPro
             <div className="mt-4 space-y-3">
                 <DocumentRow passportId={passportId} documentType="MEDICAL" label="Medical" required document={details.documents.MEDICAL} readOnly={!canEdit} onUploaded={onChange} />
                 <DocumentRow passportId={passportId} documentType="POLICE_SLIP" label="Police slip" document={details.documents.POLICE_SLIP} readOnly={!canEdit} onUploaded={onChange} />
-                <VariantDocumentGroup passportId={passportId} documentType="POLICE_REPORT" label="Police report" variants={POLICE_REPORT_VARIANTS} details={details} readOnly={!canEdit} onUploaded={onChange} required={true} requiredVariants={["SL_VERIFIED", "ROMANIA"]} />
+                <VariantDocumentGroup passportId={passportId} documentType="POLICE_REPORT" label="Police report" variants={POLICE_REPORT_VARIANTS} details={details} readOnly={!canEdit} onUploaded={onChange} required={true} requiredVariants={["SL_NORMAL", "SL_VERIFIED", "ROMANIA"]} />
                 <DocumentRow passportId={passportId} documentType="SCAN" label="Scans" required description="Combined scanned documents" title="Please ensure this file contains: Agreement, English Affidavit, Sinhala Affidavit" document={details.documents.SCAN} readOnly={!canEdit} lockedReason={canEdit && !hasActiveJob(details) ? SCAN_LOCK_REASON : null} onUploaded={onChange} />
             </div>
             <PanelFooter
-                status={<AutomaticStatus stage={saved} completedLabel={`All ${total} required documents are included`} />}
+                status={<DocumentSubmissionStatus details={details} stage={saved} />}
                 canEdit={canEdit}
                 busy={false}
                 dirty={false}

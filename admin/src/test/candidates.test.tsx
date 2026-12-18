@@ -4,7 +4,7 @@ import { describe, expect, test, vi } from "vitest";
 import { CANDIDATE_STAGES, type CandidateDetails, type CandidateList } from "../api/candidates";
 import { FIELD_HINTS, whatsappFromLocal, whatsappLocalPart } from "../components/candidate/CandidateFields";
 import { stepTones } from "../components/candidate/CandidateStepper";
-import { ADMIN, renderApp, signedInBackend, userWithRole, expectRedirectedHome } from "./helpers";
+import { ADMIN, REQUIRED_DOCUMENT_KEYS, documentSubmissionOf, renderApp, requiredDocuments, signedInBackend, userWithRole, expectRedirectedHome } from "./helpers";
 
 // Synthetic candidates only.
 const stages = (done: boolean[]) => CANDIDATE_STAGES.map((stage, i) => ({ stage, completed: done[i] }));
@@ -46,7 +46,8 @@ const DETAILS: CandidateDetails = {
         POLICE_REPORT: { byVariant: { SL_VERIFIED: null, ROMANIA: null, SL_NORMAL: null }, untyped: null },
     },
     jobAssignments: { current: null, history: [] },
-    requiredDocuments: (["PASSPORT", "MEDICAL", "POLICE_REPORT", "SCAN"] as const).map((documentType) => ({ documentType, included: documentType === "PASSPORT" })),
+    requiredDocuments: requiredDocuments(["MEDICAL"]),
+    documentSubmission: documentSubmissionOf(["MEDICAL"]),
 };
 
 // A signed-in user without candidate permissions: the retired VIEWER role
@@ -330,8 +331,8 @@ describe("Candidate deployment", () => {
         await userEvent.setup().click(within(stepper).getByRole("button", { name: /^5. Document submission/ }));
         expect(await screen.findByRole("heading", { name: "Document submission" })).toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Export PDF" })).toBeInTheDocument();
-        // Completed by the documents themselves: no checkbox, no Save.
-        expect(screen.getByText("Missing: medical, police report, scans")).toBeInTheDocument();
+        // Completed by verifying the documents (not by hand): no checkbox, no Save; the missing documents are named.
+        expect(screen.getByText("Missing: SL Normal Police Report, SL Verified Police Report, Romania Police Report, Scan")).toBeInTheDocument();
         expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "Save changes" })).not.toBeInTheDocument();
         for (const label of ["Medical", "Police report", "Scans"]) expect(screen.getAllByText(label).length).toBeGreaterThan(0);
@@ -497,7 +498,8 @@ describe("Candidate deployment", () => {
             ...DETAILS,
             verification,
             stages: DETAILS.stages.map((s) => (s.stage === stage ? { ...s, completed, missing: completed ? [] : s.missing } : s)),
-            requiredDocuments: DETAILS.requiredDocuments.map((r, i) => ({ ...r, included: completed && i === 0 })),
+            requiredDocuments: requiredDocuments(completed ? [...REQUIRED_DOCUMENT_KEYS] : []),
+            documentSubmission: documentSubmissionOf(completed ? [...REQUIRED_DOCUMENT_KEYS] : [], completed && Boolean(verification.documents)),
         });
 
         test("a manager can explicitly verify complete details; the request carries only the kind; the state then shows who and when", async () => {
@@ -521,7 +523,7 @@ describe("Candidate deployment", () => {
             expect(await screen.findByRole("button", { name: "Verify details" })).toBeDisabled();
         });
 
-        test("Verify documents sits on Document submission and is enabled once a required document is on record", async () => {
+        test("Verify documents sits on Document submission and is enabled once all five required documents are on record", async () => {
             const { calls } = signedInBackend({
                 "GET /api/admin/candidates/N0000002": { status: 200, body: withStage("DOCUMENT_SUBMISSION", true) },
                 "POST /api/admin/candidates/N0000002/verification": { status: 200, body: withStage("DOCUMENT_SUBMISSION", true, { details: null, documents: { at: "2026-10-20T10:00:00.000Z", by: "Test Admin" } }) },
@@ -2768,7 +2770,8 @@ describe("field hints", () => {
 describe("Visa submission document", () => {
     const visaFile = () => new File(["%PDF-1.4 visa"], "visa-form.pdf", { type: "application/pdf" });
 
-    test("the Visa submission stage has its own upload row; a candidate role uploads through the existing direct upload", async () => {
+    // Uploading it is for ADMIN / OWNER / TEAM_LEAD only, PDF only (visaSubmission.test.tsx covers the rest).
+    test("the Visa submission stage has its own upload row; a Team Lead uploads the signed PDF through the existing direct upload", async () => {
         const uploaded: CandidateDetails = {
             ...DETAILS,
             documents: { ...DETAILS.documents, VISA_SUBMISSION: { documentId: "doc-visa", originalFilename: "N0000002 - VISA_SUBMISSION.PDF", verificationStatus: "VERIFIED", variant: null, receivedDate: "2026-10-09T00:00:00.000Z" } },
@@ -2789,7 +2792,7 @@ describe("Visa submission document", () => {
         await vi.waitFor(() => expect(calls.some((c) => c.path.endsWith("/documents/finalize"))).toBe(true));
         expect(calls.find((c) => c.path.endsWith("/documents/upload-target"))!.body).toMatchObject({ type: "VISA_SUBMISSION", mimeType: "application/pdf" });
         expect(await within(row).findByText(/VISA_SUBMISSION\.PDF/)).toBeInTheDocument();
-        // Completion stays manual: the upload doesn't change it.
+        // No stageCompletion in this answer: the checkbox keeps the stage's saved state.
         expect((screen.getByRole("checkbox", { name: "Stage completed" }) as HTMLInputElement).checked).toBe(completedBefore);
     });
 

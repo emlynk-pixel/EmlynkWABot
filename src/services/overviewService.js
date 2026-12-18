@@ -22,11 +22,14 @@ import { notCompletedPlacementWhere } from "./candidateWorkflowStatus.js";
 export const OVERVIEW_VIEW = Object.freeze({ MINE: "mine", FULL: "full", SYSTEM: "system" });
 const REQUESTABLE_VIEWS = Object.freeze([OVERVIEW_VIEW.MINE, OVERVIEW_VIEW.FULL]);
 
-// The Police Report variants a candidate needs (candidateService.automaticStageMissing).
+// The Police Report variants the "Police reports yet to receive" figure counts. Unchanged by the Document
+// Submission rule (candidateService.DOCUMENT_SUBMISSION_REQUIREMENTS, which also requires SL_NORMAL): the
+// figure and its byVariant keys stay as they were.
 export const REQUIRED_POLICE_REPORT_VARIANTS = Object.freeze(["ROMANIA", "SL_VERIFIED"]);
 
-// Stages completed by an admin (the other two, CANDIDATE_DETAILS and DOCUMENT_SUBMISSION, are
-// derived from the record and never count as someone's action).
+// Stages completed by an admin on the stage form (the other two are not: CANDIDATE_DETAILS is derived
+// from the record, DOCUMENT_SUBMISSION completes by Verify documents, a candidate_verification row,
+// which noManualActionWhere counts as manual work through `verification`).
 const MANUAL_STAGES = Object.freeze(["TEST_DETAILS", "JOB_DETAILS", "VISA_SUBMISSION", "VISA_APPROVAL"]);
 
 // Matches no candidate: a passport ID is never empty.

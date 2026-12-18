@@ -95,7 +95,9 @@ const addDocument = (passportId, documentType, verificationStatus = "VERIFIED", 
         receivedDate: new Date(), processingStatus: "PROCESSED", verificationStatus,
     },
 });
-const REQUIRED = [["PASSPORT"], ["MEDICAL"], ["SCAN"], ["POLICE_REPORT", "SL_VERIFIED"], ["POLICE_REPORT", "ROMANIA"]];
+// The passport (Candidate details) and Document submission's five requirements (candidateService.js
+// DOCUMENT_SUBMISSION_REQUIREMENTS: Medical, Scan, and the SL Normal, SL Verified and Romania police reports).
+const REQUIRED = [["PASSPORT"], ["MEDICAL"], ["SCAN"], ["POLICE_REPORT", "SL_NORMAL"], ["POLICE_REPORT", "SL_VERIFIED"], ["POLICE_REPORT", "ROMANIA"]];
 const addAllDocuments = async (passportId = P, verificationStatus = "VERIFIED") => { for (const [type, variant] of REQUIRED) await addDocument(passportId, type, verificationStatus, variant ?? null); };
 // Everything the Candidate details stage needs (the passport document is added with the documents).
 const completeCandidateDetails = (passportId = P) => prisma.candidate.update({
@@ -543,13 +545,15 @@ describe("form submitted (STATUS-006, 007)", () => {
     });
 });
 
-describe("the manual verifications no longer move the Status; Documents Verified / Visa Document Ready follow the stages (STATUS-FIX-001 to 012)", () => {
+describe("Verify details does not move the Status; Verify documents completes Document submission, so Documents Verified / Visa Document Ready follow the stages (STATUS-FIX-001 to 012)", () => {
     const verify = (passportId, kind, verified = true, who = USERS.OWNER) => api(who, "POST", `/candidates/${passportId}/verification`, { kind, verified });
     const audit = (action) => prisma.auditLog.findMany({ where: { action }, orderBy: { createdDate: "asc" } });
-    // The documents Document submission needs, besides the passport: medical, scan, SL Verified and Romania police reports.
+    // The documents Document submission needs (the passport is not one): medical, scan, SL Normal, SL Verified and Romania police reports.
     const completeDocumentSubmission = async (passportId = P, verificationStatus = "VERIFIED") => {
         for (const [type, variant] of REQUIRED.slice(1)) await addDocument(passportId, type, verificationStatus, variant ?? null);
     };
+    // Moves the Verify documents time (documentSubmissionAt, the Documents vs Additional details tie-break).
+    const backdateDocumentsVerified = (at, passportId = P) => prisma.candidateVerification.update({ where: { passportId }, data: { documentsVerifiedAt: at } });
 
     test("STATUS-FIX-001 / 002: Candidate Details Verified follows the data (no manual verification), and only after a PASS and a Job", async () => {
         await completeCandidateDetails();
@@ -613,7 +617,8 @@ describe("the manual verifications no longer move the Status; Documents Verified
         await completeCandidateDetails(passportId);
         await addDocument(passportId, "PASSPORT");
         await submitForm(passportId);
-        await prisma.candidateAdditionalDetails.create({ data: { passportId, ...completeAdditionalDetailsData() } });
+        // Completed a minute ago, so a Verify documents afterwards is strictly later (the tie-break).
+        await prisma.candidateAdditionalDetails.create({ data: { passportId, ...completeAdditionalDetailsData(), updatedDate: new Date(Date.now() - 60_000) } });
     };
 
     test("STATUS-FIX-005 / 006: uploaded and OCR-accepted documents create no manual verification; Document submission complete alone is not a step", async () => {
@@ -627,12 +632,17 @@ describe("the manual verifications no longer move the Status; Documents Verified
         assert.equal((await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.verification.documents, null);
     });
 
-    test("STATUS-FIX-007: the explicit Verify documents action is audited and needs a document on record; it does not move the Status", async () => {
+    test("STATUS-FIX-007: the explicit Verify documents action is audited and needs every required document on record (any status); before step 4 it does not move the Status", async () => {
         const nothing = await verify(P, "DOCUMENTS");
         assert.deepEqual([nothing.status, nothing.body.code], [409, "DOCUMENTS_MISSING"]);
+        assert.deepEqual(nothing.body.missing.map((m) => m.key), ["MEDICAL", "SL_NORMAL_POLICE_REPORT", "SL_VERIFIED_POLICE_REPORT", "ROMANIA_POLICE_REPORT", "SCAN"]);
         await completeCandidateDetails();
         await addDocument(P, "PASSPORT", "VERIFIED");
         await addDocument(P, "MEDICAL", "REVIEW_REQUIRED");
+        const partial = await verify(P, "DOCUMENTS");
+        assert.deepEqual([partial.status, partial.body.missing.map((m) => m.key)], [409, ["SL_NORMAL_POLICE_REPORT", "SL_VERIFIED_POLICE_REPORT", "ROMANIA_POLICE_REPORT", "SCAN"]]);
+        assert.match(partial.body.message, /SL Normal Police Report, SL Verified Police Report, Romania Police Report, Scan/);
+        for (const [type, variant] of REQUIRED.slice(2)) await addDocument(P, type, "REVIEW_REQUIRED", variant ?? null);
         await verify(P, "DETAILS");
         const before = await statusOf();
         const response = await verify(P, "DOCUMENTS");
@@ -649,15 +659,18 @@ describe("the manual verifications no longer move the Status; Documents Verified
         assert.equal(other.status, 409);
     });
 
-    test("STATUS-FIX-008 / 009: Document submission completed after Additional details = Documents Verified; the Visa submission stage is not needed", async () => {
+    test("STATUS-FIX-008 / 009: Document submission completed (= verified) after Additional details = Documents Verified; uploads alone are not; the Visa submission stage is not needed", async () => {
         await throughStep4();
         await completeDocumentSubmission(P, "REVIEW_REQUIRED");
-        const stages = (await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.stages;
+        let stages = (await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.stages;
+        assert.equal(stages.find((s) => s.stage === "DOCUMENT_SUBMISSION").completed, false, "every document on record, not verified: not complete");
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "the documents on record alone do not complete Document submission");
+        assert.equal((await verify(P, "DOCUMENTS")).status, 200);
+        stages = (await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.stages;
         assert.equal(stages.find((s) => s.stage === "DOCUMENT_SUBMISSION").completed, true);
         assert.equal(stages.find((s) => s.stage === "VISA_SUBMISSION").completed, false, "Visa submission is not completed");
         assert.deepEqual(await statusOf(), { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" });
-        assert.equal(await prisma.candidateVerification.count({ where: { documentsVerifiedAt: { not: null } } }), 0, "no manual sign-off involved");
-        // A document missing again steps back down.
+        // A required document changing clears the verification (database trigger): it steps back down.
         await prisma.document.updateMany({ where: { passportId: P, documentType: "SCAN" }, data: { verificationStatus: "SUPERSEDED" } });
         assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED");
     });
@@ -665,6 +678,7 @@ describe("the manual verifications no longer move the Status; Documents Verified
     test("completing Visa submission = Visa Document Ready with Documents and Additional details, Visa Submitted with neither; Visa approval = Visa Approved; Departed is a recorded fact", async () => {
         await throughStep4(P);
         await completeDocumentSubmission(P, "REVIEW_REQUIRED");
+        assert.equal((await verify(P, "DOCUMENTS")).status, 200);
         await giveTestPassAndJob(prisma, Q, USERS.ADMIN.adminId); // the visa stages need a PASS and a Job
         assert.equal((await completeStage(P, "VISA_SUBMISSION")).status, 200);
         assert.deepEqual(await statusOf(), { code: "VISA_DOCUMENT_READY", label: "Visa Document Ready" });
@@ -712,6 +726,8 @@ describe("the manual verifications no longer move the Status; Documents Verified
     test("REAL-CASE: Job Assigned + Document submission complete, Candidate details incomplete = Documents Verified on the real data; Visa Document Ready without Candidate details", async () => {
         await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
         await addAllDocuments();
+        assert.equal(await code(), "JOB_ASSIGNED", "the documents on record, not verified");
+        assert.equal((await verify(P, "DOCUMENTS")).status, 200, "verifying needs the documents, not Candidate details");
         const stages = (await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.stages;
         assert.equal(stages.find((s) => s.stage === "CANDIDATE_DETAILS").completed, false, "Candidate details are incomplete");
         assert.equal(stages.find((s) => s.stage === "DOCUMENT_SUBMISSION").completed, true);
@@ -721,7 +737,7 @@ describe("the manual verifications no longer move the Status; Documents Verified
             code: "FORM_SUBMITTED", label: "Form Submitted",
             group: { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" }, subStatus: { code: "FORM_SUBMITTED", label: "Form Submitted" },
         });
-        await prisma.document.updateMany({ where: { passportId: P }, data: { createdDate: new Date(Date.now() - 60_000) } });
+        await backdateDocumentsVerified(new Date(Date.now() - 60_000));
         await prisma.candidateAdditionalDetails.create({ data: { passportId: P, ...completeAdditionalDetailsData() } });
         assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "Additional details completed last");
         assert.equal((await completeStage(P, "VISA_SUBMISSION")).status, 200);
@@ -736,6 +752,7 @@ describe("the manual verifications no longer move the Status; Documents Verified
         await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
         await completeCandidateDetails();
         await addAllDocuments();
+        assert.equal((await verify(P, "DOCUMENTS")).status, 200);
         await prisma.candidateAdditionalDetails.create({ data: { passportId: P, ...completeAdditionalDetailsData() } });
         assert.equal((await completeStage(P, "VISA_SUBMISSION")).status, 200);
         assert.deepEqual(await statusOf(), { code: "VISA_DOCUMENT_READY", label: "Visa Document Ready" });
@@ -767,6 +784,8 @@ describe("the manual verifications no longer move the Status; Documents Verified
         await prisma.candidateAdditionalDetails.update({ where: { passportId: P }, data: { ...completeAdditionalDetailsData(), updatedDate: new Date(Date.now() - 60_000) } });
         await step();
         await completeDocumentSubmission();
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "the documents on record, not yet verified");
+        assert.equal((await verify(P, "DOCUMENTS")).status, 200);
         await step();
         await completeStage(P, "VISA_SUBMISSION");
         await step();
@@ -788,7 +807,9 @@ describe("the manual verifications no longer move the Status; Documents Verified
         await prisma.candidateAdditionalDetails.create({ data: { passportId: P, nameAsInPassport: "NIMAL PERERA" } });
         assert.equal(await code(), "ADDITIONAL_DETAILS_COLLECTED");
         await completeDocumentSubmission();
-        await prisma.document.updateMany({ where: { passportId: P }, data: { createdDate: new Date(Date.now() - 60_000) } });
+        assert.equal(await code(), "ADDITIONAL_DETAILS_COLLECTED", "the documents on record, not yet verified");
+        assert.equal((await verify(P, "DOCUMENTS")).status, 200);
+        await backdateDocumentsVerified(new Date(Date.now() - 60_000));
         const collected = {
             code: "ADDITIONAL_DETAILS_COLLECTED", label: "Additional Details Collected",
             group: { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" }, subStatus: { code: "ADDITIONAL_DETAILS_COLLECTED", label: "Additional Details Collected" },
@@ -801,11 +822,11 @@ describe("the manual verifications no longer move the Status; Documents Verified
         assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "completed last");
         // Same time for both: Additional Details Verified.
         const { updatedDate } = await prisma.candidateAdditionalDetails.findUnique({ where: { passportId: P }, select: { updatedDate: true } });
-        await prisma.document.updateMany({ where: { passportId: P }, data: { createdDate: updatedDate } });
+        await backdateDocumentsVerified(updatedDate);
         assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "a tie");
         await completeStage(P, "VISA_SUBMISSION");
         assert.equal(await code(), "VISA_DOCUMENT_READY");
-        // Un-completing moves it back.
+        // Un-completing moves it back (a required document changing clears the verification).
         await prisma.document.updateMany({ where: { passportId: P, documentType: "MEDICAL" }, data: { verificationStatus: "SUPERSEDED" } });
         assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED");
         await api(USERS.ADMIN, "PUT", `/candidates/${P}/stages/VISA_SUBMISSION`, { completed: false });
@@ -820,7 +841,9 @@ describe("the manual verifications no longer move the Status; Documents Verified
         await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
         await completeCandidateDetails();
         await addAllDocuments();
-        await prisma.document.updateMany({ where: { passportId: P }, data: { createdDate: new Date(Date.now() - 60_000) } });
+        assert.equal(await code(), "CANDIDATE_DETAILS_VERIFIED", "the documents on record, not yet verified");
+        assert.equal((await verify(P, "DOCUMENTS")).status, 200);
+        await backdateDocumentsVerified(new Date(Date.now() - 60_000));
         assert.deepEqual(await statusOf(), { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" }, "Documents alone: plain");
         await submitForm();
         assert.deepEqual(await statusOf(), sub(docGroup, "FORM_SUBMITTED", "Form Submitted"));
@@ -835,7 +858,8 @@ describe("the manual verifications no longer move the Status; Documents Verified
         // Additional details incomplete again: back to the Documents Verified sub-status.
         await prisma.candidateAdditionalDetails.update({ where: { passportId: P }, data: { nameAsInPassport: null } });
         assert.deepEqual(await statusOf(), sub(docGroup, "ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
-        // Documents un-completed (a required document superseded): back to the Candidate Details Verified sub-status.
+        // Documents un-completed (a required document superseded clears the verification): back to the Candidate
+        // Details Verified sub-status.
         await prisma.document.updateMany({ where: { passportId: P, documentType: "SCAN" }, data: { verificationStatus: "SUPERSEDED" } });
         assert.deepEqual(await statusOf(), sub(cdvGroup, "ADDITIONAL_DETAILS_COLLECTED", "Additional Details Collected"));
         assert.deepEqual(await filtered("ADDITIONAL_DETAILS_COLLECTED"), [P]);
@@ -895,6 +919,7 @@ describe("a verification resets when the data it covers changes (VERIFY-RESET-00
     };
     const verifiedDocuments = async () => {
         await addDocument(P, "PASSPORT", "REVIEW_REQUIRED");
+        await completeDocumentSubmission();
         assert.equal((await verify(P, "DOCUMENTS")).status, 200);
         assert.equal(await cleared("DOCUMENTS"), false);
     };
@@ -997,11 +1022,12 @@ describe("a verification resets when the data it covers changes (VERIFY-RESET-00
 
     test("VERIFY-RESET-006: replacing or re-uploading a required document clears it (a new version, the old one superseded, a review approval)", async () => {
         await verifiedDocuments();
-        const first = await prisma.document.findFirst({ where: { passportId: P, documentType: "PASSPORT" } });
+        const first = await prisma.document.findFirst({ where: { passportId: P, documentType: "MEDICAL" } });
         await prisma.document.update({ where: { documentId: first.documentId }, data: { verificationStatus: "SUPERSEDED" } });
         assert.equal(await cleared("DOCUMENTS"), true, "the old document was superseded");
-        await verify(P, "DOCUMENTS").then((r) => assert.equal(r.status, 409), () => null);
-        await addDocument(P, "PASSPORT", "VERIFIED");
+        const refused = await verify(P, "DOCUMENTS");
+        assert.deepEqual([refused.status, refused.body.missing], [409, [{ key: "MEDICAL", label: "Medical" }]], "the medical is missing now");
+        await addDocument(P, "MEDICAL", "VERIFIED");
         await verify(P, "DOCUMENTS");
         assert.equal(await cleared("DOCUMENTS"), false);
         // A review approval: REVIEW_REQUIRED -> VERIFIED on a required document.
@@ -1036,6 +1062,7 @@ describe("a verification resets when the data it covers changes (VERIFY-RESET-00
     test("VERIFY-RESET-008: editing Candidate details does not reset Documents Verified (and details edits do not touch documents)", async () => {
         await addDocument(P, "PASSPORT");
         await completeCandidateDetails();
+        await completeDocumentSubmission();
         await verify(P, "DOCUMENTS");
         await verify(P, "DETAILS");
         await editDetails({ address: "Moved" });
@@ -1066,11 +1093,12 @@ describe("a verification resets when the data it covers changes (VERIFY-RESET-00
         assert.equal((await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.verification.documents, null);
     });
 
-    test("VERIFY-RESET-010: after a reset, ADMIN and OWNER can verify again; the others still cannot", async () => {
+    test("VERIFY-RESET-010: after a reset, ADMIN and OWNER can verify again; Registration Desk cannot; an Analyst only for an allocated candidate", async () => {
         await verifiedDocuments();
         await addDocument(P, "MEDICAL", "REVIEW_REQUIRED");
         assert.equal(await cleared("DOCUMENTS"), true);
-        for (const who of [USERS.ANALYST, USERS.DESK]) assert.equal((await verify(P, "DOCUMENTS", true, who)).status, 403);
+        assert.equal((await verify(P, "DOCUMENTS", true, USERS.DESK)).status, 403);
+        assert.equal((await verify(P, "DOCUMENTS", true, USERS.ANALYST)).status, 404, "not allocated to this Analyst: as if it did not exist");
         assert.equal((await verify(P, "DOCUMENTS", true, USERS.ADMIN)).status, 200);
         assert.equal(await cleared("DOCUMENTS"), false);
         assert.equal((await verification()).documentsVerifiedById, USERS.ADMIN.adminId);
@@ -1137,14 +1165,19 @@ describe("a verification resets when the data it covers changes (VERIFY-RESET-00
         assert.equal(await cleared("DETAILS"), false);
     });
 
-    test("VERIFY-RESET-013 / 014: after step 4, Document submission complete is Documents Verified whatever the sign-off; FAIL still overrides everything, resets included", async () => {
+    test("VERIFY-RESET-013 / 014: after step 4, Document submission complete is the documents verification; a reset steps back; FAIL still overrides everything, resets included", async () => {
         await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
         await submitForm();
         await prisma.candidateAdditionalDetails.create({ data: { passportId: P, ...completeAdditionalDetailsData() } });
         await verifiedDetails();
-        await verify(P, "DOCUMENTS");
         await completeDocumentSubmission();
-        assert.equal(await cleared("DOCUMENTS"), true, "four new required documents reset the sign-off");
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "every document on record, not verified");
+        await verify(P, "DOCUMENTS");
+        assert.equal(await code(), "DOCUMENTS_VERIFIED");
+        await addDocument(P, "SCAN", "REVIEW_REQUIRED");
+        assert.equal(await cleared("DOCUMENTS"), true, "a new required document resets the sign-off");
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED");
+        await verify(P, "DOCUMENTS");
         assert.equal(await code(), "DOCUMENTS_VERIFIED");
         await setResult(P, "FAIL");
         assert.equal(await code(), "STOPPED_WITH_TEST");
@@ -1233,72 +1266,80 @@ describe("final status: Departed, Visa Not Going, Cancelled, Rejected (candidate
     });
 });
 
-describe("Document submission needs the passport document (the compulsory document, REQUIRED_SUBMISSION_DOCUMENTS)", () => {
-    // Every other document Document submission needs: medical, scan, SL Verified and Romania police reports.
-    const addOtherDocuments = async (passportId = P) => { for (const [type, variant] of REQUIRED.slice(1)) await addDocument(passportId, type, "VERIFIED", variant ?? null); };
+describe("Document submission completes only by Verify documents; the passport is not one of its requirements", () => {
+    // Document submission's five requirements (no passport): medical, scan, SL Normal, SL Verified and Romania police reports.
+    const addSubmissionDocuments = async (passportId = P, verificationStatus = "VERIFIED") => { for (const [type, variant] of REQUIRED.slice(1)) await addDocument(passportId, type, verificationStatus, variant ?? null); };
+    const verify = (passportId = P, verified = true, who = USERS.OWNER) => api(who, "POST", `/candidates/${passportId}/verification`, { kind: "DOCUMENTS", verified });
     const documentStage = async (passportId = P) => (await api(USERS.ADMIN, "GET", `/candidates/${passportId}`)).body.stages.find((s) => s.stage === "DOCUMENT_SUBMISSION");
     const listedStage = async (passportId = P) => (await api(USERS.ADMIN, "GET", `/candidates?search=${passportId}`)).body.items[0].stages.find((s) => s.stage === "DOCUMENT_SUBMISSION").completed;
     const filtered = async (status) => (await api(USERS.ADMIN, "GET", `/candidates?workflowStatus=${status}`)).body.items.map((item) => item.passportId);
 
-    test("every other document on record but no passport: the stage is incomplete and says so, the list agrees, and the Status is not Documents Verified", async () => {
+    test("every requirement on record, not verified: the stage is incomplete with nothing missing, the list agrees, and the Status is not Documents Verified", async () => {
         await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
-        await addOtherDocuments();
+        await addSubmissionDocuments();
         const stage = await documentStage();
-        assert.deepEqual([stage.automatic, stage.completed, stage.missing], [true, false, ["passport document"]]);
+        assert.deepEqual([stage.automatic, stage.completion, stage.completed, stage.missing], [true, "VERIFICATION", false, []]);
         assert.equal(await listedStage(), false, "the list's stage agrees with the candidate page");
         assert.deepEqual(await statusOf(), { code: "JOB_ASSIGNED", label: "Job Assigned" });
         assert.deepEqual(await filtered("DOCUMENTS_VERIFIED"), []);
         const required = (await api(USERS.ADMIN, "GET", `/candidates/${P}`)).body.requiredDocuments;
-        assert.deepEqual(required.find((r) => r.documentType === "PASSPORT"), { documentType: "PASSPORT", included: false }, "the checklist shows the passport missing");
+        assert.equal(required.some((r) => r.documentType === "PASSPORT"), false, "the passport is not on the Document submission checklist");
     });
 
-    test("completing it by hand is refused, and nothing is stored", async () => {
+    test("completing it by hand is refused (it completes by verifying), and nothing is stored", async () => {
         await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
-        await addOtherDocuments();
+        await addSubmissionDocuments();
         const response = await completeStage(P, "DOCUMENT_SUBMISSION");
         assert.deepEqual([response.status, response.body.code], [409, "AUTOMATIC_STAGE"]);
+        assert.match(response.body.message, /Verify documents/);
         assert.equal(await prisma.candidateStage.count({ where: { passportId: P, stage: "DOCUMENT_SUBMISSION" } }), 0);
         assert.equal((await documentStage()).completed, false);
         assert.equal(await code(), "JOB_ASSIGNED");
     });
 
-    test("without the passport, Additional details and Visa submission complete do not make Visa Document Ready", async () => {
+    test("without a passport document, Verify documents completes the stage: Documents Verified, and Visa Document Ready with Additional details and Visa submission", async () => {
         await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
-        await addOtherDocuments();
-        await prisma.candidateAdditionalDetails.create({ data: { passportId: P, ...completeAdditionalDetailsData() } });
+        await addSubmissionDocuments();
+        await prisma.candidateAdditionalDetails.create({ data: { passportId: P, ...completeAdditionalDetailsData(), updatedDate: new Date(Date.now() - 60_000) } });
         assert.equal((await completeStage(P, "VISA_SUBMISSION")).status, 200);
-        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "Document submission does not count");
-        await addDocument(P, "PASSPORT");
-        assert.equal(await code(), "VISA_DOCUMENT_READY");
-    });
-
-    test("a superseded passport does not count; a current one (verified or waiting for review) completes the stage: Documents Verified", async () => {
-        await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
-        await addOtherDocuments();
-        await addDocument(P, "PASSPORT", "SUPERSEDED");
-        assert.deepEqual((await documentStage()).missing, ["passport document"]);
-        assert.equal(await code(), "JOB_ASSIGNED");
-
-        await addDocument(P, "PASSPORT", "REVIEW_REQUIRED");
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED", "the documents on record do not count until verified");
+        assert.equal((await verify()).status, 200);
         const stage = await documentStage();
         assert.deepEqual([stage.completed, stage.missing], [true, []]);
         assert.equal(await listedStage(), true);
-        assert.deepEqual(await statusOf(), { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" });
+        assert.equal(await code(), "VISA_DOCUMENT_READY");
+        await api(USERS.ADMIN, "PUT", `/candidates/${P}/stages/VISA_SUBMISSION`, { completed: false });
+        assert.deepEqual(await statusOf(), { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" }, "verified after Additional details");
         assert.deepEqual(await filtered("DOCUMENTS_VERIFIED"), [P]);
-        // The passport being removed again (superseded) steps back down.
-        await prisma.document.updateMany({ where: { passportId: P, documentType: "PASSPORT" }, data: { verificationStatus: "SUPERSEDED" } });
-        assert.equal(await code(), "JOB_ASSIGNED");
+        // Removing the verification steps back down.
+        assert.equal((await verify(P, false)).status, 200);
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED");
     });
 
-    test("a passport received last is when Document submission completed (the Documents vs Additional details tie-break)", async () => {
+    test("a superseded requirement does not count: verifying is refused with what is missing", async () => {
         await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
-        await addOtherDocuments();
-        const T0 = new Date(Date.now() - 120_000);
-        await prisma.document.updateMany({ where: { passportId: P }, data: { createdDate: T0 } });
+        for (const [type, variant] of REQUIRED.slice(1, -1)) await addDocument(P, type, "VERIFIED", variant ?? null);
+        await addDocument(P, "POLICE_REPORT", "SUPERSEDED", "ROMANIA");
+        assert.deepEqual((await documentStage()).missing, ["romania police report"]);
+        const refused = await verify();
+        assert.deepEqual([refused.status, refused.body.code, refused.body.missing.map((m) => m.key)], [409, "DOCUMENTS_MISSING", ["ROMANIA_POLICE_REPORT"]]);
+        assert.equal(await code(), "JOB_ASSIGNED");
+        await addDocument(P, "POLICE_REPORT", "REVIEW_REQUIRED", "ROMANIA");
+        assert.equal((await verify()).status, 200, "waiting for review counts");
+        assert.deepEqual(await statusOf(), { code: "DOCUMENTS_VERIFIED", label: "Documents Verified" });
+    });
+
+    test("the verification time is when Document submission completed (the Documents vs Additional details tie-break), not the documents' upload time", async () => {
+        await giveTestPassAndJob(prisma, P, USERS.ADMIN.adminId);
+        await addSubmissionDocuments();
         await prisma.candidateAdditionalDetails.create({ data: { passportId: P, ...completeAdditionalDetailsData() } });
         await pg.exec(`UPDATE "candidate_additional_details" SET "updated_date" = now() - interval '1 minute' WHERE "passport_id" = '${P}'`);
+        // Every document uploaded after Additional details, none verified: Additional Details Verified.
         assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED");
-        await addDocument(P, "PASSPORT");
-        assert.equal(await code(), "DOCUMENTS_VERIFIED", "the passport, after Additional details, completed Document submission last");
+        assert.equal((await verify()).status, 200);
+        assert.equal(await code(), "DOCUMENTS_VERIFIED", "verified after Additional details: completed last");
+        // A verification older than Additional details: Additional Details Verified, whatever the upload times.
+        await prisma.candidateVerification.update({ where: { passportId: P }, data: { documentsVerifiedAt: new Date(Date.now() - 120_000) } });
+        assert.equal(await code(), "ADDITIONAL_DETAILS_VERIFIED");
     });
 });

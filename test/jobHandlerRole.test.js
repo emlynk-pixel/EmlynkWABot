@@ -312,7 +312,7 @@ const ROUTES = [
     ["DELETE", `/temporary-documents/${NO_ID}`, T.ANALYSTS_UP, false], ["POST", `/documents/${NO_ID}/police-date`, T.ADMINS_ONLY, false],
     ["GET", "/candidates", T.CANDIDATE_STAFF, true], ["POST", "/candidates", T.REGISTRATION_STAFF, false],
     ["GET", `/candidates/${P}`, T.REGISTRATION_WORKFLOW, true], ["PUT", `/candidates/${P}`, T.REGISTRATION_WORKFLOW, false],
-    ["PUT", `/candidates/${P}/stages/VISA_APPROVAL`, T.CANDIDATE_STAFF, false], ["POST", `/candidates/${P}/verification`, T.ADMINS_ONLY, false],
+    ["PUT", `/candidates/${P}/stages/VISA_APPROVAL`, T.CANDIDATE_STAFF, false], ["POST", `/candidates/${P}/verification`, T.CANDIDATE_STAFF, false],
     ["POST", `/candidates/${P}/documents/upload-target`, T.REGISTRATION_WORKFLOW, false], ["POST", `/candidates/${P}/documents/finalize`, T.REGISTRATION_WORKFLOW, false],
     ["POST", `/candidates/${P}/documents/${NO_ID}/remove`, T.CANDIDATE_STAFF, false], ["GET", `/candidates/${P}/call-logs`, T.CANDIDATE_STAFF, true],
     ["POST", `/candidates/${P}/call-logs`, T.CANDIDATE_STAFF, false], ["POST", `/candidates/${P}/call-logs/${NO_ID}/follow-up`, T.CANDIDATE_STAFF, false],

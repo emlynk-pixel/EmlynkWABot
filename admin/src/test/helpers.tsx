@@ -96,6 +96,30 @@ export function signedInBackend(routes: FetchRoutes = {}) {
     });
 }
 
+// The five Document Submission requirements of a candidate (candidateService.js DOCUMENT_SUBMISSION_REQUIREMENTS);
+// `present`: the keys on record.
+export const REQUIRED_DOCUMENT_KEYS = ["MEDICAL", "SL_NORMAL_POLICE_REPORT", "SL_VERIFIED_POLICE_REPORT", "ROMANIA_POLICE_REPORT", "SCAN"] as const;
+const REQUIRED_DOCUMENT_ROWS: Record<(typeof REQUIRED_DOCUMENT_KEYS)[number], { label: string; documentType: "MEDICAL" | "POLICE_REPORT" | "SCAN"; variant: string | null }> = {
+    MEDICAL: { label: "Medical", documentType: "MEDICAL", variant: null },
+    SL_NORMAL_POLICE_REPORT: { label: "SL Normal Police Report", documentType: "POLICE_REPORT", variant: "SL_NORMAL" },
+    SL_VERIFIED_POLICE_REPORT: { label: "SL Verified Police Report", documentType: "POLICE_REPORT", variant: "SL_VERIFIED" },
+    ROMANIA_POLICE_REPORT: { label: "Romania Police Report", documentType: "POLICE_REPORT", variant: "ROMANIA" },
+    SCAN: { label: "Scan", documentType: "SCAN", variant: null },
+};
+export function requiredDocuments(present: readonly string[] = []) {
+    return REQUIRED_DOCUMENT_KEYS.map((key) => ({ key, ...REQUIRED_DOCUMENT_ROWS[key], included: present.includes(key) }));
+}
+// The matching candidate.documentSubmission (ready: all five on record; completed: verified).
+export function documentSubmissionOf(present: readonly string[] = [], verified = false) {
+    return {
+        ready: present.length === REQUIRED_DOCUMENT_KEYS.length,
+        completed: verified,
+        missing: REQUIRED_DOCUMENT_KEYS.filter((key) => !present.includes(key)).map((key) => ({ key, label: REQUIRED_DOCUMENT_ROWS[key].label })),
+        verifiedAt: verified ? "2026-10-20T10:00:00.000Z" : null,
+        verifiedBy: verified ? "Test Admin" : null,
+    };
+}
+
 export const CLIENT_REF = { passportId: "N1234567", uniqueId: "0001", name: "KAMAL NIMAL PERERA" };
 
 export const makeDocument = (overrides: Partial<DocumentItem> = {}): DocumentItem => ({

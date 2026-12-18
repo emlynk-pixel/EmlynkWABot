@@ -56,7 +56,10 @@ const isFieldError = (value: unknown): value is FieldError =>
 async function readErrorData(response: Response): Promise<ErrorData> {
     try {
         const data = (await response.json()) as { message?: unknown; resetTime?: unknown; errors?: unknown; code?: unknown; details?: unknown };
-        const details = data?.details && typeof data.details === "object" && !Array.isArray(data.details) ? (data.details as Record<string, unknown>) : undefined;
+        const baseDetails = data?.details && typeof data.details === "object" && !Array.isArray(data.details) ? (data.details as Record<string, unknown>) : undefined;
+        // 409 VISA_PREREQUISITES_MISSING / DOCUMENTS_MISSING: what is missing travels as `missing` (kept in details.missing).
+        const rawMissing = (data as { missing?: unknown } | null)?.missing;
+        const details = Array.isArray(rawMissing) ? { ...baseDetails, missing: rawMissing.slice(0, 20) } : baseDetails;
         return {
             message: typeof data?.message === "string" && data.message.length <= 200 ? data.message : null,
             resetTime: typeof data?.resetTime === "string" ? data.resetTime : undefined,
@@ -106,7 +109,7 @@ export async function apiRequest<T>(path: string, { method = "GET", body, signal
 // one object. The URL carries its own token, so no admin token or cookie is
 // sent (the request leaves this origin), and the file never passes through
 // the API.
-export async function uploadToSignedUrl(url: string, file: File): Promise<void> {
+export async function uploadToSignedUrl(url: string, file: Blob): Promise<void> {
     let response: Response;
     try {
         response = await fetch(url, { method: "PUT", headers: { "Content-Type": file.type }, body: file, credentials: "omit", cache: "no-store" });
@@ -141,6 +144,28 @@ export async function apiPostForFile(path: string, body: unknown, { signal, toke
         const data = await readErrorData(response);
         const message = response.status >= 500 && response.status !== 502 ? FALLBACK_MESSAGE : data.message ?? FALLBACK_MESSAGE;
         throw new ApiError(response.status, message, data.resetTime ? new Date(data.resetTime) : undefined);
+    }
+    return { blob: await response.blob(), filename: filenameFromDisposition(response.headers.get("Content-Disposition")) };
+}
+
+// GET answered by a file (a stored file, a ZIP), with the file name from Content-Disposition. Unlike
+// apiRequestBlob, errors keep the server's code (e.g. ZIP_TOO_LARGE) and its 502 message.
+export async function apiGetForFile(path: string, { signal, token }: Pick<RequestOptions, "signal" | "token"> = {}): Promise<{ blob: Blob; filename: string | null }> {
+    const headers: Record<string, string> = {};
+    const effectiveToken = authorizationToken(token);
+    if (effectiveToken) headers["Authorization"] = `Bearer ${effectiveToken}`;
+
+    let response: Response;
+    try {
+        response = await fetch(path, { headers, credentials: "omit", cache: "no-store", signal });
+    } catch (error) {
+        if ((error as Error)?.name === "AbortError") throw error;
+        throw new ApiError(0, "Cannot reach the server. Check your connection and try again.");
+    }
+    if (!response.ok) {
+        const data = await readErrorData(response);
+        const message = response.status >= 500 && response.status !== 502 ? FALLBACK_MESSAGE : data.message ?? FALLBACK_MESSAGE;
+        throw new ApiError(response.status, message, data.resetTime ? new Date(data.resetTime) : undefined, [], data.code);
     }
     return { blob: await response.blob(), filename: filenameFromDisposition(response.headers.get("Content-Disposition")) };
 }

@@ -260,7 +260,9 @@ async function newCandidates(ctx) {
 }
 
 // E4: candidates with missing information or documents (candidateService automaticStageMissing:
-// the Candidate details and Document submission stages' missing items) whose last activity (the
+// the Candidate details stage's missing items and the Document submission requirements not on record;
+// whether the documents were VERIFIED is not part of it: a candidate with every document but not yet
+// verified is not "missing" anything) whose last activity (the
 // later of their registration, their latest call log and their latest follow-up flag / completion)
 // crossed 3 days in today's window. Completed placements (Departed, Cancelled, Rejected) are left out.
 async function missingInformation(ctx) {

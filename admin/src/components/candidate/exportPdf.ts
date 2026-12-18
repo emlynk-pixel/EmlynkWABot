@@ -1,29 +1,30 @@
-import { storedDocuments, variantLabel, type CandidateDetails } from "../../api/candidates";
-import { documentTypeLabel, formatDate, formatDateTime } from "../format";
+import type { CandidateDetails, VariantDocumentType } from "../../api/candidates";
+import { formatDate, formatDateTime } from "../format";
 
 const escape = (value: string | null | undefined) =>
     String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c);
 
-// The Document Submission summary as a printable page. It opens the browser's
+// The Document Submission summary (the five required documents and their verification) as a printable page. It opens the browser's
 // print dialog, where "Save as PDF" produces the PDF (no PDF library needed).
 // Returns false when the browser blocked the new window.
 export function exportDocumentSubmissionPdf(details: CandidateDetails): boolean {
     const c = details.candidate;
-    // One row per stored document (a police report or an affidavit can have
-    // several, one per variant); one "Missing" row for a type with none.
-    const rows = details.requiredDocuments.map(({ documentType, included }) => {
-        const documents = storedDocuments(details, documentType);
-        if (!documents.length) {
-            return `<tr><td>${escape(documentTypeLabel(documentType))}</td><td>${included ? "Included" : "Missing"}</td><td>—</td><td>—</td><td>—</td></tr>`;
+    // One row per required document (Medical, the three police reports, Scan): its stored file, or "Missing".
+    const rows = details.requiredDocuments.map((required) => {
+        const document = required.variant
+            ? details.variantDocuments[required.documentType as VariantDocumentType]?.byVariant[required.variant] ?? null
+            : details.documents[required.documentType] ?? null;
+        if (!document) {
+            return `<tr><td>${escape(required.label)}</td><td>Missing</td><td>—</td><td>—</td></tr>`;
         }
-        return documents.map((document) => `<tr>
-            <td>${escape(documentTypeLabel(documentType))}</td>
+        return `<tr>
+            <td>${escape(required.label)}</td>
             <td>Included</td>
-            <td>${escape(document.originalFilename.replace(/^Copy of\s+/i, ""))}</td>
-            <td>${escape(variantLabel(document.variant) ?? "—")}</td>
+            <td>${escape(document.originalFilename.replace(/^Copy ofs+/i, ""))}</td>
             <td>${escape(formatDate(document.receivedDate))}</td>
-        </tr>`).join("");
+        </tr>`;
     }).join("");
+    const verified = details.verification.documents;
     const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <title>Document submission – ${escape(c.name ?? c.passportId)}</title>
 <style>
@@ -43,9 +44,10 @@ export function exportDocumentSubmissionPdf(details: CandidateDetails): boolean 
   <tr><th>Date of birth</th><td>${escape(c.dateOfBirth ?? "—")}</td></tr>
   <tr><th>Address</th><td>${escape(c.address ?? "—")}</td></tr>
   <tr><th>Job type</th><td>${escape(c.jobTypes.join(", ") || "—")}</td></tr>
+  <tr><th>Documents verified</th><td>${verified ? escape(`Yes${verified.by ? ` by ${verified.by}` : ""}, ${formatDate(verified.at)}`) : "Not verified"}</td></tr>
 </table>
 <table>
-  <thead><tr><th>Document</th><th>Status</th><th>File</th><th>Type</th><th>Received</th></tr></thead>
+  <thead><tr><th>Document</th><th>Status</th><th>File</th><th>Received</th></tr></thead>
   <tbody>${rows}</tbody>
 </table>
 <footer>Exported ${escape(formatDateTime(new Date().toISOString()))}</footer>

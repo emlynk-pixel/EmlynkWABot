@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, test } from "vitest";
 import { CANDIDATE_STAGES, type CandidateDetails, type CandidateList } from "../api/candidates";
 import type { JobDetails, JobList, JobOptions } from "../api/jobs";
-import { ADMIN, RENDER_STEP, renderApp, signedInBackend, userWithRole, type FetchRoutes, expectRedirectedHome } from "./helpers";
+import { ADMIN, RENDER_STEP, renderApp, requiredDocuments, signedInBackend, userWithRole, type FetchRoutes, expectRedirectedHome } from "./helpers";
 
 // The JOB_HANDLER role in the Admin (UI-JH-001 to UI-JH-015): Jobs, Agents, Client Management
 // and Candidates (read only) in the sidebar, nothing else; candidate pages without a single
@@ -30,7 +30,7 @@ const DETAILS = {
     documents: { PASSPORT: STORED, NIC: null, SKILL_VIDEO: null, MEDICAL: null, POLICE_SLIP: null, POLICE_REPORT: null, SCAN: null, VISA_SUBMISSION: null },
     variantDocuments: { POLICE_REPORT: { byVariant: { SL_VERIFIED: null, ROMANIA: null, SL_NORMAL: null }, untyped: null } },
     jobAssignments: { current: null, history: [] },
-    requiredDocuments: (["PASSPORT", "MEDICAL", "POLICE_REPORT", "SCAN"] as const).map((documentType) => ({ documentType, included: documentType === "PASSPORT" })),
+    requiredDocuments: requiredDocuments(["MEDICAL"]),
 } as unknown as CandidateDetails;
 const LIST: CandidateList = {
     items: [{ passportId: "N0000002", uniqueId: "0002", name: "SAMAN SILVA", nic: "901234567V", jobTypes: ["Driver"], workflowStatus: { code: "REGISTERED", label: "Registered" }, stages: CANDIDATE_STAGES.map((stage) => ({ stage, completed: false })) }],
@@ -189,7 +189,7 @@ describe("Invite User", () => {
 describe("existing roles", () => {
     test("UI-JH-015: ADMIN and ANALYST keep their sidebars; REGISTRATION_DESK has Add Candidate only", { timeout: 30_000 }, async () => {
         const expected: Record<string, string[]> = {
-            ADMIN: ["Overview", "Candidates", "Need Attention", "Work Allocation", "Jobs", "Agents", "Client Management", "Documents", "Missing Documents", "Review Queue", "Police Workflow", "Daily Report", "Audit Logs", "Settings"],
+            ADMIN: ["Overview", "Candidates", "Need Attention", "Work Allocation", "Jobs", "Visa Submission", "Agents", "Client Management", "Documents", "Missing Documents", "Review Queue", "Police Workflow", "Daily Report", "Audit Logs", "Settings"],
             ANALYST: ["Overview", "Candidates", "Need Attention"],
             REGISTRATION_DESK: ["Add Candidate"],
         };
