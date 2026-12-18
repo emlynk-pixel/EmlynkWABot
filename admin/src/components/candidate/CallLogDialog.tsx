@@ -1,15 +1,17 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent } from "react";
 import { useAuth } from "../../auth/AuthProvider";
 import { ApiError } from "../../api/client";
 import { useAdminResource } from "../../api/useAdminResource";
-import { addCallLog, flagCallLog, listCallLogs, type CallLogEntry, type CallLogList, type CandidateActivity } from "../../api/candidates";
+import { addCallLog, flagCallLog, listCallLogs, recordWhatsAppResult, startWhatsAppCall, type CallLogEntry, type CallLogList, type CandidateActivity } from "../../api/candidates";
 import { DialogError, buttonBase, primaryButton, secondaryButton } from "../Dialog";
 import { formatDate, formatTime, nowInSriLanka, sriLankaDateTime } from "../format";
-import { Icon, type IconName } from "../Icon";
+import { Icon, WhatsAppIcon, type IconName } from "../Icon";
 import { ErrorState, LoadingState } from "../States";
 import { Field, fieldControl, textAreaControl } from "./CandidateFields";
 import { describeActivity, historyTimeline } from "./candidateHistory";
 import { NoAnswerBadge } from "./NoAnswerBadge";
+import { WhatsAppCallSummary } from "./WhatsAppCallSummary";
+import { WhatsAppResultPanel, type WhatsAppResult } from "./WhatsAppResultPanel";
 import { DatePicker } from "../DatePicker";
 
 const NOTE_MAX_LENGTH = 500;
@@ -18,6 +20,13 @@ const CLOCK_SKEW_MS = 5 * 60 * 1000;
 // Matches the panel's slide transition (duration-200).
 const CLOSE_ANIMATION_MS = 200;
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+// randomUUID needs HTTPS or localhost; the fallback covers a phone testing over the LAN.
+const newCallLogId = (): string => globalThis.crypto.randomUUID?.()
+    ?? "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (Number(c) ^ (globalThis.crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (Number(c) / 4)))).toString(16));
+
+// The WhatsApp call whose result panel is open.
+type WhatsAppCall = { callLogId: string; clickedAt: string; fresh: boolean; phase: "saving" | "failed" | "ready"; error: string | null };
 
 export type CallLogCandidate = { name: string | null; passportId: string; whatsappNumber: string | null; contactNumber: string | null };
 
@@ -37,6 +46,9 @@ const prefersReducedMotion =() => typeof window.matchMedia === "function" && win
 // attention (the flag beside the caller, or Need Attention when adding it):
 // it then also appears in Priority Follow-Ups (the call itself stays here,
 // unchanged).
+// Contact with WhatsApp opens the chat (a wa.me link) and saves the call at
+// once, then asks for its result; unanswered, it stays "not recorded" and its
+// owner can record it later.
 // Opens as a drawer from the right over the candidate page; Escape, Close or
 // a click on the page outside the drawer closes it, except while a call is
 // being saved.
@@ -60,6 +72,8 @@ export function CallLogDialog({ passportId, candidate, canEdit, canFlag = canEdi
     const [flagging, setFlagging] = useState<string | null>(null);
     const [flagError, setFlagError] = useState<{ callLogId: string; message: string } | null>(null);
     const flaggingRef = useRef(false);
+    const [whatsapp, setWhatsapp] = useState<WhatsAppCall | null>(null);
+    const startingWhatsApp = useRef(false);
     const panelRef = useRef<HTMLDivElement>(null);
     const closeRef = useRef<HTMLButtonElement>(null);
     // A backdrop click closes only when the press started on the backdrop
@@ -72,6 +86,7 @@ export function CallLogDialog({ passportId, candidate, canEdit, canFlag = canEdi
     const timeline = historyTimeline(entries, current?.activity ?? []);
     const today = nowInSriLanka().date;
     const loaded = log.status === "success" || added !== null;
+    const whatsappNumber = current?.whatsappLinkNumber ?? null;
 
     const requestClose = () => {
         if (busy) return;
@@ -106,7 +121,7 @@ export function CallLogDialog({ passportId, candidate, canEdit, canFlag = canEdi
     // Keep Tab inside the drawer while it is open.
     const trapFocus = (event: ReactKeyboardEvent) => {
         if (event.key !== "Tab" || !panelRef.current) return;
-        const focusable = Array.from(panelRef.current.querySelectorAll<HTMLElement>(FOCUSABLE));
+        const focusable = Array.from(panelRef.current.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => !el.closest("[hidden]"));
         if (focusable.length === 0) return;
         const first = focusable[0];
         const last = focusable[focusable.length - 1];
@@ -185,6 +200,68 @@ export function CallLogDialog({ passportId, candidate, canEdit, canFlag = canEdi
         } finally {
             flaggingRef.current = false;
             setFlagging(null);
+        }
+    };
+
+    // Only this call's panel is updated: another may have been opened since.
+    const updateWhatsApp = (callLogId: string, change: Partial<WhatsAppCall>) =>
+        setWhatsapp((open) => (open?.callLogId === callLogId ? { ...open, ...change } : open));
+
+    const saveWhatsAppCall = async (callLogId: string, calledAt?: string) => {
+        if (startingWhatsApp.current || !token) return;
+        startingWhatsApp.current = true;
+        updateWhatsApp(callLogId, { phase: "saving", error: null });
+        try {
+            setAdded(await startWhatsAppCall(token, passportId, { callLogId, ...(calledAt ? { calledAt } : {}) }));
+            updateWhatsApp(callLogId, { phase: "ready" });
+        } catch (caught) {
+            updateWhatsApp(callLogId, { phase: "failed", error: caught instanceof ApiError ? caught.message : null });
+        } finally {
+            startingWhatsApp.current = false;
+        }
+    };
+
+    // The link itself opens WhatsApp (so no popup blocker applies); this only
+    // saves the call. While one is saving, a further click does neither.
+    const onWhatsAppClick = (event: MouseEvent) => {
+        if (startingWhatsApp.current) {
+            event.preventDefault();
+            return;
+        }
+        const callLogId = newCallLogId();
+        setWhatsapp({ callLogId, clickedAt: new Date().toISOString(), fresh: true, phase: "saving", error: null });
+        void saveWhatsAppCall(callLogId);
+    };
+
+    const closeWhatsApp = () => {
+        setWhatsapp(null);
+        closeRef.current?.focus();
+    };
+
+    const saveResult = async (callLogId: string, result: WhatsAppResult) => {
+        if (submitting.current || !token) return;
+        submitting.current = true;
+        setBusy(true);
+        updateWhatsApp(callLogId, { error: null });
+        try {
+            setAdded(await recordWhatsAppResult(token, passportId, callLogId, result));
+            closeWhatsApp();
+        } catch (caught) {
+            const message = caught instanceof ApiError ? caught.message : "The result could not be saved.";
+            // Recorded already (another tab): show the calls as they are now.
+            if (caught instanceof ApiError && caught.status === 409) {
+                try {
+                    setAdded(await listCallLogs(token, passportId));
+                    closeWhatsApp();
+                } catch {
+                    updateWhatsApp(callLogId, { error: message });
+                }
+            } else {
+                updateWhatsApp(callLogId, { error: message });
+            }
+        } finally {
+            submitting.current = false;
+            setBusy(false);
         }
     };
 
@@ -290,6 +367,10 @@ export function CallLogDialog({ passportId, candidate, canEdit, canFlag = canEdi
                                                         disabled={flagging !== null}
                                                         error={flagError?.callLogId === item.call.callLogId ? flagError.message : null}
                                                         onMark={() => markForFollowUp(item.call)}
+                                                        started={whatsapp?.fresh === true && whatsapp.callLogId === item.call.callLogId}
+                                                        onRecord={canEdit && item.call.mine && item.call.outcome === "NOT_RECORDED" && whatsapp?.callLogId !== item.call.callLogId && !busy
+                                                            ? () => setWhatsapp({ callLogId: item.call.callLogId, clickedAt: item.call.calledAt, fresh: false, phase: "ready", error: null })
+                                                            : undefined}
                                                     />
                                                 )
                                                 : <ActivityItem key={item.id} activity={item.activity} />)}
@@ -303,9 +384,25 @@ export function CallLogDialog({ passportId, candidate, canEdit, canFlag = canEdi
                     </div>
                 </section>
 
+                {canEdit && whatsapp && (
+                    <WhatsAppResultPanel
+                        key={whatsapp.callLogId}
+                        phase={whatsapp.phase}
+                        fresh={whatsapp.fresh}
+                        canFlag={canFlag && entries.find((e) => e.callLogId === whatsapp.callLogId)?.followUp?.status !== "OPEN"}
+                        busy={busy}
+                        error={whatsapp.error}
+                        onRetry={() => void saveWhatsAppCall(whatsapp.callLogId, whatsapp.clickedAt)}
+                        onSave={(result) => void saveResult(whatsapp.callLogId, result)}
+                        onSkip={closeWhatsApp}
+                    />
+                )}
+
                 {canEdit
                     ? (
-                        <form onSubmit={submit} noValidate aria-labelledby={`${titleId}-add`} className="shrink-0 space-y-2 border-t border-border bg-surface px-4 pt-2.5 pb-3 sm:px-5">
+                        // Hidden, not removed, while a WhatsApp result is asked for: typed text is
+                        // kept, and the clicked link must stay in the page for the browser to follow it.
+                        <form hidden={whatsapp !== null} onSubmit={submit} noValidate aria-labelledby={`${titleId}-add`} className="shrink-0 space-y-2 border-t border-border bg-surface px-4 pt-2.5 pb-3 sm:px-5">
                             <div className="flex items-center justify-between gap-2">
                                 <h3 id={`${titleId}-add`} className="text-body-lg font-semibold text-ink">Add New Call Log</h3>
                                 <button
@@ -363,8 +460,30 @@ export function CallLogDialog({ passportId, candidate, canEdit, canFlag = canEdi
                                     <Icon name={needsAttention ? "flag_fill" : "flag"} className="size-4" />
                                     Need Attention
                                 </button>}
+                                {whatsappNumber
+                                    ? (
+                                        <a
+                                            href={`https://wa.me/${whatsappNumber}`}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            onClick={onWhatsAppClick}
+                                            onAuxClick={(event) => { if (event.button === 1) onWhatsAppClick(event); }}
+                                            title="Open the candidate's WhatsApp chat and record the call"
+                                            className={`${compactButton(secondaryButton)} inline-flex items-center gap-1.5`}
+                                        >
+                                            <WhatsAppIcon />
+                                            Contact with WhatsApp
+                                        </a>
+                                    )
+                                    : (
+                                        <button type="button" disabled className={`${compactButton(secondaryButton)} inline-flex items-center gap-1.5`}>
+                                            <WhatsAppIcon />
+                                            Contact with WhatsApp
+                                        </button>
+                                    )}
                                 <button type="submit" disabled={busy || !note.trim()} className={compactButton(primaryButton)}>{busy ? "Saving…" : "Add call"}</button>
                             </div>
+                            {loaded && !whatsappNumber && <p className="text-right text-label-sm text-ink-muted">This candidate has no valid WhatsApp number.</p>}
                         </form>
                     )
                     : (
@@ -396,8 +515,9 @@ const TONE = {
 } as const;
 
 // A call: when, who called, the flag, then the note.
-function CallItem({ entry, canEdit, busy, disabled, error, onMark }: {
+function CallItem({ entry, canEdit, busy, disabled, error, onMark, started, onRecord }: {
     entry: CallLogEntry; canEdit: boolean; busy: boolean; disabled: boolean; error: string | null; onMark: () => void;
+    started: boolean; onRecord?: () => void;
 }) {
     const noAnswer = entry.outcome === "NO_ANSWER";
     return (
@@ -418,10 +538,13 @@ function CallItem({ entry, canEdit, busy, disabled, error, onMark }: {
                     <FollowUpFlag entry={entry} canEdit={canEdit} busy={busy} disabled={disabled} onMark={onMark} />
                 </div>
             </div>
-            {noAnswer
-                // An outcome, not an error: the badge (icon and words), and no note body.
-                ? <p className="mt-1.5"><NoAnswerBadge /></p>
-                : <p className="mt-1 whitespace-pre-wrap break-words text-body-sm text-ink-soft [overflow-wrap:anywhere]">{entry.note}</p>}
+            {entry.channel === "WHATSAPP"
+                ? <WhatsAppCallSummary outcome={entry.outcome} note={entry.note} started={started} />
+                : noAnswer
+                    // An outcome, not an error: the badge (icon and words), and no note body.
+                    ? <p className="mt-1.5"><NoAnswerBadge /></p>
+                    : <p className="mt-1 whitespace-pre-wrap break-words text-body-sm text-ink-soft [overflow-wrap:anywhere]">{entry.note}</p>}
+            {onRecord && <button type="button" onClick={onRecord} className="mt-1 text-label-sm font-semibold text-primary hover:underline">Record result</button>}
             {error && <p role="alert" className="mt-1 text-right text-label-sm text-critical">{error}</p>}
         </li>
     );

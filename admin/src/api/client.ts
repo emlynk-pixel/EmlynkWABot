@@ -46,6 +46,8 @@ type RequestOptions = {
     token?: string;
     // Extra request headers (e.g. Idempotency-Key). Never Authorization or Content-Type.
     headers?: Record<string, string>;
+    // Let the request finish if the page is left or put in the background.
+    keepalive?: boolean;
 };
 
 const FALLBACK_MESSAGE = "Something went wrong. Please try again.";
@@ -72,7 +74,7 @@ async function readErrorData(response: Response): Promise<ErrorData> {
     }
 }
 
-export async function apiRequest<T>(path: string, { method = "GET", body, signal, token, headers: extraHeaders }: RequestOptions = {}): Promise<T> {
+export async function apiRequest<T>(path: string, { method = "GET", body, signal, token, headers: extraHeaders, keepalive }: RequestOptions = {}): Promise<T> {
     const headers: Record<string, string> = { ...extraHeaders, Accept: "application/json" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
@@ -90,6 +92,7 @@ export async function apiRequest<T>(path: string, { method = "GET", body, signal
             credentials: "omit",
             cache: "no-store",
             signal,
+            ...(keepalive ? { keepalive } : {}),
         });
     } catch (error) {
         if ((error as Error)?.name === "AbortError") throw error;

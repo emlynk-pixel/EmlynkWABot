@@ -1517,7 +1517,7 @@ describe("Call log: Need attention and current documents", () => {
         await within(dialog).findByText("No candidate history yet.");
         const form = within(dialog).getByRole("form", { name: "Add New Call Log" });
         const footer = within(form).getByRole("button", { name: "Add call" }).parentElement!;
-        expect(within(footer).getAllByRole("button").map((b) => b.textContent)).toEqual(["Close", "No Answer", "Need Attention", "Add call"]);
+        expect(within(footer).getAllByRole("button").map((b) => b.textContent)).toEqual(["Close", "No Answer", "Need Attention", "Contact with WhatsApp", "Add call"]);
 
         const toggle = within(form).getByRole("button", { name: "Need Attention" });
         expect(toggle).toHaveAttribute("aria-pressed", "false");
@@ -1679,7 +1679,7 @@ describe("Call log: No Answer", () => {
         const button = within(form).getByRole("button", { name: "No Answer" });
         expect(button).toBeEnabled();
         expect(button.textContent).toBe("No Answer");
-        expect(within(form).getAllByRole("button").map((b) => b.textContent)).toEqual(["", "", "Close", "No Answer", "Need Attention", "Add call"]); // the second "" is the date field's calendar button
+        expect(within(form).getAllByRole("button").map((b) => b.textContent)).toEqual(["", "", "Close", "No Answer", "Need Attention", "Contact with WhatsApp", "Add call"]); // the second "" is the date field's calendar button
         // Secondary, not the primary action.
         expect(button.className).not.toContain("bg-primary");
         expect(within(form).getByRole("button", { name: "Add call" }).className).toContain("bg-primary");
@@ -2800,5 +2800,115 @@ describe("Visa submission document", () => {
         const { calls } = signedInBackend({ "GET /auth/me": { status: 200, body: { user: VIEWER } } });
         renderApp("/candidates/N0000002?stage=VISA_SUBMISSION");
         await expectNoCandidateAccess(calls);
+    });
+});
+
+describe("Contact with WhatsApp", () => {
+    const LOGS = "/api/admin/candidates/N0000002/call-logs";
+    const entry = (over: object = {}) => ({ callLogId: "w1", note: "", outcome: "NOT_RECORDED", channel: "WHATSAPP", mine: true, calledAt: "2026-10-01T11:15:00.000Z", adminName: "Test Admin", ...over });
+    const list = (items: object[] = [], whatsappLinkNumber: string | null = "94770000002") => ({ items, whatsappLinkNumber });
+    // The create request answers with the saved call under the ID the client sent.
+    const backend = (routes: Record<string, unknown> = {}, initial = list()) => {
+        const stub: ReturnType<typeof signedInBackend> = signedInBackend({
+            "GET /api/admin/candidates/N0000002": { status: 200, body: DETAILS },
+            [`GET ${LOGS}`]: { status: 200, body: initial },
+            [`POST ${LOGS}/whatsapp`]: () => ({ status: 201, body: list([entry({ callLogId: (stub.calls.filter((c) => c.method === "POST").at(-1)!.body as { callLogId: string }).callLogId })]) }),
+            ...(routes as Parameters<typeof signedInBackend>[0]),
+        });
+        return stub;
+    };
+    const open = async () => {
+        renderApp("/candidates/N0000002");
+        await userEvent.setup().click(await screen.findByRole("button", { name: "Call log" }));
+        return screen.findByRole("dialog", { name: "Call Logs" });
+    };
+    const link = (dialog: HTMLElement) => within(dialog).findByRole("link", { name: "Contact with WhatsApp" });
+    const writes = (calls: { method: string }[]) => calls.filter((c) => c.method !== "GET");
+
+    test("a link to the candidate's chat; the click saves the call once, then asks for the result and updates that call", async () => {
+        let id = "";
+        const { calls } = backend();
+        const dialog = await open();
+        const chat = await link(dialog);
+        expect(chat).toHaveAttribute("href", "https://wa.me/94770000002");
+        expect(chat).toHaveAttribute("target", "_blank");
+
+        fireEvent.change(within(dialog).getByLabelText("What the candidate said *"), { target: { value: "half typed" } });
+        await userEvent.setup().click(chat);
+        expect(await within(dialog).findByText("WhatsApp call started. What was the result?")).toBeInTheDocument();
+        expect(within(dialog).getByText("WhatsApp call started")).toBeInTheDocument();
+        expect(writes(calls)).toHaveLength(1);
+        id = (writes(calls)[0] as unknown as { body: { callLogId: string } }).body.callLogId;
+        expect(id).toMatch(/^[0-9a-f-]{36}$/);
+
+        vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify(list([entry({ callLogId: id, outcome: "ANSWERED", note: "Will come Monday" })])), { status: 200 }));
+        const user = userEvent.setup();
+        await user.click(within(dialog).getByRole("button", { name: "Answered" }));
+        await user.type(within(dialog).getByLabelText("Note (optional)"), "Will come Monday");
+        await user.click(within(dialog).getByRole("button", { name: "Save" }));
+
+        expect(await within(dialog).findByText("WhatsApp call answered")).toBeInTheDocument();
+        expect(within(dialog).getByText("Will come Monday")).toBeInTheDocument();
+        const [url, init] = vi.mocked(fetch).mock.calls.at(-1)!;
+        expect([url, init!.method, JSON.parse(init!.body as string)]).toEqual([`${LOGS}/${id}/whatsapp-result`, "PATCH", { result: "ANSWERED", note: "Will come Monday" }]);
+        expect(within(dialog).getByLabelText("What the candidate said *")).toHaveValue("half typed");
+    });
+
+    test("No Answer saves at once, with Need Attention when it is on", async () => {
+        const { calls } = backend({ [`PATCH ${LOGS}/w1/whatsapp-result`]: { status: 200, body: list([entry({ outcome: "NO_ANSWER" })]) } }, list([entry()]));
+        const dialog = await open();
+        const user = userEvent.setup();
+        await user.click(await within(dialog).findByRole("button", { name: "Record result" }));
+        const panel = within(dialog).getByRole("region", { name: "WhatsApp call result" });
+        await user.click(within(panel).getByRole("button", { name: "Need Attention" }));
+        await user.click(within(panel).getByRole("button", { name: "No Answer" }));
+        expect(await within(dialog).findByText("WhatsApp call - no answer")).toBeInTheDocument();
+        expect(writes(calls).map((c) => (c as unknown as { body: unknown }).body)).toEqual([{ result: "NO_ANSWER", needsAttention: true }]);
+        expect(within(dialog).queryByRole("button", { name: "Record result" })).toBeNull();
+    });
+
+    test("Skip and Close record nothing: the call stays not recorded", async () => {
+        const { calls } = backend();
+        const dialog = await open();
+        await userEvent.setup().click(await link(dialog));
+        await userEvent.setup().click(await within(dialog).findByRole("button", { name: "Skip" }));
+        expect(within(dialog).getByText("WhatsApp opened - call result not recorded")).toBeInTheDocument();
+        await userEvent.setup().click(within(dialog).getByRole("button", { name: "Close" }));
+        expect(writes(calls).map((c) => (c as unknown as { method: string }).method)).toEqual(["POST"]);
+    });
+
+    test("Record result only on the user's own WhatsApp calls that are not recorded", async () => {
+        backend({}, list([
+            entry({ callLogId: "other", mine: false }),
+            entry({ callLogId: "done", outcome: "NO_ANSWER" }),
+            entry({ callLogId: "phone", channel: "PHONE", outcome: "ANSWERED", note: "Phone note" }),
+            entry({ callLogId: "own" }),
+        ]));
+        const dialog = await open();
+        await link(dialog);
+        expect(within(dialog).getAllByRole("button", { name: "Record result" })).toHaveLength(1);
+        expect(within(dialog).getAllByText("WhatsApp opened - call result not recorded")).toHaveLength(2);
+    });
+
+    test("a failed save says so, and Retry sends the same ID with the click time", async () => {
+        let attempts = 0;
+        const { calls } = backend({ [`POST ${LOGS}/whatsapp`]: () => (++attempts === 1 ? { status: 500, body: {} } : { status: 201, body: list() }) });
+        const dialog = await open();
+        await userEvent.setup().click(await link(dialog));
+        expect(await within(dialog).findByText("WhatsApp opened, but the call log was not saved.")).toBeInTheDocument();
+        await userEvent.setup().click(within(dialog).getByRole("button", { name: "Retry" }));
+        expect(await within(dialog).findByText("WhatsApp call started. What was the result?")).toBeInTheDocument();
+        const [first, second] = writes(calls) as unknown as { body: { callLogId: string; calledAt?: string } }[];
+        expect(second.body.callLogId).toBe(first.body.callLogId);
+        expect(first.body.calledAt).toBeUndefined();
+        expect(Date.parse(second.body.calledAt!)).toBeGreaterThan(0);
+    });
+
+    test("no valid WhatsApp number: the button is disabled and says why", async () => {
+        backend({}, list([], null));
+        const dialog = await open();
+        expect(await within(dialog).findByText("This candidate has no valid WhatsApp number.")).toBeInTheDocument();
+        expect(within(dialog).getByRole("button", { name: "Contact with WhatsApp" })).toBeDisabled();
+        expect(within(dialog).queryByRole("link", { name: "Contact with WhatsApp" })).toBeNull();
     });
 });

@@ -165,6 +165,10 @@ import {
     parseSuggestionQuery,
     removeCandidateDocument,
     parseCallLogBody,
+    parseWhatsAppCallBody,
+    parseWhatsAppResultBody,
+    recordWhatsAppResult,
+    startWhatsAppCall,
     formatJobTypes,
     parseCandidateBody,
     parseJobTypes,
@@ -1046,7 +1050,9 @@ export function createAdminRouter({
     router.get("/candidates/:passportId/call-logs", requireRole(CANDIDATE_READERS), async (req, res) => {
         if (!isValidCandidateIdParam(req.params.passportId)) return invalidCandidateId(res);
         const client = await resolveDb(db);
-        return candidateAction(res, async () => res.json(await listCallLogs({ db: client, passportId: await storedCandidateId(client, req.params.passportId, req.user) })));
+        return candidateAction(res, async () => res.json(await listCallLogs({
+            db: client, passportId: await storedCandidateId(client, req.params.passportId, req.user), viewerId: req.user.adminId,
+        })));
     });
 
     router.post("/candidates/:passportId/call-logs", requireRole(CANDIDATE_STAFF), async (req, res) => {
@@ -1058,6 +1064,35 @@ export function createAdminRouter({
         const client = await resolveDb(db);
         return candidateAction(res, async () => res.status(201).json(await addCallLog({
             db: client, admin: req.user, passportId: await storedCandidateId(client, req.params.passportId, req.user), values: parsed.values,
+        })));
+    });
+
+    // Contact with WhatsApp: the call is saved when the chat is opened, then its
+    // result is recorded on the same row (by the same user). The same roles as a
+    // manual call log.
+    router.post("/candidates/:passportId/call-logs/whatsapp", requireRole(CANDIDATE_STAFF), async (req, res) => {
+        if (!isValidCandidateIdParam(req.params.passportId)) return invalidCandidateId(res);
+        const parsed = parseWhatsAppCallBody(req.body);
+        if (parsed.errors) {
+            return res.status(400).json({ message: "Invalid request body", errors: parsed.errors });
+        }
+        const client = await resolveDb(db);
+        return candidateAction(res, async () => res.status(201).json(await startWhatsAppCall({
+            db: client, admin: req.user, passportId: await storedCandidateId(client, req.params.passportId, req.user), values: parsed.values,
+        })));
+    });
+
+    router.patch("/candidates/:passportId/call-logs/:callLogId/whatsapp-result", requireRole(CANDIDATE_STAFF), async (req, res) => {
+        if (!isValidCandidateIdParam(req.params.passportId)) return invalidCandidateId(res);
+        if (!isValidCallLogIdParam(req.params.callLogId)) return res.status(400).json({ message: "Invalid callLogId", errors: [{ field: "callLogId", message: "must be an ID" }] });
+        const parsed = parseWhatsAppResultBody(req.body);
+        if (parsed.errors) {
+            return res.status(400).json({ message: "Invalid request body", errors: parsed.errors });
+        }
+        const client = await resolveDb(db);
+        return candidateAction(res, async () => res.json(await recordWhatsAppResult({
+            db: client, admin: req.user, passportId: await storedCandidateId(client, req.params.passportId, req.user),
+            callLogId: req.params.callLogId.toLowerCase(), values: parsed.values,
         })));
     });
 

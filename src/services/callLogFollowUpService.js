@@ -108,7 +108,7 @@ const followUpSelect = {
     followUpId: true, status: true, flaggedDate: true, completedDate: true,
     flaggedBy: { select: { name: true } },
     completedBy: { select: { name: true } },
-    callLog: { select: { callLogId: true, passportId: true, note: true, callOutcome: true, createdDate: true, admin: { select: { name: true } } } },
+    callLog: { select: { callLogId: true, passportId: true, note: true, callOutcome: true, channel: true, createdDate: true, admin: { select: { name: true } } } },
 };
 
 // GET /api/admin/follow-ups?status=OPEN|COMPLETED. Grouped by candidate:
@@ -181,6 +181,7 @@ function followUpView(row) {
             callLogId: row.callLog.callLogId,
             note: row.callLog.note,
             outcome: row.callLog.callOutcome ?? "ANSWERED",
+            channel: row.callLog.channel ?? "PHONE",
             calledAt: row.callLog.createdDate,
             adminName: row.callLog.admin?.name ?? null,
         },

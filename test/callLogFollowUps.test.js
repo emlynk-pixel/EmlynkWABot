@@ -806,3 +806,170 @@ describe("integrity", () => {
         assert.deepEqual(Object.values(FOLLOW_UP_STATUS), ["OPEN", "COMPLETED"]);
     });
 });
+
+describe("Contact with WhatsApp", () => {
+    const start = (role = "ANALYST", body = { callLogId: crypto.randomUUID() }, passportId = A) => as(role, `/candidates/${passportId}/call-logs/whatsapp`, { method: "POST", body });
+    const result = (role, callLogId, body, passportId = A) => as(role, `/candidates/${passportId}/call-logs/${callLogId}/whatsapp-result`, { method: "PATCH", body });
+    const rows = () => prisma.candidateCallLog.findMany({ where: { passportId: A } });
+    async function started(role = "ANALYST") {
+        const callLogId = crypto.randomUUID();
+        const response = await start(role, { callLogId });
+        assert.equal(response.status, 201, JSON.stringify(response.body));
+        return callLogId;
+    }
+    const item = async (callLogId, role = "ANALYST") => (await as(role, `/candidates/${A}/call-logs`)).body.items.find((i) => i.callLogId === callLogId);
+
+    test("a click saves one call, with the signed-in user and the time, not yet recorded", async () => {
+        const before = Date.now();
+        const callLogId = await started();
+        const [row, ...more] = await rows();
+        assert.deepEqual(more, []);
+        assert.deepEqual([row.callLogId, row.adminId, row.channel, row.callOutcome, row.note], [callLogId, USERS.ANALYST.adminId, "WHATSAPP", "NOT_RECORDED", ""]);
+        assert.ok(row.createdDate.getTime() >= before - 1000 && row.createdDate.getTime() <= Date.now() + 1000);
+        const mine = await item(callLogId);
+        assert.deepEqual([mine.channel, mine.outcome, mine.mine, mine.adminName], ["WHATSAPP", "NOT_RECORDED", true, USERS.ANALYST.name]);
+        assert.equal((await item(callLogId, "ADMIN")).mine, false);
+        assert.equal(await prisma.callLogFollowUp.count(), 0);
+    });
+
+    test("a retry with the same ID never makes a second call, also when sent at the same moment; the ID can't be reused elsewhere", async () => {
+        const callLogId = crypto.randomUUID();
+        const both = await Promise.all([start("ANALYST", { callLogId }), start("ANALYST", { callLogId })]);
+        assert.deepEqual(both.map((r) => r.status), [201, 201]);
+        assert.equal((await start("ANALYST", { callLogId })).status, 201);
+        assert.equal((await rows()).length, 1);
+        assert.equal((await start("ADMIN", { callLogId })).status, 409, "another user");
+        assert.equal((await start("ANALYST", { callLogId }, B)).status, 409, "another candidate");
+        assert.equal(await prisma.candidateCallLog.count(), 1);
+    });
+
+    test("every click is its own call; a retry keeps the click time, and a future one is capped at now", async () => {
+        await started();
+        await started();
+        const callLogId = crypto.randomUUID();
+        await start("ANALYST", { callLogId, calledAt: "2026-10-12T04:06:30.000Z" });
+        assert.equal((await callLogRow(callLogId)).createdDate.toISOString(), "2026-10-12T04:06:30.000Z");
+        const ahead = crypto.randomUUID();
+        assert.equal((await start("ANALYST", { callLogId: ahead, calledAt: "2099-01-01T00:00:00Z" })).status, 201);
+        assert.ok((await callLogRow(ahead)).createdDate.getTime() <= Date.now() + 1000);
+        assert.equal((await rows()).length, 4);
+    });
+
+    test("only a valid WhatsApp number: never the contact number; the link number is digits with the country code", async () => {
+        await prisma.candidate.update({ where: { passportId: A }, data: { whatsappNumber: "077 123 4567" } });
+        assert.equal((await as("ANALYST", `/candidates/${A}/call-logs`)).body.whatsappLinkNumber, "94771234567");
+        for (const whatsappNumber of [null, "N/A", "12345"]) {
+            await prisma.candidate.update({ where: { passportId: A }, data: { whatsappNumber, contactNumber: "+94711111111" } });
+            assert.equal((await as("ANALYST", `/candidates/${A}/call-logs`)).body.whatsappLinkNumber, null, String(whatsappNumber));
+            const response = await start();
+            assert.equal(response.status, 409);
+            assert.equal(response.body.code, "NO_WHATSAPP_NUMBER");
+        }
+        assert.equal((await rows()).length, 0);
+    });
+
+    test("invalid bodies are refused and write nothing", async () => {
+        for (const body of [{}, { callLogId: "x" }, { callLogId: crypto.randomUUID(), calledAt: "yesterday" }]) {
+            assert.equal((await start("ANALYST", body)).status, 400, JSON.stringify(body));
+        }
+        assert.equal((await rows()).length, 0);
+        const callLogId = await started();
+        for (const body of [{}, { result: "NOT_RECORDED" }, { result: "NO_ANSWER", note: "x" }, { result: "ANSWERED", note: "x".repeat(501) }, { result: "ANSWERED", needsAttention: "yes" }]) {
+            assert.equal((await result("ANALYST", callLogId, body)).status, 400, JSON.stringify(body));
+        }
+        assert.equal((await callLogRow(callLogId)).callOutcome, "NOT_RECORDED");
+        // The manual route never makes or accepts a WhatsApp state.
+        const manual = await as("ANALYST", `/candidates/${A}/call-logs`, { method: "POST", body: { outcome: "NOT_RECORDED", note: "x" } });
+        assert.equal(manual.status, 400);
+    });
+
+    test("the result updates the same call: answered with or without a note, or no answer", async () => {
+        for (const [body, expected] of [
+            [{ result: "ANSWERED" }, ["ANSWERED", ""]],
+            [{ result: "ANSWERED", note: "  Will send the medical  " }, ["ANSWERED", "Will send the medical"]],
+            [{ result: "NO_ANSWER" }, ["NO_ANSWER", ""]],
+        ]) {
+            const callLogId = await started();
+            const before = await callLogRow(callLogId);
+            const response = await result("ANALYST", callLogId, body);
+            assert.equal(response.status, 200, JSON.stringify(response.body));
+            const row = await callLogRow(callLogId);
+            assert.deepEqual([row.callOutcome, row.note], expected);
+            assert.deepEqual([row.createdDate, row.adminId], [before.createdDate, before.adminId]);
+        }
+        assert.equal((await rows()).length, 3, "no second row for a result");
+        assert.equal(await prisma.callLogFollowUp.count(), 0);
+    });
+
+    test("Need Attention flags the call once, and keeps a follow-up that is already open", async () => {
+        const callLogId = await started();
+        assert.equal((await result("ANALYST", callLogId, { result: "NO_ANSWER", needsAttention: true })).status, 200);
+        assert.deepEqual((await prisma.callLogFollowUp.findMany()).map((r) => [r.callLogId, r.status]), [[callLogId, "OPEN"]]);
+        assert.deepEqual((await followUpAudit()).map((r) => r.action), ["FLAG_FOLLOW_UP"]);
+        const group = (await list("ANALYST")).body.groups[0];
+        assert.deepEqual([group.followUps[0].callLog.channel, group.followUps[0].callLog.outcome], ["WHATSAPP", "NO_ANSWER"]);
+
+        const already = await started();
+        assert.equal((await flag("ANALYST", A, already)).status, 201);
+        assert.equal((await result("ANALYST", already, { result: "ANSWERED", needsAttention: true })).status, 200);
+        assert.equal(await prisma.callLogFollowUp.count({ where: { callLogId: already } }), 1);
+    });
+
+    test("only the user's own WhatsApp call, only while not recorded", async () => {
+        const callLogId = await started();
+        assert.equal((await result("ADMIN", callLogId, { result: "ANSWERED" })).status, 404, "another user");
+        assert.equal((await result("ANALYST", callLogId, { result: "ANSWERED" }, B)).status, 404, "another candidate");
+        const phone = await logCall(A, "Phone call", null, USERS.ANALYST);
+        assert.equal((await result("ANALYST", phone, { result: "NO_ANSWER" })).status, 404, "a phone call");
+        assert.equal((await callLogRow(phone)).callOutcome, "ANSWERED");
+        assert.equal((await callLogRow(callLogId)).callOutcome, "NOT_RECORDED");
+
+        assert.equal((await result("ANALYST", callLogId, { result: "NO_ANSWER" })).status, 200);
+        const again = await result("ANALYST", callLogId, { result: "ANSWERED", note: "x", needsAttention: true });
+        assert.equal(again.status, 409);
+        assert.equal(again.body.code, "RESULT_ALREADY_RECORDED");
+        assert.equal((await callLogRow(callLogId)).callOutcome, "NO_ANSWER");
+        assert.equal(await prisma.callLogFollowUp.count(), 0);
+    });
+
+    test("the same roles as a manual call log", async () => {
+        for (const role of STAFF_ROLES) {
+            const callLogId = await started(role);
+            assert.equal((await result(role, callLogId, { result: "ANSWERED" })).status, 200, role);
+        }
+        for (const role of ["REGISTRATION_DESK", "JOB_HANDLER", "VIEWER"]) {
+            assert.equal((await start(role)).status, 403, role);
+            assert.equal((await result(role, crypto.randomUUID(), { result: "ANSWERED" })).status, 403, role);
+        }
+        await prisma.candidateAllocation.delete({ where: { passportId: A } });
+        assert.equal((await start("ANALYST")).status, 404, "not the Analyst's candidate");
+    });
+
+    test("the database rules: existing rows become PHONE and are kept; NOT_RECORDED and an empty answered note are WhatsApp only", async () => {
+        const name = "20261207120000_call_log_whatsapp";
+        const names = migrationNames();
+        const older = await createTestDatabase({ upTo: names[names.indexOf(name) - 1] });
+        try {
+            await older.pg.exec(`
+                INSERT INTO "user" ("admin_id", "auth_user_id", "name", "email", "role", "updated_date") VALUES ('u1', '00000000-0000-4000-8000-0000000000aa', 'U', 'u@example.invalid', 'ADMIN', now());
+                INSERT INTO "candidate" ("passport_id", "unique_id", "first_name", "updated_date") VALUES ('OLD12345', '0001', 'Legacy', now());
+                INSERT INTO "candidate_call_logs" ("call_log_id", "passport_id", "admin_id", "note", "call_outcome") VALUES ('c1', 'OLD12345', 'u1', 'Answered', 'ANSWERED'), ('c2', 'OLD12345', 'u1', '', 'NO_ANSWER');
+            `);
+            const read = async () => (await older.pg.query(`SELECT * FROM "candidate_call_logs" ORDER BY call_log_id`)).rows;
+            const before = await read();
+            await older.pg.exec(fs.readFileSync(path.join("prisma", "migrations", name, "migration.sql"), "utf8"));
+            assert.deepEqual(await read(), before.map((row) => ({ ...row, channel: "PHONE" })));
+        } finally {
+            await older.close();
+        }
+
+        const insert = (note, outcome, channel) => pg.query(`INSERT INTO "candidate_call_logs" (call_log_id, passport_id, admin_id, note, call_outcome, channel) VALUES ($1, $2, $3, $4, $5, $6)`, [crypto.randomUUID(), A, USERS.ADMIN.adminId, note, outcome, channel]);
+        await assert.rejects(insert("x", "NOT_RECORDED", "PHONE"), /call_outcome_check/);
+        await assert.rejects(insert("", "ANSWERED", "PHONE"), /note_required_check/);
+        await assert.rejects(insert("x", "ANSWERED", "SMS"), /channel_check/);
+        await assert.rejects(insert("x", "NOT_RECORDED", "WHATSAPP"), /whatsapp_note_check/);
+        await assert.rejects(insert("x", "NO_ANSWER", "WHATSAPP"), /whatsapp_note_check/);
+        await insert("", "NOT_RECORDED", "WHATSAPP");
+        await insert("", "ANSWERED", "WHATSAPP");
+    });
+});
