@@ -237,25 +237,77 @@ describe("existing, duplicate and conflicting candidates", () => {
 
 // ---------------------------------------------------------------- merge
 
-describe("existing candidates: fill blanks only", () => {
-    test("36/37. empty fields are filled; non-empty ones are never overwritten (only counted)", async () => {
+describe("existing candidates: the sheet wins", () => {
+    test("36/37. empty fields are filled AND different values are replaced by the sheet's; the same value in another format is not a change", async () => {
         await register(1, { address: "" });
         const before = await prisma.candidate.findUnique({ where: { passportId: passportOf(1) } });
         const { preview: p, chunks } = await importRows(renumber([legacyRow(1, { "CONTACT NUMBER": "0770000999" })]));
-        assert.ok(p.summary.fieldsDiffering >= 2, "surname and other names differ and are kept");
+        assert.equal(p.summary.fieldsReplaced, 2, "surname and other names differ: replaced");
+        assert.equal(p.summary.fieldsDiffering, 0, "nothing different is kept");
         assert.equal(chunks[0].counts.filled, 1);
         const after = await prisma.candidate.findUnique({ where: { passportId: passportOf(1) }, include: { additionalDetails: true } });
-        assert.equal(after.otherName, before.otherName, "surname kept");
-        assert.equal(after.firstName, before.firstName, "other names kept");
+        assert.equal(after.otherName, "SYNTHSURNAME1", "surname replaced");
+        assert.equal(after.firstName, "SYNTH GIVEN 1", "other names replaced");
         assert.equal(after.uniqueId, before.uniqueId);
-        assert.equal(after.whatsappNumber, before.whatsappNumber);
+        assert.equal(after.nic, before.nic);
+        assert.equal(after.whatsappNumber, before.whatsappNumber, "077... and +9477... are the same number: not rewritten");
         assert.equal(after.address, "1 Synthetic Road", "empty address filled");
         assert.equal(after.contactNumber, "+94770000999");
         assert.equal(after.additionalDetails.nameAsInPassport, "SYNTH GIVEN 1 SYNTHSURNAME1");
         assert.equal(after.additionalDetails.tshirtSize, "XXL");
+        const audit = await prisma.auditLog.findFirst({ where: { action: "UPDATE_CANDIDATE", passportId: passportOf(1), reason: { contains: p.importId } } });
+        assert.match(audit.reason, /^Fields updated from a legacy sheet \(bulk import [0-9a-f-]{36}\): \d+ filled, 2 replaced$/);
+        assert.ok(!audit.newValue.includes("SYNTH"), "keys only, never a value");
         // Re-importing the same sheet changes nothing more.
         const again = await importRows(renumber([legacyRow(1, { "CONTACT NUMBER": "0770000999" })]));
         assert.equal(again.chunks[0].counts.noChange, 1);
+    });
+
+    test("a blank cell never clears a stored value; an invalid value never replaces one", async () => {
+        await importRows(renumber([legacyRow(1)]));
+        const before = await prisma.candidate.findUnique({ where: { passportId: passportOf(1) }, include: { additionalDetails: true } });
+        const blank = await importRows(renumber([legacyRow(1, { ADDRESS: "", "BIRTH DATE": "", "SHIRT SIZE": "", "FULL NAME": "", "CONTACT NUMBER": "" })]));
+        assert.equal(blank.chunks[0].counts.noChange, 1);
+        const invalid = await importRows(renumber([legacyRow(1, { "BIRTH DATE": "31.02.1990", "SHIRT SIZE": "HUGE", "WHATSAPP NUMBER": "12" })]));
+        assert.equal(invalid.chunks[0].counts.noChange, 1, "the invalid values are dropped, so nothing is written");
+        const after = await prisma.candidate.findUnique({ where: { passportId: passportOf(1) }, include: { additionalDetails: true } });
+        assert.deepEqual(
+            [after.address, after.dateOfBirth, after.whatsappNumber, after.additionalDetails.tshirtSize, after.additionalDetails.nameAsInPassport],
+            [before.address, before.dateOfBirth, before.whatsappNumber, before.additionalDetails.tshirtSize, before.additionalDetails.nameAsInPassport],
+        );
+    });
+
+    test("the OTHER NAME placeholder N/A never replaces a real name (kept and counted); a different NIC is still a conflict and nothing changes", async () => {
+        await importRows(renumber([legacyRow(1)]));
+        const na = await importRows(renumber([legacyRow(1, { "OTHER NAME": "N/A" })]));
+        assert.equal(na.preview.summary.fieldsDiffering, 1);
+        assert.equal((await prisma.candidate.findUnique({ where: { passportId: passportOf(1) } })).firstName, "SYNTH GIVEN 1");
+        const conflict = await importRows(renumber([legacyRow(1, { "NIC NUMBER": nicOf(51), SURNAME: "OTHERSURNAME" })]));
+        assert.equal(conflict.chunks[0].counts.conflicts, 1);
+        const after = await prisma.candidate.findUnique({ where: { passportId: passportOf(1) } });
+        assert.deepEqual([after.nic, after.otherName], [nicOf(1), "SYNTHSURNAME1"]);
+    });
+
+    test("a WhatsApp number that belongs to another candidate never replaces this candidate's number", async () => {
+        await register(2);
+        await importRows(renumber([legacyRow(1)]));
+        const { preview: p } = await importRows(renumber([legacyRow(1, { "WHATSAPP NUMBER": phoneOf(2), ADDRESS: "Changed Synthetic Road" })]));
+        assert.ok(p.rowIssues[0].warnings.includes("WhatsApp number belongs to another candidate; imported without it"));
+        const after = await prisma.candidate.findUnique({ where: { passportId: passportOf(1) } });
+        assert.deepEqual([after.whatsappNumber, after.address], ["+94770000001", "Changed Synthetic Road"]);
+    });
+
+    test("the sheet's marital status wins: not Married clears the spouse details, Single also the child names (the record's rules)", async () => {
+        await importRows(renumber([legacyRow(1), legacyRow(2)]));
+        const family = { maritalStatus: "MARRIED", wifeFullName: "SYNTH SPOUSE", wifeBirthday: new Date("1992-01-01T00:00:00Z"), spousePassportNumber: "N1234567", child1Name: "SYNTH CHILD" };
+        for (const i of [1, 2]) await prisma.candidateAdditionalDetails.update({ where: { passportId: passportOf(i) }, data: family });
+        const { preview: p } = await importRows(renumber([legacyRow(1, { "Marital Status": "x (Single)" }), legacyRow(2, { "Marital Status": "x (Divorced)" })]));
+        const cleared = "Marital status changed by the sheet: spouse/child details cleared";
+        assert.ok(p.rowIssues.every((r) => r.warnings.includes(cleared)));
+        assert.equal(p.summary.fieldsReplaced, 5 + 4, "the status and the cleared values");
+        const [single, divorced] = await Promise.all([1, 2].map((i) => prisma.candidateAdditionalDetails.findUnique({ where: { passportId: passportOf(i) } })));
+        assert.deepEqual([single.maritalStatus, single.wifeFullName, single.wifeBirthday, single.spousePassportNumber, single.child1Name], ["SINGLE", null, null, null, null]);
+        assert.deepEqual([divorced.maritalStatus, divorced.wifeFullName, divorced.wifeBirthday, divorced.spousePassportNumber, divorced.child1Name], ["DIVORCED", null, null, null, "SYNTH CHILD"]);
     });
 
     test("35. a candidate whose details are verified is SKIPPED_VERIFIED: nothing changes, verification stays", async () => {
@@ -266,6 +318,47 @@ describe("existing candidates: fill blanks only", () => {
         assert.equal(chunks[0].counts.skippedVerified, 1);
         assert.equal((await prisma.candidate.findUnique({ where: { passportId: passportOf(1) } })).address, null);
         assert.ok((await prisma.candidateVerification.findUnique({ where: { passportId: passportOf(1) } })).detailsVerifiedAt);
+    });
+
+    test("a stored N/A counts as empty: the sheet's value fills it (filled, not replaced); the NIC \"N/A\" is no NIC conflict", async () => {
+        await importRows(renumber([legacyRow(1)]));
+        await prisma.candidate.update({ where: { passportId: passportOf(1) }, data: { address: "N/A", nic: "n/a" } });
+        await prisma.candidateAdditionalDetails.update({ where: { passportId: passportOf(1) }, data: { nameAsInPassport: "NA" } });
+        const { preview: p, chunks } = await importRows(renumber([legacyRow(1)]));
+        assert.equal(p.summary.conflicts, 0, "a stored N/A NIC is not a different NIC");
+        assert.equal(p.summary.fieldsReplaced, 0, "overwriting an N/A is a fill, not a replacement");
+        assert.equal(p.summary.fieldsDiffering, 0);
+        assert.equal(chunks[0].counts.filled, 1);
+        const after = await prisma.candidate.findUnique({ where: { passportId: passportOf(1) }, include: { additionalDetails: true } });
+        assert.deepEqual([after.address, after.nic, after.additionalDetails.nameAsInPassport], ["1 Synthetic Road", nicOf(1), "SYNTH GIVEN 1 SYNTHSURNAME1"]);
+    });
+
+    test("a stored N/A stays when the sheet cell is blank or N/A; a verified record's N/A is untouched; a NIC held by another passport is still a conflict", async () => {
+        await importRows(renumber([legacyRow(1), legacyRow(2)]));
+        for (const i of [1, 2]) await prisma.candidate.update({ where: { passportId: passportOf(i) }, data: { address: "N/A" } });
+        const same = await importRows(renumber([legacyRow(1, { ADDRESS: "" }), legacyRow(2, { ADDRESS: "N/A" })]));
+        assert.equal(same.chunks[0].counts.noChange, 2);
+        for (const i of [1, 2]) assert.equal((await prisma.candidate.findUnique({ where: { passportId: passportOf(i) } })).address, "N/A");
+        await prisma.candidateVerification.create({ data: { passportId: passportOf(1), detailsVerifiedAt: new Date(), detailsVerifiedById: ADMIN.adminId } });
+        const verified = await importRows(renumber([legacyRow(1)]));
+        assert.equal(verified.preview.summary.skippedVerified, 1);
+        assert.equal((await prisma.candidate.findUnique({ where: { passportId: passportOf(1) } })).address, "N/A");
+        await prisma.candidate.update({ where: { passportId: passportOf(2) }, data: { nic: "N/A" } });
+        const taken = await importRows(renumber([legacyRow(2, { "NIC NUMBER": nicOf(1) })]));
+        assert.equal(taken.preview.summary.conflicts, 1, "the NIC belongs to another passport");
+    });
+
+    test("a stored N/A spouse name is no spouse: Married is not taken; the sheet's Single nulls it without announcing a lost value", async () => {
+        await importRows(renumber([legacyRow(1), legacyRow(2)]));
+        const family = { maritalStatus: "DIVORCED", wifeFullName: "N/A" };
+        for (const i of [1, 2]) await prisma.candidateAdditionalDetails.update({ where: { passportId: passportOf(i) }, data: family });
+        const married = await importRows(renumber([legacyRow(1, { "Marital Status": "x (Married)" })]));
+        assert.ok(married.preview.rowIssues[0].warnings.length >= 1);
+        assert.equal((await prisma.candidateAdditionalDetails.findUnique({ where: { passportId: passportOf(1) } })).maritalStatus, "DIVORCED", "Married needs a real spouse name");
+        const single = await importRows(renumber([legacyRow(2, { "Marital Status": "x (Single)" })]));
+        assert.ok(!single.preview.rowIssues[0]?.warnings.includes("Marital status changed by the sheet: spouse/child details cleared"));
+        const after = await prisma.candidateAdditionalDetails.findUnique({ where: { passportId: passportOf(2) } });
+        assert.deepEqual([after.maritalStatus, after.wifeFullName], ["SINGLE", null]);
     });
 
     test("Married without a spouse name on record is not imported (the record's rule); spouse details only when Married", async () => {

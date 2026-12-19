@@ -24,6 +24,10 @@ export type ImportSummary = {
     unknownJobRoles: number;
     legacyPassportFormat: number;
     whatsappConflicts: number;
+    // Values the sheet changes on existing candidates / values kept because they differ (not replaced).
+    // Absent from an older server: treat as 0.
+    fieldsReplaced?: number;
+    reassignments?: number;
     fieldsDiffering: number;
     ignoredSourceColumns: number;
     // Automatic actions (older servers may not send them).
@@ -61,6 +65,8 @@ export type ImportRowIssues = { rowNumber: number; errors: string[]; warnings: s
 export type ImportActions = {
     officers: { sheetName: string; userName: string; rows: number }[];
     officerAssignments: { userName: string; rows: number }[];
+    // Existing candidates moved to another officer (absent from an older server).
+    officerReassignments?: { userName: string; rows: number }[];
     clients: { name: string; action: "CREATE" | "REUSE"; rows: number }[];
     agents: { name: string; action: "CREATE" | "REUSE"; rows: number }[];
     // Every VISA STATUS becomes the candidate's Status. The outcomes are absent from an older server.
@@ -93,6 +99,7 @@ export type ImportCounts = {
     duplicates?: number; conflicts?: number; failed?: number; warnings?: number; uncommittedChunks?: number; uncommittedRows?: number;
     allocated?: number; testsSet?: number; stagesCompleted?: number; departed?: number; outcomes?: number; clientsCreated?: number; agentsCreated?: number;
     jobsCreated?: number; jobAssignments?: number;
+    reassigned?: number;
 };
 
 export type ImportChunkResult = {

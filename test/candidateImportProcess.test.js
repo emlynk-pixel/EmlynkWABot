@@ -121,19 +121,25 @@ describe("OFFICER -> automatic allocation", () => {
         assert.deepEqual([await allocationOf(1), await allocationOf(2), await allocationOf(3)], ["u-mary", "admin-OWNER", "u-tara"]);
     });
 
-    test("4-6. ambiguous and inactive officers are ERRORS (not imported); an unmatched one is a WARNING: imported unallocated; nobody is guessed", async () => {
+    test("4-6. unmatched, ambiguous and inactive officers are WARNINGS: the rows are imported unallocated; nobody is guessed", async () => {
         const rows = renumber([row(1, { OFFICER: "Nobody" }), row(2, { OFFICER: "Nimal" }), row(3, { OFFICER: "Kamal" }), row(4, { OFFICER: "" })]);
         const { preview: p, chunks, finished } = await importRows(rows);
-        assert.deepEqual(issuesOf(p, 2), { rowNumber: 2, errors: [], warnings: ["Officer does not match a system user: the candidate is imported unallocated"] });
-        assert.deepEqual(issuesOf(p, 3).errors, ["Officer matches more than one active user with that first name"]);
-        assert.deepEqual(issuesOf(p, 4).errors, ["Officer matches a user who is not active"]);
+        assert.deepEqual(issuesOf(p, 2), { rowNumber: 2, errors: [], warnings: ["Officer does not match a system user: assignment not changed (a new candidate is imported unallocated)"] });
+        assert.deepEqual(issuesOf(p, 3), { rowNumber: 3, errors: [], warnings: ["Officer matches more than one active user with that first name: assignment not changed"] });
+        assert.deepEqual(issuesOf(p, 4), { rowNumber: 4, errors: [], warnings: ["Officer matches a user who is not active: assignment not changed"] });
         assert.deepEqual(issuesOf(p, 5), { rowNumber: 5, errors: [], warnings: ["Officer is missing: the candidate is not assigned"] });
-        assert.equal(p.summary.invalid, 2);
+        assert.equal(p.summary.invalid, 0);
         assert.deepEqual(p.problems.find((problem) => problem.rowNumber === 2).codes, ["OFFICER_NOT_FOUND"]);
-        assert.equal(chunks[0].counts.created, 2, "the unmatched-officer row and the blank-officer row are imported (unassigned)");
+        assert.equal(chunks[0].counts.created, 4, "every row is imported (unassigned)");
         assert.equal(await prisma.candidateAllocation.count(), 0);
-        assert.equal(await prisma.candidate.count({ where: { passportId: passportOf(1) } }), 1);
         for (const result of [p, chunks[0], finished]) assert.deepEqual(result.unmatchedOfficers, [{ name: "Nobody", rows: 1 }]);
+    });
+
+    test("an existing candidate whose sheet officer is ambiguous, inactive or unknown keeps its holder (warning only)", async () => {
+        await importRows(renumber([row(81), row(82), row(83)]));
+        const { preview: p, chunks } = await importRows(renumber([row(81, { OFFICER: "Nimal" }), row(82, { OFFICER: "Kamal" }), row(83, { OFFICER: "Nobody" })]));
+        assert.deepEqual([p.summary.invalid, p.summary.reassignments, chunks[0].counts.reassigned], [0, 0, 0]);
+        assert.deepEqual(await Promise.all([81, 82, 83].map(allocationOf)), ["u-john", "u-john", "u-john"]);
     });
 
     test("no unmatched officer: unmatchedOfficers is an empty list in the preview and the commit results", async () => {
@@ -180,27 +186,50 @@ describe("OFFICER -> automatic allocation", () => {
         assert.equal(await allocationOf(211), null);
     });
 
-    test("7/8. an existing candidate keeps its allocation (fill-only); a repeated import adds no allocation and no audit", async () => {
+    test("7/8. the same officer again adds nothing; another officer REASSIGNS the candidate (audited like a manual reassignment)", async () => {
         await importRows(renumber([row(71, { OFFICER: "John" })]));
-        const audits = () => prisma.auditLog.count({ where: { action: { in: ["ASSIGN_CANDIDATE", "REASSIGN_CANDIDATE"] }, passportId: passportOf(71) } });
-        assert.equal(await audits(), 1);
+        const audits = (action) => prisma.auditLog.findMany({ where: { action, passportId: passportOf(71) } });
+        assert.equal((await audits("ASSIGN_CANDIDATE")).length, 1);
         const again = await importRows(renumber([row(71, { OFFICER: "John" })]));
         assert.equal(again.preview.summary.noChange, 1);
         assert.equal(again.chunks[0].counts.allocated, 0);
-        assert.equal(await audits(), 1);
+        assert.equal((await audits("ASSIGN_CANDIDATE")).length + (await audits("REASSIGN_CANDIDATE")).length, 1);
         const other = await importRows(renumber([row(71, { OFFICER: "Mary" })]));
-        assert.deepEqual(issuesOf(other.preview, 2).warnings, ["Candidate is already assigned to another user: not reassigned"]);
-        assert.equal(await allocationOf(71), "u-john");
+        assert.deepEqual(issuesOf(other.preview, 2).warnings, ["Candidate was assigned to another user: reassigned to this Officer"]);
+        assert.deepEqual([other.preview.summary.allocations, other.preview.summary.reassignments], [0, 1]);
+        assert.deepEqual([other.preview.actions.officerAssignments, other.preview.actions.officerReassignments], [[], [{ userName: "Mary Perera", rows: 1 }]]);
+        assert.deepEqual([other.chunks[0].counts.allocated, other.chunks[0].counts.reassigned, other.finished.counts.reassigned], [0, 1, 1]);
+        assert.equal(await allocationOf(71), "u-mary");
+        const [reassign] = await audits("REASSIGN_CANDIDATE");
+        assert.deepEqual([reassign.previousStatus, reassign.newStatus, reassign.reason], ["ALLOCATED", "ALLOCATED", "Assigned to Mary Perera"]);
+        assert.deepEqual([JSON.parse(reassign.previousValue), JSON.parse(reassign.newValue)], [{ analystId: "u-john", name: "John Silva" }, { analystId: "u-mary", name: "Mary Perera" }]);
     });
 
-    test("an officer deactivated after the preview: the row fails at commit, nothing is assigned to them", async () => {
+    test("departed and cancelled candidates are reassigned to the sheet's officer too", async () => {
+        await importRows(renumber([row(91, { "VISA STATUS": "Departed" }), row(92, { "VISA STATUS": "Cancelled" })]));
+        const { chunks } = await importRows(renumber([row(91, { OFFICER: "Tara", "VISA STATUS": "Departed" }), row(92, { OFFICER: "Tara", "VISA STATUS": "Cancelled" })]));
+        assert.equal(chunks[0].counts.reassigned, 2);
+        assert.deepEqual([await allocationOf(91), await allocationOf(92)], ["u-tara", "u-tara"]);
+    });
+
+    test("verified details: the sheet's officer is not applied (no reassignment), only reported", async () => {
+        await importRows(renumber([row(93)]));
+        await prisma.candidateVerification.create({ data: { passportId: passportOf(93), detailsVerifiedAt: new Date(), detailsVerifiedById: "admin-ADMIN" } });
+        const { preview: p, chunks } = await importRows(renumber([row(93, { OFFICER: "Mary" })]));
+        assert.ok(issuesOf(p, 2).warnings.includes("Candidate is already assigned to another user: not reassigned"));
+        assert.ok(!issuesOf(p, 2).warnings.includes("Candidate was assigned to another user: reassigned to this Officer"));
+        assert.deepEqual([p.summary.reassignments, chunks[0].counts.reassigned ?? 0], [0, 0]);
+        assert.equal(await allocationOf(93), "u-john");
+    });
+
+    test("an officer deactivated after the preview: the row is still imported at commit (a warning), nothing is assigned to them", async () => {
         const rows = renumber([row(1, { OFFICER: "Tara" })]);
         const p = await preview(rows);
         await prisma.user.update({ where: { adminId: "u-tara" }, data: { status: "INACTIVE" } });
         try {
             const result = await commitChunk({ db: prisma, actor: ADMIN, importId: p.importId, chunkIndex: 0, rows, now: TODAY });
-            assert.equal(result.counts.invalid, 1, "re-checked at commit: now not active");
-            assert.equal(await prisma.candidate.count(), 0);
+            assert.deepEqual([result.counts.created, result.counts.invalid, result.counts.failed, result.counts.allocated], [1, 0, 0, 0], "re-checked at commit: now not active");
+            assert.equal(await allocationOf(1), null);
         } finally {
             await prisma.user.update({ where: { adminId: "u-tara" }, data: { status: "ACTIVE" } });
         }
@@ -664,6 +693,14 @@ describe("notifications sent by a committed import", () => {
         // A repeated finish (double click, retried request) sends nothing again.
         assert.equal((await finishImport({ db: prisma, actor: ADMIN, importId: p.importId })).alreadyFinished, true);
         assert.equal((await a1()).length, 2);
+    });
+
+    test("A1 for a candidate the sheet reassigns: the new holder is notified when the import is finished", async () => {
+        await importRows(renumber([row(1301, { OFFICER: "Tara" }), row(1302, { OFFICER: "Tara" })]));
+        assert.equal(await prisma.notification.count({ where: { type: "A1_NEW_CANDIDATES_ALLOCATED" } }), 0, "a Team Lead officer gets no A1");
+        const { preview: p } = await importRows(renumber([row(1301, { OFFICER: "John" }), row(1302, { OFFICER: "John" })]));
+        const sent = await prisma.notification.findMany({ where: { type: "A1_NEW_CANDIDATES_ALLOCATED" } });
+        assert.deepEqual(sent.map((r) => [r.recipientId, r.message, r.dedupeKey]), [["u-john", "You have received 2 new candidates.", `A1:import:${p.importId}`]]);
     });
 
     test("A1 for an aborted import: the rows it kept are notified once; an import closed with nothing allocated sends nothing", async () => {

@@ -9,8 +9,10 @@
 //           memberships, stages, forms, other Jobs ... found from the database's own foreign keys, so a table added
 //           later is covered too). Otherwise it stays and the reason is recorded.
 //   FILL    the fields the import filled are put back to the EXACT value they had (null stays null, "" stays "")
-//           only if each still holds what the import wrote. A value that was not blank before the import could not
-//           be stored in clear and is never restored.
+//           only if each still holds what the import wrote. A value that was not blank before the import (one the
+//           sheet replaced or cleared) could not be stored in clear and is never restored: its entry is reported as a
+//           conflict (PREVIOUS_VALUE_NOT_RESTORABLE). A candidate the import reassigned goes back to its previous
+//           holder (the user id is stored as it is), only if the Officer still holds it.
 //   LINK    the relationship is removed only if it is still as the import made it.
 //
 // Units (a rollback decides per unit, never half of one):
@@ -364,6 +366,11 @@ async function apply(tx, unit, context, { importId }) {
         }
         case E.ALLOCATION: {
             const passportId = await assessor.passportOf(entry.entityKey);
+            // A reassignment (FILL): back to the previous holder (its id is stored as it is). An allocation the import made: removed.
+            if (entry.op === LEDGER_OP.FILL) {
+                await tx.candidateAllocation.update({ where: { passportId }, data: restore });
+                return { action: "RESTORED", passportId };
+            }
             await tx.candidateAllocation.delete({ where: { passportId } });
             return { action: "DELETED", passportId };
         }

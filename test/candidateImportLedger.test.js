@@ -382,6 +382,25 @@ describe("existing candidates: filled by the import", () => {
         for (const [field, change] of Object.entries(fill.changes)) assert.ok(matchesWritten(field, (await candidateByPassport(1))[field], change, { keyring, ctx: entryContext(fill) }), field);
     });
 
+    test("values the sheet replaced are a SECOND FILL entry (rollbackAction NONE), the previous value only as a keyed digest: not restorable; the filled blanks stay restorable", async () => {
+        await register(1, { surname: "OLDSURNAME" });
+        const existing = await candidateByPassport(1);
+        const { importId } = await importRows(renumber([row(1, 3100)]));
+        assert.equal((await candidateByPassport(1)).otherName, "SYNTHSURNAME1");
+        const fills = of(await ledgerOf(importId), E.CANDIDATE, LEDGER_OP.FILL).filter((e) => e.entityKey === existing.uniqueId);
+        assert.equal(fills.length, 2);
+        const filled = fills.find((e) => e.rollbackAction === ROLLBACK_ACTION.CLEAR_IF_UNCHANGED);
+        const replaced = fills.find((e) => e.rollbackAction === ROLLBACK_ACTION.NONE);
+        assert.ok(filled.changes.address && !filled.changes.otherName);
+        assert.deepEqual(Object.keys(replaced.changes), ["otherName"]);
+        assert.equal(replaced.changes.otherName.before.m, "hmac-sha256", "never the previous value in clear");
+        assert.ok(!JSON.stringify(fills).includes("OLDSURNAME") && !JSON.stringify(fills).includes("SYNTHSURNAME1"));
+        assert.ok(matchesWritten("otherName", "SYNTHSURNAME1", replaced.changes.otherName, { keyring, ctx: entryContext(replaced) }));
+        const results = (await assessImportLedger({ db: prisma, importId, keyring })).entries;
+        assert.deepEqual(results.find((e) => e.changeId === replaced.changeId).reasons, ["PREVIOUS_VALUE_NOT_RESTORABLE"]);
+        assert.equal(results.find((e) => e.changeId === filled.changeId).state, ASSESSMENT.ELIGIBLE);
+    });
+
     test("an existing candidate with nothing to fill is not recorded", async () => {
         await importRows(renumber([row(1, 3100)]));
         const second = await importRows(renumber([row(1, 3100)]));
@@ -934,12 +953,20 @@ describe("the allocation's audit rows are named in its ledger entry", () => {
         assert.equal(new Set(entries.flatMap((e) => e.auditIds)).size, 2, "one each");
     });
 
-    test("an existing allocation is never replaced, so it has no entry and no audit id", async () => {
+    test("an allocation to another user is reassigned: one FILL entry with both holders' ids in clear and the REASSIGN_CANDIDATE audit id", async () => {
         await register(1);
         await prisma.candidateAllocation.create({ data: { passportId: passportOf(1), analystId: "u-anna" } });
         const { importId } = await importRows(renumber([row(1, 3100)]));
-        assert.equal(of(await ledgerOf(importId), E.ALLOCATION).length, 0);
-        assert.equal((await prisma.candidateAllocation.findUnique({ where: { passportId: passportOf(1) } })).analystId, "u-anna");
+        const entries = of(await ledgerOf(importId), E.ALLOCATION);
+        assert.equal(entries.length, 1);
+        const [entry] = entries;
+        assert.deepEqual([entry.op, entry.preExisting, entry.rollbackAction], [LEDGER_OP.FILL, true, ROLLBACK_ACTION.CLEAR_IF_UNCHANGED]);
+        assert.deepEqual(entry.changes, { analystId: { before: "u-anna", after: "u-john" } });
+        const audit = await prisma.auditLog.findUnique({ where: { auditId: entry.auditIds[0] } });
+        assert.deepEqual([audit.action, audit.passportId], ["REASSIGN_CANDIDATE", passportOf(1)]);
+        assert.equal((await prisma.candidateAllocation.findUnique({ where: { passportId: passportOf(1) } })).analystId, "u-john");
+        const result = (await assessImportLedger({ db: prisma, importId, keyring })).entries.find((e) => e.changeId === entry.changeId);
+        assert.equal(result.state, ASSESSMENT.ELIGIBLE, "the previous holder can be given back");
     });
 });
 

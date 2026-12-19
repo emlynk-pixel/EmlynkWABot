@@ -193,7 +193,7 @@ describe("the import flow", () => {
     ];
     const PREVIEW: ImportPreview = {
         importId: "00000000-0000-4000-8000-0000000000aa", chunkSize: 2, chunkCount: 2, expiresAt: "2026-10-29T00:00:00.000Z",
-        summary: { totalRows: 3, new: 2, existing: 0, willFill: 0, noChange: 0, valid: 1, warnings: 1, invalid: 1, duplicates: 0, conflicts: 0, skippedVerified: 0, unknownJobRoles: 0, legacyPassportFormat: 1, whatsappConflicts: 0, fieldsDiffering: 0, ignoredSourceColumns: 90 },
+        summary: { totalRows: 3, new: 2, existing: 0, willFill: 0, noChange: 0, valid: 1, warnings: 1, invalid: 1, duplicates: 0, conflicts: 0, skippedVerified: 0, unknownJobRoles: 0, legacyPassportFormat: 1, whatsappConflicts: 0, fieldsReplaced: 0, reassignments: 0, fieldsDiffering: 0, ignoredSourceColumns: 90 },
         columns: { missingRequired: [], supported: ["PASSPORT NUMBER", "SURNAME", "OTHER NAME"], ignored: [], systemGenerated: [], unresolved: ["FATHER NAME"], unknown: [] },
         problems: [
             { rowNumber: 3, passport: "N9*****12", status: "WARNING", action: "CREATE", codes: ["LEGACY_PASSPORT_FORMAT"] },
@@ -266,14 +266,14 @@ describe("the import flow", () => {
                 [`POST ${BASE}/import/${PREVIEW.importId}/finish`]: finish({ unmatchedOfficers: UNMATCHED }),
             });
             const before = within(dialog.getByRole("note", { name: "Officers not found" }));
-            expect(before.getByText(/No matching user was found for these Officers, so their candidates will be imported Unallocated/)).toBeInTheDocument();
+            expect(before.getByText(/No matching user was found for these Officers, so their candidates are not assigned \(new ones are imported Unallocated; existing ones keep their assignment\)/)).toBeInTheDocument();
             expect(before.getByText('Officer "Synth Kamal" (2 rows)')).toBeInTheDocument();
             expect(before.getByText('Officer "Synth Nimal" (1 row)')).toBeInTheDocument();
 
             await user.click(dialog.getByRole("button", { name: /^Confirm import/ }));
             expect(await dialog.findByText("Import completed.")).toBeInTheDocument();
             const after = within(dialog.getByRole("note", { name: "Officers not found" }));
-            expect(after.getByText(/candidates were imported Unallocated/)).toBeInTheDocument();
+            expect(after.getByText(/candidates were not assigned \(new ones were imported Unallocated/)).toBeInTheDocument();
             expect(after.getAllByRole("listitem").map((li) => li.textContent)).toEqual(['Officer "Synth Kamal" (2 rows)', 'Officer "Synth Nimal" (1 row)']);
         });
 
@@ -284,7 +284,7 @@ describe("the import flow", () => {
                 [`POST ${BASE}/import/${PREVIEW.importId}/chunks/1`]: chunk([{ name: "Synth Kamal", rows: 1 }]),
                 [`POST ${BASE}/import/${PREVIEW.importId}/finish`]: finish(),
             });
-            expect(dialog.getByText(/for this Officer, so its candidates will be imported Unallocated/)).toBeInTheDocument();
+            expect(dialog.getByText(/for this Officer, so its candidates are not assigned/)).toBeInTheDocument();
             await user.click(dialog.getByRole("button", { name: /^Confirm import/ }));
             expect(await dialog.findByText("Import completed.")).toBeInTheDocument();
             expect(within(dialog.getByRole("note", { name: "Officers not found" })).getByText('Officer "Synth Kamal" (3 rows)')).toBeInTheDocument();
@@ -301,7 +301,7 @@ describe("the import flow", () => {
             await user.click(dialog.getByRole("button", { name: /^Confirm import/ }));
             expect(await dialog.findByText("Import completed.")).toBeInTheDocument();
             expect(dialog.queryByRole("note", { name: "Officers not found" })).toBeNull();
-            expect(dialog.queryByText(/imported Unallocated/)).toBeNull();
+            expect(dialog.queryByText(/not assigned/)).toBeNull();
         });
     });
 
@@ -358,6 +358,7 @@ describe("the import flow", () => {
             rowIssues,
             actions: {
                 officers: [{ sheetName: "John", userName: "John Silva", rows: 2 }], officerAssignments: [{ userName: "John Silva", rows: 2 }],
+                officerReassignments: [{ userName: "Mary Perera", rows: 1 }],
                 clients: [{ name: "ABC Construction Ltd", action: "CREATE", rows: 2 }], agents: [{ name: "XYZ Agency", action: "REUSE", rows: 2 }],
                 visa: { VISA_SUBMITTED: 1, DEPARTED: 0 }, tests: 2, testsBlankResultAsPass: 1,
             },
@@ -377,6 +378,7 @@ describe("the import flow", () => {
         const actions = within(dialog).getByRole("list", { name: "Automatic actions" });
         expect(within(actions).getByText('Officer "John" → John Silva (2 rows)')).toBeInTheDocument();
         expect(within(actions).getByText("2 candidates will be assigned to John Silva")).toBeInTheDocument();
+        expect(within(actions).getByText("1 candidate will be reassigned to Mary Perera")).toBeInTheDocument();
         expect(within(actions).getByText('Company "ABC Construction Ltd" → new Client will be created')).toBeInTheDocument();
         expect(within(actions).getByText('Agent "XYZ Agency" → existing Agent matched')).toBeInTheDocument();
         expect(within(actions).getByText('VISA STATUS "Submit" → Visa Submitted (1 candidate)')).toBeInTheDocument();
@@ -425,7 +427,7 @@ describe("duplicate upload protection", () => {
     const rowsOf = (count: number) => Array.from({ length: count }, (_, k) => ({ rowNumber: k + 2, values: { "PASSPORT NUMBER": `N9${String(k).padStart(6, "0")}`, SURNAME: "S", "OTHER NAME": "O" } }));
     const ACTIVE = { importId: IMPORT_ID, status: "COMMITTING", fileName: "legacy.xlsx", totalRows: 250, chunkSize: 100, chunkCount: 3, committedChunks: [0], ownedByYou: true, stale: false, updatedAt: "2026-11-09T04:00:00.000Z" };
     const SOURCE = { [`GET ${BASE}/import/source-columns`]: { status: 200, body: { allowed: ALLOWED, required: REQUIRED } } };
-    const SUMMARY = { new: 1, existing: 0, willFill: 0, noChange: 0, valid: 1, warnings: 0, invalid: 0, duplicates: 0, conflicts: 0, skippedVerified: 0, unknownJobRoles: 0, legacyPassportFormat: 0, whatsappConflicts: 0, fieldsDiffering: 0, ignoredSourceColumns: 0 };
+    const SUMMARY = { new: 1, existing: 0, willFill: 0, noChange: 0, valid: 1, warnings: 0, invalid: 0, duplicates: 0, conflicts: 0, skippedVerified: 0, unknownJobRoles: 0, legacyPassportFormat: 0, whatsappConflicts: 0, fieldsReplaced: 0, reassignments: 0, fieldsDiffering: 0, ignoredSourceColumns: 0 };
     const PREVIEW_OK = (rows: number) => ({
         status: 200,
         body: {
