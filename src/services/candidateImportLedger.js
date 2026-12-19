@@ -10,17 +10,21 @@
 //   entity_type / entity_key   CANDIDATE and its details / allocation: the candidate's unique_id; CANDIDATE_STAGE
 //                              "<unique_id>:<STAGE>"; CLIENT, AGENT, JOB, IMPORT_JOB_GROUP: the row's uuid;
 //                              AGENT_CLIENT "<agentId>:<clientId>"; JOB_CANDIDATE "<jobId>:<unique_id>"; JOB_TYPE: its uuid
-//   op                         CREATE (made by the import), FILL (blank fields of an existing entity filled),
+//   op                         CREATE (made by the import), FILL (fields of an existing entity written: blanks
+//                              filled, or values the sheet replaced; an allocation moved to another holder),
 //                              LINK (a relationship made by the import)
 //   changes                    { field: { before, after } }
 //   rollback_action            DELETE_IF_UNCHANGED | CLEAR_IF_UNCHANGED | NONE: what a rollback may do, and only
-//                              if the record is unchanged since (assessImportLedger tells which entries are)
+//                              if the record is unchanged since (assessImportLedger tells which entries are).
+//                              The fields of an entity the import REPLACED are an entry of their own, NONE: their
+//                              previous values are not kept in clear, so a rollback can't restore them.
 //
 // The two values of a change:
 //   before   the EXACT previous value, as it was: null, "" (empty string) and any other value are different
-//            things and stay different (an import only fills blanks, so it is null or ""; a rollback restores
-//            exactly that, never "some blank"). A personal value that was not blank would be stored as an HMAC
-//            and could not be restored: assessImportLedger flags such an entry (PREVIOUS_VALUE_NOT_RESTORABLE).
+//            things and stay different (a filled blank is null or ""; a rollback restores exactly that, never
+//            "some blank"). A personal value that was not blank (a replaced value) is stored as an HMAC and can
+//            not be restored: assessImportLedger flags such an entry (PREVIOUS_VALUE_NOT_RESTORABLE). An
+//            allocation's previous holder (a user id) is stored as it is, so a reassignment can be undone.
 //   after    what the import wrote. Personal and business values (candidate, details, Client, Agent) are NOT
 //            stored: an entry holds { m: "hmac-sha256", k: <key id>, h: <HMAC> } (importLedgerKeys.js), a keyed
 //            digest bound to the entry, so the ledger is no second copy of personal data and cannot be reversed
@@ -141,7 +145,9 @@ const digestOfEntry = (changes, relatedJobId) => crypto.createHash("sha256").upd
 export function createLedger({ importId, chunkIndex, keyring = null }) {
     const entries = new Map();
     const uniqueIds = new Map();
-    const keyOf = (entry) => `${entry.entityType}|${entry.entityKey}|${entry.op}`;
+    // rollback_action is part of the key: the fields an import FILLED (blank before: restorable) and those it
+    // REPLACED (a previous value not kept in clear: rollbackAction NONE) of one entity are two entries.
+    const keyOf = (entry) => `${entry.entityType}|${entry.entityKey}|${entry.op}|${entry.rollbackAction}`;
     const upper = (passport) => String(passport).toUpperCase();
 
     const ledger = {
@@ -172,7 +178,7 @@ export function createLedger({ importId, chunkIndex, keyring = null }) {
         addCandidateFields(passportId, { rowNumber = null, changes, auditIds = [] }) {
             const uniqueId = ledger.uniqueIdOf(passportId);
             if (!uniqueId) return null;
-            const created = entries.get(`${LEDGER_ENTITY.CANDIDATE}|${uniqueId}|${LEDGER_OP.CREATE}`);
+            const created = entries.get(`${LEDGER_ENTITY.CANDIDATE}|${uniqueId}|${LEDGER_OP.CREATE}|${ROLLBACK_ACTION.DELETE_IF_UNCHANGED}`);
             if (created) {
                 created.changes = { ...changes, ...created.changes };
                 created.auditIds = [...new Set([...created.auditIds, ...auditIds])];

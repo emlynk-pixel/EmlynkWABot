@@ -32,11 +32,11 @@ import { activeJobTypeNames } from "./jobTypeCatalog.js";
 import { setAuditActor } from "./auditActor.js";
 import { RUN_KIND, RUN_TRIGGER } from "./sheetSyncStore.js";
 import { requestSheetSyncRun } from "./sheetSyncStatusService.js";
-import { allocateImportedCandidates } from "./workAllocationService.js";
+import { allocateImportedCandidates, reassignImportedCandidates } from "./workAllocationService.js";
 import { notifyAgentsMissingCountry, notifyCandidatesAllocated, notifyCandidatesCancelled, notifyNewJobs } from "./notificationEvents.js";
 import { AGENT_AUDIT_ACTION, ENTITY_STATUS, auditRow as entityAuditRow } from "./agentService.js";
 import { CLIENT_AUDIT_ACTION } from "./clientService.js";
-import { LEDGER_ENTITY, LEDGER_OP, LEDGER_STATUS, changesOf, createLedger } from "./candidateImportLedger.js";
+import { LEDGER_ENTITY, LEDGER_OP, LEDGER_STATUS, ROLLBACK_ACTION, changesOf, createLedger } from "./candidateImportLedger.js";
 import { LedgerKeyConfigError, readLedgerKeyring } from "./importLedgerKeys.js";
 
 export const IMPORT_CHUNK_SIZE = 100;
@@ -76,7 +76,7 @@ export const IMPORT_COMMIT_LEASE_MS = 2 * 60_000;
 // An import the automatic recovery has taken over (it stopped before it finished): nothing more is accepted for it.
 const recoveryStartedError = () => new CandidateImportError(
     409, "IMPORT_RECOVERY_STARTED",
-    "This import stopped before it finished, so it is being undone automatically. Nothing from it is kept. Upload the sheet again to import it.",
+    "This import stopped before it finished, so it is being undone automatically. Values it replaced can't be restored; everything else it did is undone. Upload the sheet again to import it.",
 );
 const isRecovered = (record) => Boolean(record?.recoveryStatus);
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,100}$/;
@@ -414,7 +414,8 @@ async function flushImportNotices(db, notices, { actor, now }) {
 // them across ALL its chunks (and their row-by-row retries). The chunks are separate requests, so the
 // counts are not kept in memory: they are read from the import's change ledger, which records each
 // allocation the import made in the same transaction as the allocation itself (CANDIDATE_ALLOCATION
-// CREATE, analystId stored as it is), so it is exactly what was committed. Only APPLIED entries count
+// CREATE, or FILL for a candidate reassigned to its Officer: the new holder is notified too; analystId
+// stored as it is), so it is exactly what was committed. Only APPLIED entries count
 // (a rolled-back one is not an allocation any more). Called once, by the request that closes the
 // import (finish or abort: both keep the rows); the dedupe key A1:import:<importId> is per import and
 // recipient, so a repeated close or a retried send adds nothing. Best-effort: never throws.
@@ -424,7 +425,7 @@ async function notifyImportAllocations(db, importId) {
             SELECT c."changes"->'analystId'->>'after' AS "analystId", count(*)::int AS "count"
             FROM "candidate_import_change" c
             WHERE c."import_id" = ${importId}::uuid AND c."entity_type" = ${LEDGER_ENTITY.ALLOCATION}
-              AND c."op" = ${LEDGER_OP.CREATE} AND c."status" = ${LEDGER_STATUS.APPLIED}
+              AND c."op" IN (${LEDGER_OP.CREATE}, ${LEDGER_OP.FILL}) AND c."status" = ${LEDGER_STATUS.APPLIED}
             GROUP BY 1`;
         const counts = rows.filter((row) => row.analystId).map((row) => ({ analystId: row.analystId, count: Number(row.count) }));
         return await notifyCandidatesAllocated(db, { counts, batchId: `import:${importId}` });
@@ -469,23 +470,36 @@ async function executePlans(tx, plans, { importId, actor, now = new Date(), jobG
             }
         });
     }
+    // An existing entity's written fields in the ledger: the filled blanks in one FILL entry (before = the blank that
+    // was there: a rollback restores it), the replaced (or cleared) values in a SECOND FILL entry with rollbackAction
+    // NONE (before = the previous value as a keyed digest, never in clear: a rollback reports it as not restorable).
+    const ledgerWritten = ({ entityType, uniqueId, plan, written, replacedColumns, previous, auditId }) => {
+        const replacedSet = new Set(replacedColumns);
+        const pick = (keep) => Object.fromEntries(Object.entries(written).filter(([field]) => keep(replacedSet.has(field))));
+        const filled = pick((isReplaced) => !isReplaced);
+        const replaced = pick((isReplaced) => isReplaced);
+        const base = { entityType, entityKey: uniqueId, candidateUniqueId: uniqueId, op: LEDGER_OP.FILL, rowNumber: plan.rowNumber, auditIds: [auditId] };
+        if (Object.keys(filled).length) ledger.add({ ...base, changes: changesOf(filled, previous, { hash: true }) });
+        if (Object.keys(replaced).length) ledger.add({ ...base, changes: changesOf(replaced, previous, { hash: true }), rollbackAction: ROLLBACK_ACTION.NONE });
+    };
+    const tallyOf = (written, replacedColumns) => {
+        const replaced = Object.keys(written).filter((field) => replacedColumns.includes(field)).length;
+        return `${Object.keys(written).length - replaced} filled, ${replaced} replaced`;
+    };
     for (const plan of plans.filter((p) => p.action === ROW_ACTION.FILL)) {
-        const { passportId, candidate, details, detailsExists } = plan.write;
+        const { passportId, candidate, details, detailsExists, candidateReplaced = [], detailsReplaced = [] } = plan.write;
         const uniqueId = ledger.uniqueIdOf(passportId);
         if (Object.keys(candidate).length) {
             await tx.candidate.update({ where: { passportId }, data: candidate });
             const audit = auditEntry(actor, {
                 action: "UPDATE_CANDIDATE", passportId, previousStatus: "CREATED", newStatus: "UPDATED",
-                reason: `Blank fields filled from a legacy sheet (bulk import ${importId})`,
-                // The candidate history lists these keys; the values are never recorded.
+                // The import id must stay in the reason: a rollback tells this import's own audit rows by it.
+                reason: `Fields updated from a legacy sheet (bulk import ${importId}): ${tallyOf(candidate, candidateReplaced)}`,
+                // The candidate history lists these keys (filled and replaced); the values are never recorded.
                 newValue: JSON.stringify(Object.fromEntries(Object.keys(candidate).map((f) => [f, null]))),
             });
             audits.push(audit);
-            // before = the blank that was there (the import only fills blanks); after = hashed.
-            ledger.add({
-                entityType: LEDGER_ENTITY.CANDIDATE, entityKey: uniqueId, candidateUniqueId: uniqueId, op: LEDGER_OP.FILL, rowNumber: plan.rowNumber,
-                changes: changesOf(candidate, plan.prior, { hash: true }), auditIds: [audit.auditId],
-            });
+            ledgerWritten({ entityType: LEDGER_ENTITY.CANDIDATE, uniqueId, plan, written: candidate, replacedColumns: candidateReplaced, previous: plan.prior, auditId: audit.auditId });
         }
         if (Object.keys(details).length) {
             if (detailsExists) await tx.candidateAdditionalDetails.update({ where: { passportId }, data: details });
@@ -493,15 +507,19 @@ async function executePlans(tx, plans, { importId, actor, now = new Date(), jobG
             const audit = auditEntry(actor, {
                 action: detailsExists ? "UPDATE_ADDITIONAL_DETAILS" : "CREATE_ADDITIONAL_DETAILS", passportId,
                 previousStatus: detailsExists ? "EXISTS" : "NONE", newStatus: detailsExists ? "UPDATED" : "CREATED",
-                reason: `Blank additional details filled from a legacy sheet (bulk import ${importId})`,
+                reason: `Additional details updated from a legacy sheet (bulk import ${importId}): ${tallyOf(details, detailsExists ? detailsReplaced : [])}`,
                 newValue: JSON.stringify({ importId, fields: Object.keys(details) }),
             });
             audits.push(audit);
             // A details row that did not exist is CREATED by the import (a rollback may delete it); an existing one is FILLED.
-            ledger.add({
-                entityType: LEDGER_ENTITY.DETAILS, entityKey: uniqueId, candidateUniqueId: uniqueId, op: detailsExists ? LEDGER_OP.FILL : LEDGER_OP.CREATE, rowNumber: plan.rowNumber,
-                changes: changesOf(details, detailsExists ? plan.prior?.additionalDetails : null, { hash: true }), auditIds: [audit.auditId],
-            });
+            if (detailsExists) {
+                ledgerWritten({ entityType: LEDGER_ENTITY.DETAILS, uniqueId, plan, written: details, replacedColumns: detailsReplaced, previous: plan.prior?.additionalDetails, auditId: audit.auditId });
+            } else {
+                ledger.add({
+                    entityType: LEDGER_ENTITY.DETAILS, entityKey: uniqueId, candidateUniqueId: uniqueId, op: LEDGER_OP.CREATE, rowNumber: plan.rowNumber,
+                    changes: changesOf(details, null, { hash: true }), auditIds: [audit.auditId],
+                });
+            }
         }
     }
     const effects = new Map(plans.map((plan) => [plan.rowNumber, {}]));
@@ -520,22 +538,29 @@ const passportOfPlan = (plan) => plan.write.passportId ?? plan.write.candidate.p
 const stageOf = (existing, stage) => existing?.stages?.find((row) => row.stage === stage) ?? null;
 const isoDayOf = (value) => (value instanceof Date ? value.toISOString().slice(0, 10) : value ?? null);
 
-// Allocation (to the OFFICER), the Test details, the visa stage and Departed of the CREATE / FILL rows, all
-// fill-only (planned in candidateImportClassifier.js against this transaction's own snapshot).
+// Allocation (to the OFFICER: allocated, or reassigned from another holder), the Test details, the visa stage and
+// Departed of the CREATE / FILL rows; all but the allocation fill-only (planned in candidateImportClassifier.js
+// against this transaction's own snapshot).
 async function executeExtras(tx, plans, { importId, actor, audits, effects, now, ledger, notices }) {
     const writing = plans.filter((plan) => plan.write?.extras && (plan.action === ROW_ACTION.CREATE || plan.action === ROW_ACTION.FILL));
-    const entries = writing.filter((plan) => plan.write.extras.allocation).map((plan) => ({ passportId: passportOfPlan(plan), analystId: plan.write.extras.allocation.analystId }));
+    const allocating = writing.filter((plan) => plan.write.extras.allocation);
+    const entryOf = (plan) => ({ passportId: passportOfPlan(plan), analystId: plan.write.extras.allocation.analystId, previousAnalystId: plan.write.extras.allocation.previousAnalystId ?? null });
     const allocationAudits = new Map();
-    const allocated = new Set(await allocateImportedCandidates(tx, { actor, entries, auditIds: allocationAudits }));
-    // Each allocation made (an existing holder is never replaced: only the candidates allocated here are recorded),
-    // with the ASSIGN_CANDIDATE audit row allocateImportedCandidates wrote for it.
-    for (const plan of writing) {
+    // Unallocated candidates: allocated (one that got a holder meanwhile keeps it).
+    const allocated = new Set(await allocateImportedCandidates(tx, { actor, entries: allocating.filter((p) => !p.write.extras.allocation.previousAnalystId).map(entryOf), auditIds: allocationAudits }));
+    // Candidates held by another user: moved to the Officer, only while the holder is still the one planned (compare-and-swap).
+    const reassigned = new Set(await reassignImportedCandidates(tx, { actor, entries: allocating.filter((p) => p.write.extras.allocation.previousAnalystId).map(entryOf), auditIds: allocationAudits }));
+    // Each allocation made (CREATE: a rollback deletes it) and each reassignment (FILL: a rollback gives the candidate back to
+    // the previous holder; user ids are stored as they are), with the ASSIGN_CANDIDATE / REASSIGN_CANDIDATE audit row.
+    for (const plan of allocating) {
         const passportId = passportOfPlan(plan);
-        if (!plan.write.extras.allocation || !allocated.has(passportId)) continue;
+        const { analystId, previousAnalystId } = plan.write.extras.allocation;
+        const moved = Boolean(previousAnalystId) && reassigned.has(passportId);
+        if (!moved && !(!previousAnalystId && allocated.has(passportId))) continue;
         const uniqueId = ledger.uniqueIdOf(passportId);
         ledger.add({
-            entityType: LEDGER_ENTITY.ALLOCATION, entityKey: uniqueId, candidateUniqueId: uniqueId, op: LEDGER_OP.CREATE, rowNumber: plan.rowNumber,
-            changes: changesOf({ analystId: plan.write.extras.allocation.analystId }, null, { hash: false }),
+            entityType: LEDGER_ENTITY.ALLOCATION, entityKey: uniqueId, candidateUniqueId: uniqueId, op: moved ? LEDGER_OP.FILL : LEDGER_OP.CREATE, rowNumber: plan.rowNumber,
+            changes: changesOf({ analystId }, moved ? { analystId: previousAnalystId } : null, { hash: false }),
             auditIds: allocationAudits.has(passportId) ? [allocationAudits.get(passportId)] : [],
         });
     }
@@ -569,6 +594,7 @@ async function executeExtras(tx, plans, { importId, actor, audits, effects, now,
         const { test, stages } = plan.write.extras;
         const effect = effects.get(plan.rowNumber);
         if (allocated.has(passportId)) effect.allocated = 1;
+        if (reassigned.has(passportId)) effect.reassigned = 1;
         if (test) {
             // Completion follows the central rule (stageCompletion.js) applied to the stored row plus what the import fills.
             const stored = stageOf(plan.prior, "TEST_DETAILS");
@@ -736,7 +762,7 @@ const OUTCOME_BY_ACTION = { [ROW_ACTION.CREATE]: ROW_OUTCOME.CREATED, [ROW_ACTIO
 const OUTCOME_BY_STATUS = { [ROW_STATUS.INVALID]: ROW_OUTCOME.INVALID, [ROW_STATUS.DUPLICATE]: ROW_OUTCOME.DUPLICATE, [ROW_STATUS.CONFLICT]: ROW_OUTCOME.CONFLICT };
 
 // { r: row number, o: outcome, c: reason codes, w: had a warning, e?: what else was written, u?: unmatched officer }
-// e: { allocated, testSet, stagesCompleted, departed, outcome, clientCreated, agentCreated } (only the non-zero ones)
+// e: { allocated, reassigned, testSet, stagesCompleted, departed, outcome, clientCreated, agentCreated } (only the non-zero ones)
 // u: the sheet's OFFICER of an imported row that matched no user (the commit result's unmatchedOfficers).
 function outcomeOf(plan, effect = {}) {
     const outcome = { r: plan.rowNumber, o: OUTCOME_BY_ACTION[plan.action] ?? OUTCOME_BY_STATUS[plan.status] ?? ROW_OUTCOME.FAILED, c: plan.codes, w: plan.status === ROW_STATUS.WARNING };
@@ -766,7 +792,7 @@ export function countOutcomes(rows) {
 
 // Result count -> the per-row effect it adds up (outcomeOf).
 const EFFECT_COUNTS = Object.freeze({
-    allocated: "allocated", testsSet: "testSet", stagesCompleted: "stagesCompleted", departed: "departed", outcomes: "outcome", jobsCreated: "jobCreated", jobAssignments: "jobAssigned", clientsCreated: "clientCreated", agentsCreated: "agentCreated",
+    allocated: "allocated", reassigned: "reassigned", testsSet: "testSet", stagesCompleted: "stagesCompleted", departed: "departed", outcomes: "outcome", jobsCreated: "jobCreated", jobAssignments: "jobAssigned", clientsCreated: "clientCreated", agentsCreated: "agentCreated",
 });
 
 const chunkResult = (rows) => {
@@ -795,7 +821,7 @@ const uniqueTarget = (error) => {
     return Array.isArray(target) ? target.join(",") : String(target ?? "");
 };
 const failureCode = (error) => {
-    // The officer was deactivated after the preview (allocateImportedCandidates).
+    // An OFFICER_ error code (allocateImportedCandidates no longer throws one: an inactive officer is skipped).
     if (/^OFFICER_/.test(error?.code ?? "")) return error.code;
     if (!isUniqueViolation(error)) return "DB_ERROR";
     const target = uniqueTarget(error);

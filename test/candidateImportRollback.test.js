@@ -262,7 +262,7 @@ describe("an import that filled blanks of existing candidates", () => {
         assert.equal(details, null, "a details row the import created is removed");
     });
 
-    test("a Client's registration number goes back to exactly what it was (null / empty string); an existing allocation is never touched", async () => {
+    test("a Client's registration number goes back to exactly what it was (null / empty string); a reassigned candidate goes back to its holder", async () => {
         const agent = await prisma.agent.create({ data: { name: "Synth Agency", countryCode: "RO" } });
         const [emptied, nulled] = [
             await prisma.client.create({ data: { name: "Synth Builders", registrationNumber: "" } }),
@@ -275,12 +275,44 @@ describe("an import that filled blanks of existing candidates", () => {
             row(1, 3100, "11.07.2026", { "COMPANY NUMBER": "REG-1" }),
             row(2, 3200, "11.07.2026", { COMPANY: "Other Builders", "COMPANY NUMBER": "REG-2" }),
         ]));
+        assert.equal((await prisma.candidateAllocation.findUnique({ where: { passportId: passportOf(1) } })).analystId, "u-john", "reassigned by the sheet");
         const report = await rollback(p);
         assert.equal(report.status, "ROLLED_BACK");
         assert.strictEqual((await prisma.client.findUnique({ where: { id: emptied.id } })).registrationNumber, "");
         assert.strictEqual((await prisma.client.findUnique({ where: { id: nulled.id } })).registrationNumber, null);
         assert.equal((await prisma.candidateAllocation.findUnique({ where: { passportId: passportOf(1) } })).analystId, "u-anna");
         assert.deepEqual([(await counts()).clients, (await counts()).agents], [2, 1], "Clients and Agents that existed before stay");
+    });
+
+    test("values the sheet replaced (or cleared) can't be restored and are reported as conflicts; filled blanks and the reassignment are undone", async () => {
+        await register(1, { surname: "OLDSURNAME" });
+        await prisma.candidateAllocation.create({ data: { passportId: passportOf(1), analystId: "u-anna" } });
+        const p = await importRows(renumber([row(1, 3100)]));
+        assert.deepEqual([(await candidateByPassport(1)).otherName, (await candidateByPassport(1)).address], ["SYNTHSURNAME1", "1 Synthetic Road"]);
+        const preview = await previewRollback({ db: prisma, actor: ADMIN, importId: p.importId, keyring });
+        assert.equal(preview.reasons.PREVIOUS_VALUE_NOT_RESTORABLE, 1);
+        const report = await rollback(p);
+        assert.equal(report.status, "ROLLED_BACK_WITH_CONFLICTS");
+        assert.deepEqual(report.reasons, { PREVIOUS_VALUE_NOT_RESTORABLE: 1 });
+        assert.deepEqual(report.conflicts, [{ entityType: E.CANDIDATE, op: LEDGER_OP.FILL, rowNumber: 2, reasons: ["PREVIOUS_VALUE_NOT_RESTORABLE"] }]);
+        const after = await candidateByPassport(1);
+        assert.equal(after.otherName, "SYNTHSURNAME1", "the replaced value stays as the sheet wrote it");
+        assert.equal(after.address, null, "the filled blank is blank again");
+        assert.equal((await prisma.candidateAllocation.findUnique({ where: { passportId: passportOf(1) } })).analystId, "u-anna", "back to the previous holder");
+        assert.ok(!JSON.stringify(report).includes("OLDSURNAME"));
+    });
+
+    test("an overwritten N/A is recorded like a replaced value: a rollback reports it and never silently turns it into null", async () => {
+        await register(1);
+        await prisma.candidate.update({ where: { passportId: passportOf(1) }, data: { address: "N/A", otherName: "SAMESURNAME" } });
+        const p = await importRows(renumber([row(1, 3100)]));
+        assert.equal((await candidateByPassport(1)).address, "1 Synthetic Road");
+        const report = await rollback(p);
+        assert.equal(report.status, "ROLLED_BACK_WITH_CONFLICTS");
+        assert.ok(report.reasons.PREVIOUS_VALUE_NOT_RESTORABLE >= 1);
+        const after = await candidateByPassport(1);
+        assert.notEqual(after.address, null, "not nulled: the sheet's value stays");
+        assert.equal(after.address, "1 Synthetic Road");
     });
 });
 

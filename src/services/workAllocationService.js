@@ -29,8 +29,8 @@ export { MAX_DERIVED_FILTER_CANDIDATES } from "./candidateService.js";
 //   REASSIGN_CANDIDATE   Analyst A -> Analyst B
 //   UNASSIGN_CANDIDATE   Analyst -> unallocated
 // The Analyst's access follows the row on every request (candidateAccess.js).
-// The bulk import also allocates, to the sheet's OFFICER, who may hold any role
-// (allocateImportedCandidates). Such a holder is listed with the unavailable
+// The bulk import also allocates and reassigns, to the sheet's OFFICER, who may hold any role
+// (allocateImportedCandidates, reassignImportedCandidates). Such a holder is listed with the unavailable
 // Analysts here, so their candidates can still be found and moved.
 //
 // Who may RECEIVE candidates (allocationTargetRoles): ACTIVE Analysts and ACTIVE Team Leads, whoever is
@@ -432,9 +432,10 @@ export async function assignCandidates({ db, actor, candidateIds, allocations, r
 // Bulk candidate import (candidateImportService.js): each row's OFFICER, already matched to ONE user
 // in the preview. Inside the caller's transaction. The officer can hold any role (the sheet's officer
 // is whoever handles the candidate), but must still be ACTIVE: checked here under FOR SHARE, so a
-// deactivation can't slip in (the chunk then fails and is retried row by row); one deleted meanwhile
-// is skipped (that candidate stays unallocated). Fill-only: a candidate
-// that is already allocated (to anyone) keeps its allocation. ASSIGN_CANDIDATE is audited as for a
+// deactivation can't slip in. One deactivated or deleted meanwhile is skipped (that candidate stays
+// unallocated, as OFFICER_NOT_ACTIVE / OFFICER_NOT_FOUND are warnings in the import's plan: the row is
+// still imported). Only unallocated candidates: one that is already allocated (to anyone) keeps its
+// allocation (a reassignment is reassignImportedCandidates). ASSIGN_CANDIDATE is audited as for a
 // manual allocation. entries: [{ passportId, analystId }]. Returns the passport IDs allocated.
 // auditIds (optional Map): receives passportId -> the audit_logs id of that ASSIGN_CANDIDATE row, so the import's
 // change ledger can name the audit row of each allocation it made (the import's A1 notification is
@@ -445,12 +446,7 @@ export async function allocateImportedCandidates(tx, { actor, entries, auditIds 
     const rows = await tx.$queryRaw`
         SELECT "admin_id" AS "adminId", "name", "status" FROM "user"
         WHERE "admin_id" = ANY(${officerIds}) FOR SHARE`;
-    const officers = new Map(rows.map((row) => [row.adminId, row]));
-    for (const user of officers.values()) {
-        if (user.status !== USER_STATUS.ACTIVE) throw new CandidateError(409, "OFFICER_NOT_ACTIVE", `${user.name} is not an active user. Nothing was changed.`);
-    }
-    // An officer who no longer exists matches no user, as in the import's plan (OFFICER_NOT_FOUND is a
-    // warning there): that candidate is imported unallocated.
+    const officers = new Map(rows.filter((row) => row.status === USER_STATUS.ACTIVE).map((row) => [row.adminId, row]));
     const known = entries.filter((entry) => officers.has(entry.analystId));
     if (!known.length) return [];
     const taken = new Set((await tx.candidateAllocation.findMany({
@@ -463,6 +459,46 @@ export async function allocateImportedCandidates(tx, { actor, entries, auditIds 
     await audit(tx, rowsToAudit);
     for (const row of rowsToAudit) auditIds?.set(row.passportId, row.auditId);
     return fresh.map((entry) => entry.passportId);
+}
+
+// Bulk candidate import: a candidate the sheet names another OFFICER for than its current holder is moved to that
+// officer (the sheet is the source of truth for who handles the candidate). Inside the caller's transaction.
+// entries: [{ passportId, analystId (the officer), previousAnalystId (the holder the plan saw) }]. The officers are
+// locked FOR SHARE: one deactivated or deleted meanwhile is skipped (the candidate keeps its holder). Compare-and-swap:
+// a candidate is moved only while it is still held by previousAnalystId (one moved or unassigned since the plan
+// keeps what someone else did). One statement per (holder, officer) pair, never one per candidate.
+// REASSIGN_CANDIDATE is audited as for a manual reassignment. Returns the passport IDs moved; auditIds (optional Map)
+// receives passportId -> the audit_logs id of its REASSIGN_CANDIDATE row.
+export async function reassignImportedCandidates(tx, { actor, entries, auditIds = null }) {
+    if (!entries.length) return [];
+    const userIds = [...new Set(entries.flatMap((entry) => [entry.analystId, entry.previousAnalystId]))];
+    const rows = await tx.$queryRaw`
+        SELECT "admin_id" AS "adminId", "name", "status" FROM "user"
+        WHERE "admin_id" = ANY(${userIds}) FOR SHARE`;
+    const users = new Map(rows.map((row) => [row.adminId, row]));
+    const usable = entries.filter((entry) => users.get(entry.analystId)?.status === USER_STATUS.ACTIVE && entry.previousAnalystId && entry.previousAnalystId !== entry.analystId);
+    const pairs = new Map();
+    for (const entry of usable) {
+        const key = `${entry.previousAnalystId}\u0000${entry.analystId}`;
+        if (!pairs.has(key)) pairs.set(key, { from: entry.previousAnalystId, to: entry.analystId, passportIds: [] });
+        pairs.get(key).passportIds.push(entry.passportId);
+    }
+    const now = new Date();
+    const moved = [];
+    for (const { from, to, passportIds } of pairs.values()) {
+        const updated = await tx.$queryRaw`
+            UPDATE "candidate_allocation" SET "analyst_id" = ${to}, "assigned_date" = ${now}
+            WHERE "passport_id" = ANY(${passportIds}) AND "analyst_id" = ${from}
+            RETURNING "passport_id" AS "passportId"`;
+        for (const row of updated) moved.push({ passportId: row.passportId, from, to });
+    }
+    const rowsToAudit = moved.map((entry) => auditRow({
+        actor, action: ALLOCATION_AUDIT_ACTION.REASSIGN, passportId: entry.passportId,
+        from: users.get(entry.from) ?? { adminId: entry.from, name: entry.from }, to: users.get(entry.to),
+    }));
+    await audit(tx, rowsToAudit);
+    for (const row of rowsToAudit) auditIds?.set(row.passportId, row.auditId);
+    return moved.map((entry) => entry.passportId);
 }
 
 // Returns the candidates to Unallocated, all or nothing. Candidates that are

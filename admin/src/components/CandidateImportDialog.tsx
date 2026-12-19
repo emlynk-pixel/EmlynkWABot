@@ -64,6 +64,7 @@ function AutomaticActions({ actions }: { actions: ImportActions }) {
     const lines: string[] = [];
     for (const o of actions.officers) lines.push(`Officer "${o.sheetName}" → ${o.userName} (${plural(o.rows, "row")})`);
     for (const a of actions.officerAssignments) lines.push(`${plural(a.rows, "candidate")} will be assigned to ${a.userName}`);
+    for (const a of actions.officerReassignments ?? []) lines.push(`${plural(a.rows, "candidate")} will be reassigned to ${a.userName}`);
     for (const c of actions.clients) lines.push(`Company "${c.name}" → ${c.action === "CREATE" ? "new Client will be created" : "existing Client"}`);
     for (const a of actions.agents) lines.push(`Agent "${a.name}" → ${a.action === "CREATE" ? "new Agent will be created (country not set)" : "existing Agent matched"}`);
     if (actions.visa.VISA_SUBMITTED) lines.push(`VISA STATUS "Submit" → Visa Submitted (${plural(actions.visa.VISA_SUBMITTED, "candidate")})`);
@@ -91,8 +92,8 @@ function UnmatchedOfficersWarning({ officers, done }: { officers: UnmatchedOffic
     return (
         <div role="note" aria-label="Officers not found" className="mt-4 rounded-lg border border-review-border bg-review-bg px-4 py-3 text-body-sm text-review">
             <p>
-                No matching user was found for {officers.length === 1 ? "this Officer" : "these Officers"}, so {officers.length === 1 ? "its" : "their"} candidates
-                {done ? " were" : " will be"} imported Unallocated:
+                No matching user was found for {officers.length === 1 ? "this Officer" : "these Officers"}, so {officers.length === 1 ? "its" : "their"} candidates {done ? "were" : "are"} not assigned
+                {" "}(new ones {done ? "were" : "are"} imported Unallocated; existing ones keep their assignment):
             </p>
             <ul className="mt-1 list-disc pl-5">
                 {officers.map((o) => <li key={o.name}>Officer "{o.name}" ({plural(o.rows, "row")})</li>)}
@@ -390,7 +391,7 @@ export function CandidateImportDialog({ onClose }: { onClose: () => void }) {
                 {activeImport?.status === "ROLLING_BACK" && (
                     <div role="alert" aria-label="Rollback in progress" className="mt-3 rounded-lg border border-review-border bg-review-bg px-4 py-3 text-body-sm text-review">
                         {activeImport.recovery ? (
-                            <p>Your import {activeImport.fileName} stopped before it finished, so it is being undone automatically. Nothing from it is kept.</p>
+                            <p>Your import {activeImport.fileName} stopped before it finished, so it is being undone automatically. Values the import replaced cannot be restored.</p>
                         ) : (
                             <p>A rollback of your import {activeImport.fileName} was interrupted. Nothing is half done: continue it to finish.</p>
                         )}
@@ -445,7 +446,7 @@ export function CandidateImportDialog({ onClose }: { onClose: () => void }) {
                     <Tile label="Total rows" value={summary.totalRows} />
                     <Tile label="New candidates" value={summary.new} />
                     <Tile label="Existing candidates" value={summary.existing} />
-                    <Tile label="Existing: blanks to fill" value={summary.willFill} />
+                    <Tile label="Existing: to update" value={summary.willFill} />
                     <Tile label="Valid" value={summary.valid} />
                     <Tile label="Warnings" value={summary.warnings} tone="review" />
                     <Tile label="Invalid" value={summary.invalid} tone="critical" />
@@ -458,9 +459,10 @@ export function CandidateImportDialog({ onClose }: { onClose: () => void }) {
                     {jobGroups.length > 0 && <Tile label="Existing Jobs reused" value={summary.jobsReused ?? 0} />}
                 </dl>
                 <p className="mt-3 text-body-sm text-ink-muted">
-                    Existing candidates only get empty fields filled; nothing already recorded is overwritten
-                    {summary.fieldsDiffering ? ` (${formatNumber(summary.fieldsDiffering)} recorded values differ from the sheet and are kept)` : ""}.
-                    Documents are not imported; an assignment, test or visa stage already recorded is kept.
+                    Existing candidates are updated from the sheet: empty fields are filled and different values are replaced ({formatNumber(summary.fieldsReplaced ?? 0)} values).
+                    {summary.fieldsDiffering ? ` (${formatNumber(summary.fieldsDiffering)} kept)` : ""}
+                    {" "}Empty cells never clear anything. NIC, documents and verified candidates' details and officer are not changed.
+                    The Officer assigns or reassigns the candidate; test details, visa stages and company numbers already recorded are kept.
                     {columns.unresolved.length ? ` Not imported (meaning unconfirmed): ${columns.unresolved.join(", ")}.` : ""}
                 </p>
 
@@ -574,12 +576,13 @@ export function CandidateImportDialog({ onClose }: { onClose: () => void }) {
             <dl aria-label="Import result" className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <Tile label="Total rows" value={result.totalRows} />
                 <Tile label="Created" value={c.created ?? 0} />
-                <Tile label="Updated (blanks filled)" value={c.filled ?? 0} />
+                <Tile label="Updated" value={c.filled ?? 0} />
                 <Tile label="Unchanged" value={c.noChange ?? 0} />
                 <Tile label="Skipped" value={(c.invalid ?? 0) + (c.duplicates ?? 0) + (c.conflicts ?? 0) + (c.skippedVerified ?? 0)} tone="review" />
                 <Tile label="Warnings" value={c.warnings ?? 0} tone="review" />
                 <Tile label="Failed" value={(c.failed ?? 0) + (c.uncommittedRows ?? 0)} tone="critical" />
                 <Tile label="Assignments created" value={c.allocated ?? 0} />
+                <Tile label="Assignments changed" value={c.reassigned ?? 0} />
                 <Tile label="Tests set" value={c.testsSet ?? 0} />
                 <Tile label="Visa stages completed" value={c.stagesCompleted ?? 0} />
                 <Tile label="Departed" value={c.departed ?? 0} />
@@ -602,7 +605,7 @@ export function CandidateImportDialog({ onClose }: { onClose: () => void }) {
             )}
             <DialogError message={error} />
             <div className="mt-5 flex justify-end gap-2">
-                {(c.created ?? 0) + (c.filled ?? 0) + (c.jobAssignments ?? 0) > 0 && (
+                {(c.created ?? 0) + (c.filled ?? 0) + (c.reassigned ?? 0) + (c.jobAssignments ?? 0) > 0 && (
                     <button type="button" className={secondaryButton} onClick={() => setStep({ kind: "rollback", importId: result.importId })}>Roll back this import…</button>
                 )}
                 <button type="button" className={primaryButton} onClick={onClose}>Close</button>

@@ -5,9 +5,9 @@
 // Both get the messages from the preview response (rowIssues / problems), built here.
 //
 // Severity:
-//   ERROR    the row is NOT imported (the candidate can't be identified or registered safely, or
-//            the business said so: an ambiguous or inactive officer)
-//   WARNING  the row is imported; the value named was dropped, ignored or needs a look
+//   ERROR    the row is NOT imported (the candidate can't be identified or registered safely)
+//   WARNING  the row is imported; the value named was dropped, ignored, replaced or needs a look.
+//            An Officer problem is never an error: the row is imported and its assignment is not changed.
 // Messages hold no cell value: only the column's header and the reason. "{column}" is the header of
 // the field the issue is about.
 
@@ -56,15 +56,18 @@ export const ISSUE_CATALOG = Object.freeze({
     INVALID_FAMILY_PASSPORT: { severity: W, message: "{column} is not valid" },
     MARRIED_WITHOUT_SPOUSE_NAME: { severity: W, message: "Married, but Emlynk has no spouse name: marital status not imported" },
     SPOUSE_DETAILS_NOT_MARRIED: { severity: W, message: "Spouse details given, but not married: spouse details not imported" },
+    SPOUSE_DETAILS_CLEARED: { severity: W, message: "Marital status changed by the sheet: spouse/child details cleared" },
     // The file and the database
     DUPLICATE_SOURCE_ROW: { severity: E, message: "Passport number appears on more than one row" },
     NIC_CONFLICT: { severity: E, message: "NIC number belongs to another candidate, or differs from this candidate's NIC" },
     SKIPPED_VERIFIED: { severity: W, message: "Candidate details are verified in Emlynk: details not changed (the Test details and a visa status are still applied)" },
     // Officer
     OFFICER_MISSING: { severity: W, message: "Officer is missing: the candidate is not assigned" },
-    OFFICER_NOT_FOUND: { severity: W, message: "Officer does not match a system user: the candidate is imported unallocated" },
-    OFFICER_AMBIGUOUS: { severity: E, message: "Officer matches more than one active user with that first name" },
-    OFFICER_NOT_ACTIVE: { severity: E, message: "Officer matches a user who is not active" },
+    OFFICER_NOT_FOUND: { severity: W, message: "Officer does not match a system user: assignment not changed (a new candidate is imported unallocated)" },
+    OFFICER_AMBIGUOUS: { severity: W, message: "Officer matches more than one active user with that first name: assignment not changed" },
+    OFFICER_NOT_ACTIVE: { severity: W, message: "Officer matches a user who is not active: assignment not changed" },
+    OFFICER_REASSIGNED: { severity: W, message: "Candidate was assigned to another user: reassigned to this Officer" },
+    // Only for a candidate whose details are verified (its Officer is not applied).
     OFFICER_DIFFERS: { severity: W, message: "Candidate is already assigned to another user: not reassigned" },
     // Visa and Test
     FINAL_STATUS_KEPT: { severity: W, message: "Emlynk already has a different final status (Departed, Visa Not Going, Cancelled or Rejected): not changed" },

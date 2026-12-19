@@ -8,16 +8,30 @@
 //   the passport appears more than once in the file                  -> DUPLICATE_SOURCE_ROW (every occurrence; none imported)
 //   the WhatsApp number belongs to another candidate / passport     -> the row goes on WITHOUT it (WHATSAPP_CONFLICT)
 //
-// Existing candidates: FILL BLANKS ONLY. A field is written only when the record's value is empty
-// and the imported value is valid; a non-empty field is never overwritten (a different value is only
-// counted). A record whose details are verified is never changed (SKIPPED_VERIFIED): a change would
+// Existing candidates: THE SHEET WINS (it was verified by hand). A valid sheet value fills a blank AND
+// replaces a different stored value (mergeSheetValues; format-only differences, e.g. phone formats,
+// a date's time or letter case, are not differences). A blank or invalid cell never clears anything
+// (the validator drops invalid values). Never replaced: the NIC (a different one is NIC_CONFLICT) and a
+// real OTHER NAME by the placeholder "N/A" (OTHER_NAMES_NOT_APPLICABLE): those only fill a blank, a
+// different stored value is kept and counted (`differing`). The marital status is the sheet's too: a
+// status that is not Married clears the stored spouse details, Single also the child names
+// (SPOUSE_DETAILS_CLEARED), as the record's rules require (candidateAdditionalDetailsService.js).
+// A stored placeholder ("N/A", "NA", "-") counts as empty: the sheet's value fills it (counted as filled; the
+// sheet's own N/A over it is no change; a blank cell never clears it). The NIC check treats it as no NIC.
+// The ledger keeps no previous personal value in clear, so a replaced or cleared value can't be
+// restored by a rollback (it is reported as a conflict); a filled blank can. An overwritten "N/A" is
+// recorded like a replaced value (not restorable, never silently turned into null by a rollback).
+// A record whose details are verified is never changed (SKIPPED_VERIFIED): a change would
 // clear its verification (migration 20261022120000), which an import must not do silently.
 // Never touched: passport, unique ID, documents, verification, jobs, form data.
 //
-// Process columns (`write.extras`, also fill-only, also never for a verified record):
+// Process columns (`write.extras`, never for a verified record except the Test and visa status):
 //   OFFICER          matched by first name to ONE active user (any role); the candidate is allocated
-//                    to them when it has no allocation (an allocation to someone else: OFFICER_DIFFERS).
-//                    No match / several / not active: an ERROR, the row is not imported.
+//                    to them, or REASSIGNED to them from another holder (OFFICER_REASSIGNED; departed and
+//                    cancelled candidates too). A verified candidate keeps its holder (OFFICER_DIFFERS).
+//                    No match / several / not active: a WARNING, the row is imported and its assignment is
+//                    not changed (a new candidate is imported unallocated).
+//   Test details, VISA STATUS, Client / Agent / Company Number: FILL-ONLY, as below.
 //   VISA STATUS      the candidate's Status (candidateWorkflowStatus.js):
 //                    Submit completes the Visa submission stage, Got Visa the Visa approval stage (a
 //                    completed stage stays as it is);
@@ -39,18 +53,20 @@
 import { ROLES } from "../middleware/requireRole.js";
 import { USER_STATUS } from "../middleware/requireActiveUser.js";
 import { ROW_STATUS, toColumns } from "./candidateImportRowValidator.js";
-import { firstNameKey, orgKey, phoneDigits } from "./candidateImportNormalizers.js";
+import { firstNameKey, isNotApplicable, orgKey, phoneDigits } from "./candidateImportNormalizers.js";
 import { activeJobTypeNames } from "./jobTypeCatalog.js";
 import { jobMembership } from "./importJobGroups.js";
 import { formatTestId } from "./testId.js";
 
 export const ROW_ACTION = Object.freeze({ CREATE: "CREATE", FILL: "FILL", NO_CHANGE: "NO_CHANGE", SKIP_VERIFIED: "SKIP_VERIFIED", NONE: "NONE" });
 
-// The detail columns the importer reads and may fill (plus wife_full_name, for the Married rule).
+// The detail columns the importer reads and may write (plus wife_full_name and the child names, for the
+// marital status rules: never imported, only cleared when the sheet's marital status excludes them).
 const DETAIL_COLUMNS = Object.freeze([
     "nameAsInPassport", "maritalStatus", "bloodGroup", "height", "weightKg", "tshirtSize", "pantSize", "shoeSize", "englishKnowledge", "email",
     "city", "district", "dsDivision", "gnDivision", "otherJobSkills", "otherJobSkills2", "fatherBirthday", "fatherPassportNumber", "fatherAlive",
     "motherBirthday", "motherPassportNumber", "motherAlive", "wifeBirthday", "spousePassportNumber", "wifeFullName",
+    "child1Name", "child2Name", "child3Name",
     "guardianName", "guardianRelationship", "guardianNic", "guardianBirthday", "guardianPhone", "guardianAddress",
 ]);
 const CANDIDATE_COLUMNS = Object.freeze([
@@ -58,7 +74,11 @@ const CANDIDATE_COLUMNS = Object.freeze([
     "passportIssueDate", "passportExpiryDate", "sex", "job", "jobExperience",
 ]);
 const PHONE_COLUMNS = new Set(["whatsappNumber", "contactNumber", "guardianPhone"]);
+// The spouse columns a sheet can give; the record's spouse columns (only when Married) and child names
+// (never when Single): candidateAdditionalDetailsService.js.
 const SPOUSE_COLUMNS = Object.freeze(["wifeBirthday", "spousePassportNumber"]);
+const SPOUSE_RECORD_COLUMNS = Object.freeze(["wifeFullName", "wifeBirthday", "spousePassportNumber"]);
+const CHILD_COLUMNS = Object.freeze(["child1Name", "child2Name", "child3Name"]);
 
 export const EXISTING_CANDIDATE_SELECT = Object.freeze({
     passportId: true,
@@ -220,6 +240,11 @@ export function findSourceFlags(rows) {
 // ---------------------------------------------------------------- merge (fill blanks only)
 
 const isBlank = (value) => value === null || value === undefined || (typeof value === "string" && value.trim() === "");
+// A stored placeholder ("N/A", "NA", "-": the project's isNotApplicable) means "no value": the sheet's value is
+// used over it exactly as over a blank (counted as FILLED). The ledger keeps its own classification on true
+// blanks (isBlank), so an overwritten placeholder is recorded as a replaced value (see replacedColumns).
+const isPlaceholder = (value) => typeof value === "string" && !isBlank(value) && isNotApplicable(value);
+const isEmpty = (value) => isBlank(value) || isPlaceholder(value);
 const isoDay = (value) => (value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10));
 
 function sameValue(column, stored, imported) {
@@ -231,31 +256,78 @@ function sameValue(column, stored, imported) {
 }
 
 // The imported values whose stored value is empty; `differing` counts non-empty stored values
-// that differ (never overwritten, never shown).
+// that differ (never overwritten, never shown). Fill-only: the Test details (planTest).
 function fillBlanks(stored, imported) {
     const fill = {};
     let differing = 0;
     for (const [column, value] of Object.entries(imported)) {
         const current = stored?.[column];
-        if (isBlank(current)) fill[column] = value;
+        if (isBlank(current) || (isPlaceholder(current) && !isPlaceholder(value))) fill[column] = value;
+        else if (isPlaceholder(current)) continue;
         else if (!sameValue(column, current, value)) differing += 1;
     }
     return { fill, differing };
 }
 
+// The sheet wins (existing candidate's fields): an imported value is written when the stored one is blank
+// (filled) or different (replaced), unless its column is in `keep` (then a different stored value is kept and
+// counted). An equal value (sameValue: format-only differences ignored) is not written. Only valid values
+// are imported (the validator drops the others), and a blank cell is never imported, so nothing is cleared.
+// -> { write, filled, replaced, kept }: write = { column: value }; filled / replaced = the columns written
+// over a blank / over a different value; kept = how many different values were kept.
+function mergeSheetValues(stored, imported, { keep = new Set() } = {}) {
+    const write = {};
+    const filled = [];
+    const replaced = [];
+    let kept = 0;
+    for (const [column, value] of Object.entries(imported)) {
+        const current = stored?.[column];
+        if (isBlank(current) || (isPlaceholder(current) && !isPlaceholder(value))) {
+            write[column] = value;
+            filled.push(column);
+        } else if (isPlaceholder(current)) continue; // stored N/A and the sheet's N/A: nothing to change
+        else if (sameValue(column, current, value)) continue;
+        else if (keep.has(column)) kept += 1;
+        else {
+            write[column] = value;
+            replaced.push(column);
+        }
+    }
+    return { write, filled, replaced, kept };
+}
+
+// The columns of a write that overwrite a non-blank stored value (replaced, or cleared by the family rules), after
+// the rules below may have dropped or added some. This is the LEDGER's view (true blanks only): an overwritten
+// "N/A" is recorded as a replaced value (hashed, not restorable), so a rollback never silently turns it into null.
+const replacedColumns = (write, stored) => Object.keys(write).filter((column) => !isBlank(stored?.[column]));
+// The same, for the preview's "replaced" count: a stored placeholder is not a value, so overwriting it is a fill.
+const replacedCount = (write, stored) => Object.keys(write).filter((column) => !isEmpty(stored?.[column])).length;
+
 // The Additional Details rules (candidateAdditionalDetailsService.js): Married needs the spouse's
-// name, and spouse details are kept only when Married. The import has no spouse NAME (unresolved
-// in the legacy sheet), so Married is taken only when the record already holds one.
-function applyFamilyRules(details, storedDetails, note) {
-    if (details.maritalStatus === "MARRIED" && isBlank(storedDetails?.wifeFullName)) {
+// name, spouse details are kept only when Married, and a Single candidate has no child names. The
+// import has no spouse NAME (unresolved in the legacy sheet), so Married is taken only when the record
+// already holds one. The sheet's marital status wins: when it is written (`clear`: an existing, not
+// verified record) and is not Married, the stored spouse details are cleared (set to null); Single
+// also clears the child names (all three, so their order rule holds).
+function applyFamilyRules(details, storedDetails, note, { clear = false } = {}) {
+    if (details.maritalStatus === "MARRIED" && isEmpty(storedDetails?.wifeFullName)) {
         delete details.maritalStatus;
         note("MARRIED_WITHOUT_SPOUSE_NAME");
     }
-    const married = (storedDetails?.maritalStatus ?? details.maritalStatus ?? null) === "MARRIED";
-    if (!married && SPOUSE_COLUMNS.some((c) => c in details)) {
+    // The sheet's status when it gives one, else the stored one.
+    const status = details.maritalStatus ?? storedDetails?.maritalStatus ?? null;
+    if (status !== "MARRIED" && SPOUSE_COLUMNS.some((c) => c in details)) {
         SPOUSE_COLUMNS.forEach((c) => delete details[c]);
         note("SPOUSE_DETAILS_NOT_MARRIED");
     }
+    if (!clear || !storedDetails || !("maritalStatus" in details)) return;
+    const cleared = [...(status !== "MARRIED" ? SPOUSE_RECORD_COLUMNS : []), ...(status === "SINGLE" ? CHILD_COLUMNS : [])]
+        .filter((column) => !isBlank(storedDetails[column]));
+    if (!cleared.length) return;
+    // A stored "N/A" spouse / child field is nulled too (the record rules allow no value there: a non-null
+    // "N/A" would make the record invalid), but it is not a value lost, so it alone is not announced.
+    for (const column of cleared) details[column] = null;
+    if (cleared.some((column) => !isPlaceholder(storedDetails[column]))) note("SPOUSE_DETAILS_CLEARED", "maritalStatus");
 }
 
 // Issue date before expiry date, counting what the record already holds.
@@ -354,13 +426,18 @@ function planOrg(values, snapshot, numberConflict) {
 }
 
 // One plan per row:
-//   { rowNumber, maskedPassport, status, action, existing, codes, issues, differing, write, org, officer }
+//   { rowNumber, maskedPassport, status, action, existing, codes, issues, differing, replaced, write, org, officer }
 // issues: [{ field, code }] (codes, with the field each one is about: candidateImportIssues.js)
+// differing: different stored values KEPT (NIC, a real name against "N/A", or anything of a verified record);
+// replaced: stored values the write replaces or clears (0 unless FILL).
 // write (internal, never sent to the browser):
 //   CREATE: { candidate: {...}, details: {...}, extras }
-//   FILL:   { passportId, candidate: {...}, details: {...}, detailsExists, extras }
-//   extras: { allocation: { analystId } | null, test: planTest() | null, stages: [stage to complete], departed: boolean,
+//   FILL:   { passportId, candidate: {...}, details: {...}, detailsExists, candidateReplaced: [column], detailsReplaced: [column], extras }
+//           (candidateReplaced / detailsReplaced: the written columns that held a value, for the change ledger;
+//           a detail cleared by the marital status rule is written as null and listed there)
+//   extras: { allocation: { analystId, previousAnalystId } | null, test: planTest() | null, stages: [stage to complete], departed: boolean,
 //             outcome: "VISA_NOT_GOING" | "CANCELLED" | "REJECTED" | null }
+//           allocation.previousAnalystId: null = allocate an unallocated candidate; a user id = reassign from that holder
 // org (internal): planOrg(), for every row that is not an ERROR row. officer: { sheetName, userName }.
 // unmatchedOfficer: the sheet's OFFICER (trimmed) when it matched no user (OFFICER_NOT_FOUND), else null.
 export function planRows(rows, snapshot, flags = EMPTY_FLAGS) {
@@ -376,21 +453,19 @@ export function planRows(rows, snapshot, flags = EMPTY_FLAGS) {
             if (!issues.some((i) => i.code === code && i.field === field)) issues.push({ field, code });
         };
         const plan = {
-            rowNumber: row.rowNumber, maskedPassport: row.maskedPassport, status: row.status, action: ROW_ACTION.NONE, existing: false, codes, issues, differing: 0,
+            rowNumber: row.rowNumber, maskedPassport: row.maskedPassport, status: row.status, action: ROW_ACTION.NONE, existing: false, codes, issues, differing: 0, replaced: 0,
             write: null, org: null, officer: null, unmatchedOfficer: null, blankResult: Boolean(row.values.testResultDefaulted),
         };
         if (row.status === ROW_STATUS.INVALID) return plan;
-        // OFFICER: never assigned to a guess. An ambiguous or inactive officer is an ERROR; one that matches
-        // no user is a WARNING: the row is imported unallocated (unmatchedOfficer, listed by the preview).
+        // OFFICER: never assigned to a guess. An officer that matches no user, several active users or only an
+        // inactive one is a WARNING: the row is imported and its assignment is not changed (a new candidate is
+        // imported unallocated). One that matches no user is listed by the preview (unmatchedOfficer).
         let officer = null;
         if (row.values.officer) {
             const match = matchOfficer(row.values.officer, snapshot.officers ?? new Map());
-            if (match.error === "OFFICER_NOT_FOUND") {
+            if (match.error) {
                 note(match.error, "officer");
-                plan.unmatchedOfficer = row.values.officer;
-            } else if (match.error) {
-                note(match.error, "officer");
-                return { ...plan, status: ROW_STATUS.INVALID };
+                if (match.error === "OFFICER_NOT_FOUND") plan.unmatchedOfficer = row.values.officer;
             } else {
                 officer = match.user;
                 plan.officer = { sheetName: row.values.officer, userName: officer.name };
@@ -411,7 +486,7 @@ export function planRows(rows, snapshot, flags = EMPTY_FLAGS) {
 
         const nic = candidate.nic ? upper(candidate.nic) : null;
         const nicHolder = nic ? snapshot.nicOwner.get(nic) : undefined;
-        if (nicConflicts.has(row.rowNumber) || (nicHolder && nicHolder !== self) || (existing?.nic && nic && upper(existing.nic) !== nic)) {
+        if (nicConflicts.has(row.rowNumber) || (nicHolder && nicHolder !== self) || (!isEmpty(existing?.nic) && nic && upper(existing.nic) !== nic)) {
             note("NIC_CONFLICT", "nic");
             return { ...plan, status: ROW_STATUS.CONFLICT };
         }
@@ -448,12 +523,20 @@ export function planRows(rows, snapshot, flags = EMPTY_FLAGS) {
             if (!pass) note("NOT_PASSED_NO_JOB", "testResult");
         }
 
-        // Allocation, Test and visa stages: fill-only.
+        // Allocation: the sheet's Officer (allocated, or reassigned from another holder). Test and visa stages: fill-only.
+        const verified = Boolean(existing?.verification?.detailsVerifiedAt);
         const extras = { allocation: null, test: planTest(row.values, existing, { visaPass }), stages: [], departed: false, outcome: null };
         if (officer) {
             const holder = existing?.allocation?.analystId ?? null;
-            if (!holder) extras.allocation = { analystId: officer.adminId };
-            else if (holder !== officer.adminId) note("OFFICER_DIFFERS", "officer");
+            // (A verified candidate's allocation is dropped below: its Officer is not applied.)
+            if (!holder) extras.allocation = { analystId: officer.adminId, previousAnalystId: null };
+            else if (holder !== officer.adminId) {
+                if (verified) note("OFFICER_DIFFERS", "officer");
+                else {
+                    extras.allocation = { analystId: officer.adminId, previousAnalystId: holder };
+                    note("OFFICER_REASSIGNED", "officer");
+                }
+            }
         }
         if (extras.test?.differs) note("TEST_DETAILS_DIFFER", "testDate");
         if (extras.test && !Object.keys(extras.test.fill).length) extras.test = null;
@@ -475,30 +558,41 @@ export function planRows(rows, snapshot, flags = EMPTY_FLAGS) {
             return { ...plan, status, action: ROW_ACTION.CREATE, write: { candidate: { passportId: row.passport, ...candidate }, details, extras } };
         }
 
-        const candidateFill = fillBlanks(existing, candidate);
+        // The sheet wins, except the NIC (a different one was a conflict above) and the "N/A" placeholder
+        // for the other names, which never replaces a real name.
+        const keep = new Set(["nic", ...(codes.includes("OTHER_NAMES_NOT_APPLICABLE") ? ["firstName"] : [])]);
+        const candidateMerge = mergeSheetValues(existing, candidate, { keep });
         const storedDetails = existing.additionalDetails ?? null;
-        const detailsFill = fillBlanks(storedDetails, details);
-        applyPassportDateRule(candidateFill.fill, existing, note);
-        applyFamilyRules(detailsFill.fill, storedDetails, note);
-        const differing = candidateFill.differing + detailsFill.differing;
-        const changes = Object.keys(candidateFill.fill).length + Object.keys(detailsFill.fill).length;
+        const detailsMerge = mergeSheetValues(storedDetails, details);
+        applyPassportDateRule(candidateMerge.write, existing, note);
+        applyFamilyRules(detailsMerge.write, storedDetails, note, { clear: !verified });
+        const candidateReplaced = replacedColumns(candidateMerge.write, existing);
+        const detailsReplaced = replacedColumns(detailsMerge.write, storedDetails);
+        const differing = candidateMerge.kept + detailsMerge.kept;
+        const replaced = replacedCount(candidateMerge.write, existing) + replacedCount(detailsMerge.write, storedDetails);
+        const changes = Object.keys(candidateMerge.write).length + Object.keys(detailsMerge.write).length;
         const status = codes.length ? ROW_STATUS.WARNING : ROW_STATUS.VALID;
         if (!changes && !hasExtras) return { ...plan, status, differing, action: ROW_ACTION.NO_CHANGE };
-        if (existing.verification?.detailsVerifiedAt) {
+        if (verified) {
             note("SKIPPED_VERIFIED");
-            // Verified details are never changed, but the sheet's Test details and visa status are still
-            // written (stages and the final status are not details: they never clear a verification). The
-            // Test result is what puts the candidate on their Job.
-            if (!hasStatusExtras && !extras.test) return { ...plan, status, differing, action: ROW_ACTION.SKIP_VERIFIED };
+            // Nothing is replaced: every different value is kept.
+            const kept = differing + replaced;
+            // Verified details are never changed, nor its allocation, but the sheet's Test details and visa
+            // status are still written (stages and the final status are not details: they never clear a
+            // verification). The Test result is what puts the candidate on their Job.
+            if (!hasStatusExtras && !extras.test) return { ...plan, status, differing: kept, action: ROW_ACTION.SKIP_VERIFIED };
             const statusOnly = { allocation: null, test: extras.test, stages: extras.stages, departed: extras.departed, outcome: extras.outcome };
             return {
-                ...plan, status, differing, action: ROW_ACTION.FILL,
-                write: { passportId: existing.passportId, candidate: {}, details: {}, detailsExists: Boolean(storedDetails), extras: statusOnly },
+                ...plan, status, differing: kept, action: ROW_ACTION.FILL,
+                write: { passportId: existing.passportId, candidate: {}, details: {}, detailsExists: Boolean(storedDetails), candidateReplaced: [], detailsReplaced: [], extras: statusOnly },
             };
         }
         return {
-            ...plan, status, differing, action: ROW_ACTION.FILL,
-            write: { passportId: existing.passportId, candidate: candidateFill.fill, details: detailsFill.fill, detailsExists: Boolean(storedDetails), extras },
+            ...plan, status, differing, replaced, action: ROW_ACTION.FILL,
+            write: {
+                passportId: existing.passportId, candidate: candidateMerge.write, details: detailsMerge.write, detailsExists: Boolean(storedDetails),
+                candidateReplaced, detailsReplaced, extras,
+            },
         };
     });
 }
@@ -521,8 +615,13 @@ export function summarizePlans(plans) {
         unknownJobRoles: count((p) => p.codes.includes("UNKNOWN_JOB_TYPE")),
         legacyPassportFormat: count((p) => p.codes.includes("LEGACY_PASSPORT_FORMAT")),
         whatsappConflicts: count((p) => p.codes.includes("WHATSAPP_CONFLICT")),
+        // Different stored values KEPT (the NIC, a real name against "N/A", a verified record's details).
         fieldsDiffering: plans.reduce((sum, p) => sum + p.differing, 0),
-        allocations: count((p) => p.write?.extras?.allocation),
+        // Stored values the sheet replaces (or clears: the marital status rule) on the rows that are written.
+        fieldsReplaced: plans.filter((p) => p.action === ROW_ACTION.FILL).reduce((sum, p) => sum + (p.replaced ?? 0), 0),
+        // Unallocated candidates given to their Officer / candidates moved to their Officer from another holder.
+        allocations: count((p) => p.write?.extras?.allocation && !p.write.extras.allocation.previousAnalystId),
+        reassignments: count((p) => p.write?.extras?.allocation?.previousAnalystId),
         testsToSet: count((p) => p.write?.extras?.test),
         visaSubmitted: count((p) => p.write?.extras?.stages.includes(VISA_STAGE.VISA_SUBMITTED)),
         visaApproved: count((p) => p.write?.extras?.stages.includes(VISA_STAGE.VISA_APPROVED)),
@@ -563,12 +662,15 @@ export function importActions(plans) {
         }
         return [...map.values()].slice(0, MAX_ACTION_ITEMS);
     };
-    const willAllocate = (p) => Boolean(p.write?.extras?.allocation);
+    const willAllocate = (p) => Boolean(p.write?.extras?.allocation) && !p.write.extras.allocation.previousAnalystId;
+    const willReassign = (p) => Boolean(p.write?.extras?.allocation?.previousAnalystId);
     return {
         officers: tally(plans.filter((p) => p.officer).map((p) => ({
             key: `${firstNameKey(p.officer.sheetName)}\u0000${p.officer.userName}`, sheetName: p.officer.sheetName, userName: p.officer.userName,
         }))),
+        // Unallocated candidates that will be assigned to the user / candidates that will be moved to them from another holder.
         officerAssignments: tally(plans.filter(willAllocate).map((p) => ({ key: p.officer.userName, userName: p.officer.userName }))),
+        officerReassignments: tally(plans.filter(willReassign).map((p) => ({ key: p.officer.userName, userName: p.officer.userName }))),
         clients: tally(plans.filter((p) => p.org).map((p) => ({ key: p.org.company.key, name: p.org.company.name, action: p.org.company.clientId ? "REUSE" : "CREATE" }))),
         agents: tally(plans.filter((p) => p.org?.agentName).map((p) => ({ key: orgKey(p.org.agentName), name: p.org.agentName, action: p.org.agentExists ? "REUSE" : "CREATE" }))),
         visa: {
